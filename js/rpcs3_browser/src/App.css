@@ -1,0 +1,249 @@
+.App {
+  text-align: center;
+}
+
+span.version {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  color: darkgray;
+  font-size: smaller;
+}
+
+/* FPS pill — translucent dark capsule with backdrop blur, safe-area-aware
+   positioning. Lives above the canvas via fixed positioning. */
+.fps-pill {
+  position: fixed;
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 6px 12px;
+  background-color: rgba(28, 28, 30, 0.55);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+  color: white;
+  border-radius: 999px;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+               "Helvetica Neue", "Segoe UI", Roboto, sans-serif;
+  font-feature-settings: "tnum" 1, "ss01" 1;
+  font-variant-numeric: tabular-nums;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1;
+  z-index: 1100;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35),
+              inset 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+}
+
+.fps-pill__num {
+  font-variant-numeric: tabular-nums;
+  min-width: 1.6em;
+  text-align: right;
+}
+
+.fps-pill__label {
+  font-size: 11px;
+  font-weight: 500;
+  opacity: 0.7;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+canvas {
+  aspect-ratio: 16 / 9;
+  width: 100%
+}
+
+.global-row {
+  display: flex;
+}
+
+.global-column {
+  margin: 20px;
+  flex: 50%;
+}
+
+.controls-row {
+  display: flex;
+}
+
+.controls-column {
+  flex: 50%;
+}
+
+.boot-panel {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  background-color: rgba(20, 20, 22, 0.85);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+  color: white;
+  padding: 20px 24px;
+  border-radius: 12px;
+  font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+  z-index: 1000;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.6);
+  min-width: 320px;
+  text-align: center;
+}
+
+.boot-panel h2 {
+  margin: 0 0 16px 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.boot-panel input[type="file"] {
+  margin: 8px 0;
+  color: white;
+}
+
+.boot-panel button {
+  margin: 4px;
+  padding: 8px 16px;
+  background: rgba(255, 255, 255, 0.1);
+  color: white;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.boot-panel button:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+/* Loading gauge — shown over the blank canvas while the PS3 boots and the game
+   loads, until the first frame renders. Matches the FPS pill / boot panel
+   language: translucent dark capsule, backdrop blur, tabular figures. */
+.loading-gauge {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 1050;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 26px 30px 22px;
+  background-color: rgba(20, 20, 22, 0.72);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+  border-radius: 16px;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.55),
+              inset 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  color: white;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+               "Helvetica Neue", "Segoe UI", Roboto, sans-serif;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity 0.5s ease;
+}
+
+/* Fade out once the game starts rendering. */
+.loading-gauge--done {
+  opacity: 0;
+}
+
+.loading-gauge__spinner {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2.5px solid rgba(255, 255, 255, 0.18);
+  border-top-color: #60a5fa;
+  animation: loading-gauge-spin 0.8s linear infinite;
+}
+
+@keyframes loading-gauge-spin {
+  to { transform: rotate(360deg); }
+}
+
+.loading-gauge__label {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  opacity: 0.95;
+}
+
+.loading-gauge__track {
+  width: 260px;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+.loading-gauge__fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #3b82f6, #60a5fa);
+  transition: width 0.35s ease;
+  position: relative;
+  overflow: hidden;
+}
+
+/* Sliding sheen so the bar reads as "working" even while the width creeps. */
+.loading-gauge__fill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.35), transparent);
+  transform: translateX(-100%);
+  animation: loading-gauge-sheen 1.4s ease-in-out infinite;
+}
+
+@keyframes loading-gauge-sheen {
+  100% { transform: translateX(100%); }
+}
+
+.loading-gauge__pct {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+  opacity: 0.7;
+  letter-spacing: 0.02em;
+}
+
+/* Build-time stamp (bottom-left) — confirms the loaded wasm is the fresh build. */
+.build-tag {
+  position: fixed;
+  bottom: max(8px, env(safe-area-inset-bottom));
+  left: max(8px, env(safe-area-inset-left));
+  z-index: 1100;
+  padding: 3px 8px;
+  background-color: rgba(28, 28, 30, 0.55);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  color: rgba(255, 255, 255, 0.7);
+  border-radius: 6px;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* Full-screen opaque backdrop behind the loading gauge — hides the violently
+   cycling title canvas until the scene settles. Fades out with the gauge. */
+.loading-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1040;
+  background: radial-gradient(ellipse at center, #14151c 0%, #08090d 100%);
+  opacity: 1;
+  transition: opacity 0.6s ease;
+  pointer-events: none;
+}
+.loading-backdrop--done {
+  opacity: 0;
+}

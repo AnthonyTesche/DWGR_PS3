@@ -1,0 +1,60 @@
+let's revise a bit
+
+where are we now?
+are how close / how many iter / phase until first/playable framerate of Terraria on WebGPU emu on browser ?
+
+
+
+
+./plan-poc-ps3-webgpu.md
+./PLAN-first-frame.md
+
+I've let the other Ai work on this for a big while.
+But still I cant see the first frame (505 splash) on the WebGPU canvas.
+
+You think you can do that ?
+
+
+
+
+continue ./PLAN-first-frame.md if a decision arises, pick the best option and proceed autonomously — do not ask, just decide and keep going. (The WebGPU renderer in ./PLAN-Vulkan-port-to-WebGPU.md is already built + de-risked; the game-logic gate here is the only path to a rendered Terraria menu.) 
+Use js/rpcs3_browser/public/terraria.png as a goal
+
+
+/loop 1 minute
+
+continue ./PLAN-first-frame.md ./PLAN-Vulkan-port-to-WebGPU.md if a decision arises, pick the best option and proceed autonomously — do not ask, just decide and keep going. 
+Focus on game terraria.
+Use js/rpcs3_browser/public/terraria.png as a goal.
+Make sure the render is not frozen by captureing more than once (Terraria Menu is not still, it move)
+
+
+
+
+/loop 1 minute
+
+
+
+continue ./PLAN-first-frame.md ./PLAN-Vulkan-port-to-WebGPU.md if a decision arises, pick the best option and proceed autonomously — do not ask, just decide and keep going. 
+
+Focus on game terraria.
+
+the goal is canvas look like js/rpcs3_browser/public/terraria.png.
+
+also make sure the render is not flashy by capturing more than once.
+
+
+
+I' ve checked manually. it's still very flashy
+
+
+
+/loop 1 minute
+
+
+
+continue ./PLAN-first-frame.md ./PLAN-Vulkan-port-to-WebGPU.md if a decision arises, pick the best option and proceed autonomously — do not ask, just decide and keep going. 
+
+Focus on game terraria.
+
+/goal  is to make canvas look similar to js/rpcs3_browser/public/terraria.png. make sure the render is consistent by capturing more than  5 times and contain text of "PRESS START".
