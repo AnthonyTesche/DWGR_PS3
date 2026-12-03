@@ -131,10 +131,12 @@ canvas {
   z-index: 1050;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 14px;
-  padding: 26px 30px 22px;
-  background-color: rgba(20, 20, 22, 0.72);
+  align-items: stretch;
+  gap: 16px;
+  width: min(420px, calc(100vw - 36px));
+  box-sizing: border-box;
+  padding: 24px;
+  background-color: rgba(20, 20, 22, 0.9);
   -webkit-backdrop-filter: saturate(180%) blur(20px);
   backdrop-filter: saturate(180%) blur(20px);
   border-radius: 16px;
@@ -156,8 +158,9 @@ canvas {
 }
 
 .loading-gauge__spinner {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
   border-radius: 50%;
   border: 2.5px solid rgba(255, 255, 255, 0.18);
   border-top-color: #60a5fa;
@@ -169,49 +172,135 @@ canvas {
 }
 
 .loading-gauge__label {
-  font-size: 14px;
-  font-weight: 600;
+  font-size: 16px;
+  font-weight: 650;
   letter-spacing: -0.01em;
   opacity: 0.95;
 }
 
-.loading-gauge__track {
-  width: 260px;
-  height: 8px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.12);
-  overflow: hidden;
+.loading-gauge__heading {
+  display: flex;
+  align-items: center;
+  gap: 14px;
 }
 
-.loading-gauge__fill {
-  height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, #3b82f6, #60a5fa);
-  transition: width 0.35s ease;
-  position: relative;
-  overflow: hidden;
-}
-
-/* Sliding sheen so the bar reads as "working" even while the width creeps. */
-.loading-gauge__fill::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.35), transparent);
-  transform: translateX(-100%);
-  animation: loading-gauge-sheen 1.4s ease-in-out infinite;
-}
-
-@keyframes loading-gauge-sheen {
-  100% { transform: translateX(100%); }
-}
-
-.loading-gauge__pct {
+.loading-gauge__elapsed {
+  margin-top: 4px;
+  color: rgba(255, 255, 255, 0.62);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-  font-feature-settings: "tnum" 1;
-  opacity: 0.7;
-  letter-spacing: 0.02em;
+}
+
+.loading-gauge__stages {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.loading-stage {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  min-height: 26px;
+  color: rgba(255, 255, 255, 0.4);
+}
+
+.loading-stage__indicator {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.08);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.loading-stage__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 0 7px;
+}
+
+.loading-stage__title { font-size: 12px; }
+.loading-stage--active { color: white; }
+.loading-stage--active .loading-stage__indicator { color: #93c5fd; background: rgba(59, 130, 246, 0.2); }
+.loading-stage--complete { color: rgba(134, 239, 172, 0.8); }
+.loading-stage__detail { color: rgba(255, 255, 255, 0.58); font-size: 11px; }
+
+.loading-stage__spinner {
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid rgba(255, 255, 255, 0.2);
+  border-top-color: #60a5fa;
+  border-radius: 50%;
+  animation: loading-gauge-spin 0.8s linear infinite;
+}
+
+.loading-gauge__activity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.62);
+  font-size: 11px;
+}
+
+.loading-gauge__native {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 11px;
+  border: 1px solid rgba(147, 197, 253, 0.16);
+  border-radius: 8px;
+  background: rgba(30, 64, 110, 0.14);
+  color: rgba(255, 255, 255, 0.68);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.loading-gauge__native span:first-child {
+  color: #93c5fd;
+  font-variant-numeric: tabular-nums;
+}
+
+.loading-gauge__activity-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #60a5fa;
+  box-shadow: 0 0 10px #60a5fa;
+  animation: loading-gauge-pulse 1.2s ease-in-out infinite;
+}
+
+.loading-gauge__activity-dot--stalled {
+  background: #fbbf24;
+  box-shadow: 0 0 10px rgba(251, 191, 36, 0.6);
+  animation: none;
+}
+
+@keyframes loading-gauge-pulse {
+  50% { opacity: 0.35; transform: scale(0.75); }
+}
+
+.loading-gauge__error {
+  padding: 12px;
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  border-radius: 8px;
+  background: rgba(127, 29, 29, 0.22);
+  color: #fecaca;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.loading-gauge--error .loading-gauge__spinner { animation-play-state: paused; border-top-color: #f87171; }
+
+@media (max-width: 480px) {
+  .loading-gauge { padding: 20px; }
 }
 
 /* Build-time stamp (bottom-left) — confirms the loaded wasm is the fresh build. */

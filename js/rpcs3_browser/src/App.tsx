@@ -31,16 +31,223 @@ function Stats() {
   );
 }
 
-// Loading gauge shown over the (blank) canvas from boot-start until the game is
-// actually visible. There is no real progress signal during the ~2-3 min PS3
-// boot, so the bar trickles with a smooth asymptotic curve toward ~95% and snaps
-// to 100% the instant getContentFrames() goes non-zero (the count of varied,
-// real-content composited frames, Main.cpp), then fades out.
+const BOOT_STAGES = [
+  { codes: [0, 1, 2, 3, 4, 10, 11], title: 'Preparando o emulador', detail: 'Iniciando o runtime e preparando o boot do PS3' },
+  { codes: [12, 20, 22, 23, 24, 25, 26, 39, 390, 391, 392, 393, 394, 395, 396], title: 'Abrindo a imagem do jogo', detail: 'Lendo a estrutura da imagem e os dados do disco' },
+  { codes: [31, 32, 21, 34, 35, 36, 37, 38, 229, 2294, 230, 231, 232, 2321, 2322, 2323, 2324, 2325, 2326, 2327, 2328, 233, 2331, 2332, 2333, 2334, 2335, 2336, 234, 2341, 2342, 2343, 2344, 235, 236, 2381, 2382, 23821, 23822, 23823, 2383, 2384, 2385], title: 'Localizando os arquivos do jogo', detail: 'Preparando caminhos, configuração e executável' },
+  { codes: [237, 2371, 2372, 2373, 2374, 238], title: 'Montando o disco', detail: 'Reconhecendo o sistema de arquivos e montando o conteúdo' },
+  { codes: [239, 2391, 2392, 2393, 2394, 2395, 2396, 2397, 23971, 239711, 239712, 239713, 239714, 239715, 239716, 239717, 239718, 239719, 239720, 239721, 239722, 239723, 239724, 23972, 23973, 23974, 23975, 23976, 23977, 23978, 23979, 23981, 23982, 23983, 23984, 23985, 23986, 23987, 23988, 23989, 23990, 23991, 23992, 23993, 23994, 239800, 239801, 239802, 239803, 239804, 239805, 239806, 239807, 239808, 239809, 239815, 23995, 23996, 23997, 23998, 239991, 239992, 239993, 239994, 239995, 239996, 239997, 239998, 239999, 239910, 239911, 239912, 239913, 239914, 239915, 239916, 239917, 239918, 239919, 239920, 239921, 239922, 239923, 239924, 239925, 239926, 239927, 239928, 239929, 239940, 239941, 239942, 239943, 239944, 239945, 239946, 239948, 239949, 2399420, 2399421, 2399422, 2399423, 2399424, 2399425, 2399426, 2399427, 2399428, 2399429, 2399430], title: 'Carregando o executável', detail: 'Preparando o sistema PS3 e carregando os módulos do jogo' },
+  { codes: [5, 6, 7], title: 'Iniciando o jogo', detail: 'Aguardando o primeiro quadro renderizado' },
+];
+
+const BOOT_PROGRESS_DETAILS: Record<number, string> = {
+  7: 'BootGame terminou; iniciando a execução do processo PS3',
+  80: 'Emulador entrou no estado de execução',
+  81: 'Thread RSX solicitou início da thread PPU principal',
+  82: 'Nenhuma thread PPU principal pronta; ajustando o relógio do jogo',
+  83: 'Ajuste do relógio concluído; finalizando solicitação de execução',
+  84: 'Thread PPU principal sinalizada pelo RSX',
+  85: 'Thread PPU principal executando código do jogo',
+  390: 'Verificando o arquivo de imagem',
+  391: 'Validando o tamanho do ISO',
+  392: 'Arquivo ISO reconhecido',
+  393: 'Criando o leitor de disco',
+  394: 'Leitor pronto; validando o sistema de arquivos',
+  395: 'Lendo o primeiro setor ISO9660',
+  396: 'Setor lido; continuando a montagem',
+  229: 'Procurando EBOOT.BIN no disco',
+  2294: 'Executável do jogo selecionado',
+  230: 'Verificação do executável concluída',
+  231: 'Lendo PARAM.SFO do jogo',
+  232: 'Metadados do jogo carregados',
+  2321: 'Aplicando configuração para este jogo',
+  2322: 'Configuração aplicada',
+  2323: 'Consultando configuração do jogo',
+  2324: 'Configuração selecionada',
+  2325: 'Procurando perfil personalizado',
+  2326: 'Abrindo arquivo de perfil',
+  2327: 'Perfil personalizado verificado',
+  2328: 'Ajustes preparados',
+  233: 'Preparando o boot do executável',
+  2331: 'Lendo o título localizado do jogo',
+  2332: 'Título localizado; preparando subsistemas',
+  2333: 'Inicializando o sistema de patches',
+  2334: 'Carregando patches globais',
+  2335: 'Carregando patches específicos do jogo',
+  2336: 'Patches preparados',
+  234: 'Verificando patches do jogo',
+  2342: 'Preparando a montagem direta do ISO',
+  2343: 'Validando o modo de inicialização',
+  2344: 'Conferindo os caminhos do sistema',
+  235: 'Localizando o disco do jogo',
+  236: 'Disco do jogo localizado',
+  2371: 'Validando o diretório virtual do disco',
+  2372: 'ISO pronto para montar em /dev_bdvd',
+  2373: 'Disco virtual pronto para leitura',
+  2374: 'Preparando metadados do disco',
+  2381: 'Verificando tipo de imagem do jogo',
+  2382: 'Checando compatibilidade do firmware',
+  23821: 'Lendo versão mínima exigida pelo jogo',
+  23822: 'Comparando versão do firmware instalado',
+  23823: 'Compatibilidade do firmware conferida',
+  2383: 'Preparando caminho do executável',
+  2384: 'Abrindo arquivo principal do jogo',
+  2385: 'Lendo cabeçalho do executável',
+  237: 'Montando diretórios do disco',
+  238: 'Arquivos do disco acessíveis',
+  239: 'Abrindo EBOOT.BIN',
+  2391: 'Arquivo EBOOT.BIN acessível',
+  2392: 'Lendo cabeçalho do executável',
+  2393: 'Cabeçalho do executável lido',
+  2394: 'SELF descriptografado',
+  2395: 'Preparando análise PPU',
+  2396: 'Estrutura ELF analisada',
+  2397: 'Executável pronto para iniciar',
+  23971: 'Inicializando memória virtual do PS3',
+  23972: 'Memória virtual pronta',
+  239711: 'Preparando memória virtual',
+  239712: 'Validando regiões da memória',
+  239713: 'Limpando tabelas de memória',
+  239714: 'Criando regiões de memória do PS3',
+  239715: 'Reservando memória do sistema',
+  239716: 'Preparando memória compartilhada',
+  239717: 'Preparando travas de memória',
+  239718: 'Finalizando tabelas da VM',
+  239719: 'Mapeando hooks do sistema',
+  239720: 'Hooks do sistema mapeados',
+  239721: 'Alocando memória principal',
+  239722: 'Memória principal pronta',
+  239723: 'Alocando memória de vídeo',
+  239724: 'Região de stack pronta',
+  23973: 'Preparando módulos do sistema PS3',
+  23974: 'Restaurando estado da emulação',
+  23975: 'Preparando callback de inicialização',
+  23976: 'Sistema pronto para carregar o PPU',
+  23977: 'Preparando módulo principal do jogo',
+  23978: 'Carregando imagem do jogo na memória',
+  23979: 'Imagem PPU carregada',
+  23981: 'Validando o carregador PPU',
+  23982: 'Preparando instruções do processador',
+  23983: 'Instruções do processador prontas',
+  23984: 'Preparando módulo principal',
+  23985: 'Carregando vínculos de bibliotecas',
+  23986: 'Analisando segmentos PPU',
+  23987: 'Lendo próximo segmento do jogo',
+  23988: 'Reservando memória para o segmento',
+  23989: 'Região de memória reservada',
+  23990: 'Alocando segmento na VM',
+  23991: 'Registrando segmento PPU',
+  23992: 'Preparando cópia dos dados do segmento',
+  23993: 'Copiando segmento para a memória do PS3',
+  23994: 'Segmento carregado na memória',
+  239800: 'Validando segmentos do ELF',
+  239801: 'Validando primeiro segmento PPU',
+  239802: 'Validando segmento PPU 2',
+  239803: 'Validando segmento PPU 3',
+  239804: 'Validando segmento PPU 4',
+  239805: 'Validando segmento PPU 5',
+  239806: 'Validando segmento PPU 6',
+  239807: 'Validando segmento PPU 7',
+  239808: 'Validando segmento PPU 8',
+  239809: 'Segmentos ELF validados',
+  239815: 'Objeto ELF confirmado',
+  23995: 'Segmentos PPU processados',
+  23996: 'Lendo tabela de seções ELF',
+  23997: 'Seção ELF lida',
+  23998: 'Seções ELF carregadas',
+  239991: 'Finalizando hash do executável',
+  239992: 'Hash PPU calculado',
+  239993: 'Verificando patches do executável',
+  239994: 'Patches do executável verificados',
+  239995: 'Inicializando módulos HLE',
+  239996: 'Módulos HLE inicializados',
+  239997: 'Verificando conteúdo SPU embutido',
+  239998: 'Registro PPU pronto',
+  239999: 'Metadados do processo carregados',
+  239910: 'Lendo programas ELF adicionais',
+  239911: 'Lendo segmento adicional 1',
+  239912: 'Lendo segmento adicional 2',
+  239913: 'Lendo segmento adicional 3',
+  239914: 'Lendo segmento adicional 4',
+  239915: 'Lendo segmento adicional 5',
+  239916: 'Lendo segmento adicional 6',
+  239917: 'Lendo segmento adicional 7',
+  239918: 'Lendo segmento adicional 8',
+  239919: 'Lendo segmento adicional 9',
+  239920: 'Segmentos adicionais processados',
+  239921: 'Segmento adicional 1 processado',
+  239922: 'Segmento adicional 2 processado',
+  239923: 'Segmento adicional 3 processado',
+  239924: 'Segmento adicional 4 processado',
+  239925: 'Segmento adicional 5 processado',
+  239926: 'Segmento adicional 6 processado',
+  239927: 'Segmento adicional 7 processado',
+  239928: 'Segmento adicional 8 processado',
+  239929: 'Segmento adicional 9 processado',
+  239940: 'Preparando memória do processo',
+  239941: 'Conferindo bibliotecas do firmware',
+  239942: 'Preparando objetos do processo',
+  239943: 'Objetos do processo prontos',
+  239944: 'Carregando bibliotecas do PS3',
+  239945: 'Lendo biblioteca do firmware',
+  239946: 'Biblioteca do firmware analisada',
+  239948: 'Bibliotecas do processo verificadas',
+  239949: 'Preparando thread principal do jogo',
+  2399420: 'Inicializando o processo RPCS3',
+  2399421: 'Módulo principal criado',
+  2399422: 'Configurando cache PPU',
+  2399423: 'Cache PPU configurado',
+  2399424: 'Inicializando objetos de sistema',
+  2399425: 'Objetos HLE inicializados',
+  2399426: 'Preparando renderizador gráfico',
+  2399427: 'Renderizador preparado',
+  2399428: 'Teclado e mouse preparados',
+  2399429: 'Controle preparado',
+  2399430: 'Inicialização do processo concluída',
+};
+
+const stageForProgress = (progress: number) => {
+  const index = BOOT_STAGES.findIndex(stage => stage.codes.includes(progress));
+  return index < 0 ? 0 : index;
+};
+
+// The native boot milestones and canvas activity replace the old time-based
+// percentage: every label now describes a real RPCS3 transition.
 function LoadingGauge() {
-  const [progress, setProgress] = useState(0);
+  const bootState = useAppSelector((s) => s.rpcs3.value);
+  const [nativeProgress, setNativeProgress] = useState(0);
+  const [nativeDetail, setNativeDetail] = useState('');
+  const [elapsed, setElapsed] = useState(0);
+  const [lastProgressAt, setLastProgressAt] = useState<number>(Date.now());
+  const lastProgressRef = useRef(0);
   const [done, setDone] = useState(false);
   const [unmount, setUnmount] = useState(false);
   const startRef = useRef<number>(Date.now());
+  const error = bootState.startsWith('loading failed:') ? bootState.slice('loading failed:'.length).trim() : '';
+
+  useEffect(() => {
+    const poll = () => {
+      try {
+        if (Rpcs3Module && typeof Rpcs3Module.getBootProgress === 'function') {
+          const next = Rpcs3Module.getBootProgress();
+          setNativeProgress(next);
+          const detail = Rpcs3Module.getBootDetail?.() || '';
+          const ppuCia = Rpcs3Module.getBootMainPpuCia?.() || 0;
+          const ppuState = Rpcs3Module.getBootMainPpuState?.() || '';
+          const ppuThreads = Rpcs3Module.getBootPpuThreads?.() || '';
+          setNativeDetail(ppuCia ? `PPU principal ${ppuState} · threads ${ppuThreads}` : detail);
+          if (next !== lastProgressRef.current) {
+            lastProgressRef.current = next;
+            setLastProgressAt(Date.now());
+          }
+        }
+      } catch { /* Runtime errors are surfaced through the boot action state. */ }
+      setElapsed(Math.floor((Date.now() - startRef.current) / 1000));
+    };
+    poll();
+    const id = window.setInterval(poll, 500);
+    return () => window.clearInterval(id);
+  }, []);
 
   // End loading only when the SCENE VISUALLY STABILIZES — not at the first content
   // frame. The title screen cycles violently between different biome renders for
@@ -79,41 +286,64 @@ function LoadingGauge() {
     return () => clearInterval(id);
   }, [done]);
 
-  // Trickle the bar (no real progress until the first frame), then snap to 100%
-  // and fade out once rendering starts.
+  // Keep the overlay until the scene has settled, but show the error immediately
+  // if RPCS3 rejected the boot instead of leaving a permanent spinner.
   useEffect(() => {
-    if (done) {
-      setProgress(100);
+    if (done && !error) {
       const t = setTimeout(() => setUnmount(true), 650);
       return () => clearTimeout(t);
     }
-    const id = setInterval(() => {
-      const elapsed = (Date.now() - startRef.current) / 1000;
-      setProgress(95 * (1 - Math.exp(-elapsed / 55))); // ~63% @1min, ~86% @2min, never reaches 95
-    }, 150);
-    return () => clearInterval(id);
-  }, [done]);
+  }, [done, error]);
 
-  if (unmount) return null;
-  const pct = Math.round(Math.min(100, progress));
+  if (unmount && !error) return null;
+  const activeStage = stageForProgress(nativeProgress);
+  const timeLabel = `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`;
+  const stalledSeconds = Math.floor((Date.now() - lastProgressAt) / 1000);
+  const phaseLabel = nativeProgress === 85 && nativeDetail
+    ? `${BOOT_PROGRESS_DETAILS[85]} · ${nativeDetail}`
+    : BOOT_PROGRESS_DETAILS[nativeProgress]
+    || BOOT_STAGES[activeStage]?.detail
+    || nativeDetail
+    || 'Aguardando o runtime';
+  const progressLabel = nativeProgress > 0 ? `Etapa nativa ${nativeProgress}` : 'Inicializando o runtime';
+  const activityLabel = nativeProgress < 0
+    ? 'RPCS3 reportou uma falha'
+    : stalledSeconds > 30
+      ? `Sem novo marco há ${Math.floor(stalledSeconds / 60)}m ${stalledSeconds % 60}s; operação nativa ainda não confirmou avanço`
+      : 'RPCS3 está processando esta etapa';
   return (
     <>
       {/* Opaque full-screen backdrop hides the biome-cycling canvas behind the gauge until settled. */}
       <div className={`loading-backdrop${done ? ' loading-backdrop--done' : ''}`} aria-hidden="true" />
       <div
-        className={`loading-gauge${done ? ' loading-gauge--done' : ''}`}
-      role="progressbar"
-      aria-valuenow={pct}
-      aria-valuemin={0}
-      aria-valuemax={100}
-      aria-label="Loading game"
+        className={`loading-gauge${done && !error ? ' loading-gauge--done' : ''}${error ? ' loading-gauge--error' : ''}`}
+      role="status"
+      aria-live="polite"
+      aria-label={error ? 'Falha ao carregar o jogo' : 'Carregando jogo'}
     >
-      <div className="loading-gauge__spinner" aria-hidden="true" />
-      <div className="loading-gauge__label">{done ? 'Ready' : 'Booting PS3 — loading game…'}</div>
-      <div className="loading-gauge__track">
-        <div className="loading-gauge__fill" style={{ width: `${pct}%` }} />
+      <div className="loading-gauge__heading">
+        <div className="loading-gauge__spinner" aria-hidden="true" />
+        <div>
+          <div className="loading-gauge__label">{error ? 'Não foi possível iniciar o jogo' : done ? 'Jogo pronto' : 'Carregando jogo'}</div>
+          <div className="loading-gauge__elapsed">{error ? 'Verifique o log para mais detalhes' : `Tempo decorrido ${timeLabel}`}</div>
+        </div>
       </div>
-      <div className="loading-gauge__pct">{pct}%</div>
+      {error ? <div className="loading-gauge__error">{error}</div> : <>
+        <div className="loading-gauge__stages">
+          {BOOT_STAGES.map((stage, index) => {
+            const complete = done || index < activeStage;
+            const active = !done && index === activeStage;
+            return <div className={`loading-stage${complete ? ' loading-stage--complete' : ''}${active ? ' loading-stage--active' : ''}`} key={stage.title}>
+              <span className="loading-stage__indicator" aria-hidden="true">{complete ? '✓' : active ? <span className="loading-stage__spinner" /> : '·'}</span>
+              <span className="loading-stage__copy"><span className="loading-stage__title">{stage.title}</span>{active && <span className="loading-stage__detail">{BOOT_PROGRESS_DETAILS[nativeProgress] || stage.detail}</span>}</span>
+            </div>;
+          })}
+        </div>
+        <div className="loading-gauge__native" aria-live="polite">
+          <span>{progressLabel}</span><span>{phaseLabel}</span>
+        </div>
+        <div className="loading-gauge__activity"><span className={`loading-gauge__activity-dot${stalledSeconds > 30 ? ' loading-gauge__activity-dot--stalled' : ''}`} />{activityLabel}</div>
+      </>}
       </div>
     </>
   );
@@ -230,6 +460,7 @@ function App() {
   };
 
   const showPanel = !bootHidden && state.value !== 'loaded';
+  const canBoot = state.value === 'initialized' || state.value === 'firmware installed';
 
   return (
     <div className="App">
@@ -253,11 +484,11 @@ function App() {
               type="file"
               accept=".iso,.bin,.pkg,.elf,.self"
               onChange={onPickFile}
-              disabled={state.value !== 'initialized'}
+              disabled={!canBoot}
             />
           </div>
           <div style={{ marginTop: 12 }}>
-            <button onClick={onBootXmb} disabled={state.value !== 'initialized'}>
+            <button onClick={onBootXmb} disabled={!canBoot}>
               Boot XMB
             </button>
           </div>

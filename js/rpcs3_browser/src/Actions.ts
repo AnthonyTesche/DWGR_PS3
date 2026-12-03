@@ -16,6 +16,30 @@ export const init = createAsyncThunk<void>('init',
     }
 );
 
+const waitForBoot = () => new Promise<void>((resolve, reject) => {
+    const started = Date.now();
+    let previous = -999;
+    const poll = () => {
+        let progress: number;
+        try {
+            progress = Rpcs3Module.getBootProgress();
+        } catch (error) {
+            reject(new Error(`Runtime wasm parou durante o boot: ${String(error)}`));
+            return;
+        }
+        if (progress !== previous) {
+            const detail = Rpcs3Module.getBootDetail?.() || '';
+            console.log(`[boot] native progress=${progress}${detail ? ` detail=${detail}` : ''}`);
+            previous = progress;
+        }
+        if (progress === 6) return resolve();
+        if (progress < 0) return reject(new Error('RPCS3 não conseguiu iniciar o jogo.'));
+        if (Date.now() - started > 10 * 60 * 1000) return reject(new Error('Tempo limite ao iniciar o jogo.'));
+        window.setTimeout(poll, 500);
+    };
+    poll();
+});
+
 // Boot routing. PS3 accepts:
 //   .self / .elf        → raw PPU executable; written to MEMFS, BootElf
 //   .iso / .bin / .pkg  → disc image / package; streamed via DiscImageDevice
@@ -43,11 +67,16 @@ export const bootFile = createAsyncThunk<void, File>('bootFile',
             Rpcs3Module.FS.close(stream);
             URL.revokeObjectURL(url);
             Rpcs3Module.bootElf(fileName);
+            await waitForBoot();
         } else {
             // .iso / .bin / .pkg are too large for MEMFS — stream via the
             // disc bridge instead. The C++ side calls back on demand.
-            Rpcs3Module.discImageDevice.setFile(file);
+            // Large PS3 images must stay range backed; preloading a BD-ROM
+            // can allocate tens of gigabytes in the browser process.
+            await Rpcs3Module.discImageDevice.setFile(file);
+            Rpcs3Module.setDiscImageSize(file.size >>> 0, Math.floor(file.size / 4294967296) >>> 0);
             Rpcs3Module.bootDiscImage(fileName);
+            await waitForBoot();
         }
     }
 );
@@ -72,11 +101,22 @@ export const installFirmware = createAsyncThunk<void, File>('installFirmware',
             fs.close(stream);
         }
 
+        console.log(`[firmware] invoking native installer for MEMFS PUP (${file.size} bytes)`);
         Rpcs3Module.installFirmware(path);
         await new Promise<void>((resolve, reject) => {
             const started = Date.now();
+            let lastStatus = 0;
             const poll = () => {
-                const status = Rpcs3Module.getFirmwareInstallStatus();
+                let status: number;
+                try {
+                    status = Rpcs3Module.getFirmwareInstallStatus();
+                } catch (error) {
+                    return reject(new Error(`Runtime wasm parou durante a instalação: ${String(error)}`));
+                }
+                if (status !== lastStatus) {
+                    console.log(`[firmware] native installer status=${status}`);
+                    lastStatus = status;
+                }
                 if (status === 2) return resolve();
                 if (status < 0) return reject(new Error('RPCS3 não conseguiu instalar este firmware.'));
                 if (Date.now() - started > 30 * 60 * 1000) return reject(new Error('Tempo limite ao instalar firmware.'));

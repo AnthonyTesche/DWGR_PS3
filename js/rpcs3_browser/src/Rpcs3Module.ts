@@ -64,6 +64,9 @@ let module_overrides: { [k: string]: any } = {
         return baseURL + '/' + path;
     },
     mainScriptUrlOrBlob: "",
+    onAbort: (reason: any) => {
+        console.error('[Rpcs3Module] WASM runtime aborted:', reason);
+    },
     printErr: printErrFiltered,
 };
 // Silence stdout entirely when ignore_log (default); otherwise still rate-limit it (logGate) so heavy per-frame

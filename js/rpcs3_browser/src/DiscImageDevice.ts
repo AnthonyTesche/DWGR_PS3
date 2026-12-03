@@ -1,93 +1,112 @@
-// Streams a PS3 ISO / .bin / .pkg from the user-selected File into the WASM
-// heap. The C++ side (JsDiscBridge::ReadAt) calls read() via MAIN_THREAD_EM_ASM
-// then polls isDone().
-//
-// IMPORTANT (perf/deadlock): the original async path —
-//   file.slice(off,len).arrayBuffer().then(buf => HEAPU8.set(buf, dst))
-// round-trips through the browser MAIN thread and completes on a *microtask*.
-// As the WebGPU render loop ramps up it monopolises the main thread, starving
-// that microtask, so the disc read's doneFlag never flips and the C++ ReadAt
-// poll-loop spins forever — hanging EE ResourceLoop's data.vfs reads. That is
-// the recurring producer-consumer "deadlock" (main waits on resources that
-// never decompress because the producer is stuck mid-read).
-//
-// FIX: preload the entire image into a Uint8Array once (setFile), then serve
-// reads SYNCHRONOUSLY (a single memcpy inside the MAIN_THREAD_EM_ASM call, no
-// async, no polling). One quick main-thread slot per read — render-loop-proof.
+// The PS3 VFS performs synchronous reads. A dedicated worker waits on a
+// shared mailbox and uses FileReaderSync so emulation never depends on the
+// browser main thread's event loop.
 export default class DiscImageDevice {
     module: any;
-    doneFlag: Boolean;
     file: File | null;
-    discData: Uint8Array | null;
+    readCount: number;
+    worker: Worker | null;
 
     constructor(module: any) {
         this.module = module;
-        this.doneFlag = false;
         this.file = null;
-        this.discData = null;
-    }
-
-    read(dstPtr: number, offset: number, size: number) {
-        if (!this.file) {
-            throw new Error("No file set.");
-        }
-        this.doneFlag = false;
-        // wasm passes the >2GiB heap pointer as a signed i32 (negative); coerce
-        // to the real unsigned address before indexing HEAPU8.
-        const dst = dstPtr >>> 0;
-
-        // FAST PATH: whole disc resident in memory → synchronous copy, no async.
-        if (this.discData) {
-            try {
-                const end = Math.min(offset + size, this.discData.length);
-                if (end > offset) {
-                    this.module.HEAPU8.set(this.discData.subarray(offset, end), dst);
-                }
-            } catch (e) {
-                console.error('[DiscImageDevice] sync HEAPU8.set failed @0x' + dst.toString(16) +
-                    ' off=' + offset + ' size=' + size + ' heapLen=' + (this.module.HEAPU8 ? this.module.HEAPU8.length : -1), e);
-            }
-            this.doneFlag = true;
-            return;
-        }
-
-        // FALLBACK: disc not fully preloaded yet (early boot) → async slice read.
-        const subsection = this.file.slice(offset, offset + size);
-        subsection.arrayBuffer().then((value: ArrayBuffer) => {
-            try {
-                this.module.HEAPU8.set(new Uint8Array(value), dst);
-            } catch (e) {
-                console.error('[DiscImageDevice] async HEAPU8.set failed @0x' + dst.toString(16) + ' size=' + size, e);
-            }
-            this.doneFlag = true;
-        }).catch((err: any) => {
-            console.error('[DiscImageDevice] slice.arrayBuffer() rejected @0x' + offset.toString(16) + ' size=' + size, err);
-            this.doneFlag = true;
-        });
+        this.readCount = 0;
+        this.worker = null;
     }
 
     getFileSize() {
-        if (!this.file) {
-            throw new Error("No file set.");
-        }
+        if (!this.file) throw new Error("No file set.");
         return this.file.size;
     }
 
-    isDone() {
-        return this.doneFlag;
-    }
-
-    setFile(file: File) {
+    setFile(file: File): Promise<void> {
+        this.worker?.terminate();
         this.file = file;
-        this.discData = null;
-        // Preload the whole image into memory so reads can be served synchronously
-        // (see read()). ~300MB for a PS3 disc — fits alongside the wasm heap.
-        file.arrayBuffer().then((buf: ArrayBuffer) => {
-            this.discData = new Uint8Array(buf);
-            console.log('[DiscImageDevice] disc preloaded into memory: ' + buf.byteLength +
-                ' bytes — synchronous reads enabled (render-loop-proof)');
-        }).catch((e: any) => {
-            console.error('[DiscImageDevice] disc preload failed (staying on async path)', e);
+
+        const source = `
+            self.onmessage = ({data}) => {
+                if (data.type !== 'init') return;
+                const file = data.file;
+                const memory = data.memory;
+                const fixedBuffer = data.buffer;
+                const mailbox = data.mailbox >>> 0;
+                const view = new Int32Array(memory ? memory.buffer : fixedBuffer, mailbox, 7);
+                let seen = Atomics.load(view, 0);
+                let firstRead = true;
+                self.postMessage({ type: 'ready' });
+
+                for (;;) {
+                    let request = Atomics.load(view, 0);
+                    if (request === seen) {
+                        // Timed waits also recover if the wasm futex wake is
+                        // missed across the C++/JS boundary.
+                        Atomics.wait(view, 0, seen, 100);
+                        continue;
+                    }
+
+                    const dst = view[3] >>> 0;
+                    const offset = (view[4] >>> 0) + (view[5] >>> 0) * 4294967296;
+                    const size = view[6] >>> 0;
+                    let bytesRead = 0;
+                    if (firstRead) self.postMessage({ type: 'read-start', offset, size });
+                    try {
+                        const length = Math.min(size, Math.max(0, file.size - offset));
+                        const data = new FileReaderSync().readAsArrayBuffer(file.slice(offset, offset + length));
+                        new Uint8Array(memory ? memory.buffer : fixedBuffer, dst, data.byteLength).set(new Uint8Array(data));
+                        bytesRead = data.byteLength;
+                    } catch (error) {
+                        self.postMessage({ type: 'read-error', message: String(error), offset, size });
+                    }
+
+                    Atomics.store(view, 2, bytesRead);
+                    Atomics.store(view, 1, request);
+                    Atomics.notify(view, 1);
+                    if (firstRead) {
+                        self.postMessage({ type: 'read', bytesRead, offset, size });
+                        firstRead = false;
+                    }
+                    seen = request;
+                }
+            };
+        `;
+        const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+        this.worker = new Worker(url);
+
+        const memory = this.module.wasmMemory || this.module.asm?.memory || null;
+        return new Promise<void>((resolve, reject) => {
+            const worker = this.worker!;
+            let firstRead = true;
+            const readyTimeout = window.setTimeout(() => {
+                worker.terminate();
+                reject(new Error('O worker de leitura da imagem não iniciou.'));
+            }, 10000);
+            worker.onmessage = ({ data }) => {
+                if (data.type === 'ready') {
+                    window.clearTimeout(readyTimeout);
+                    URL.revokeObjectURL(url);
+                    console.log('[DiscImageDevice] reader worker ready');
+                    resolve();
+                } else if (data.type === 'read-start' && firstRead) {
+                    console.log(`[DiscImageDevice] first range read requested (${data.size} bytes at ${data.offset})`);
+                } else if (data.type === 'read-error') {
+                    console.error(`[DiscImageDevice] read failed at ${data.offset}: ${data.message}`);
+                } else if (data.type === 'read' && firstRead) {
+                    firstRead = false;
+                    console.log(`[DiscImageDevice] first range read complete (${data.bytesRead}/${data.size} bytes at ${data.offset})`);
+                }
+            };
+            worker.onerror = (event) => {
+                window.clearTimeout(readyTimeout);
+                URL.revokeObjectURL(url);
+                reject(new Error(`Erro no worker de leitura da imagem: ${event.message}`));
+            };
+            worker.postMessage({
+                type: 'init',
+                file,
+                memory,
+                buffer: this.module.HEAPU8.buffer,
+                mailbox: this.module.getDiscReadMailboxAddress(),
+            });
         });
     }
 }
