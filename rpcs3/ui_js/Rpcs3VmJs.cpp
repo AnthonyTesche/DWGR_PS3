@@ -5,6 +5,8 @@
 #include <thread>
 #include <set>
 #include <string>
+#include <atomic>
+#include <algorithm>
 
 #include "JsDiscBridge.h"
 
@@ -30,10 +32,15 @@
 
 #ifdef HAS_EMUCORE
 #include "Emu/System.h"
+#include "Emu/VFS.h"
 #include "Emu/system_config.h"
 #include "Emu/system_config_types.h"
 #include "Emu/vfs_config.h"
 #include "Utilities/File.h"
+#include "Crypto/key_vault.h"
+#include "Crypto/unself.h"
+#include "Loader/PUP.h"
+#include "Loader/TAR.h"
 #include "JsDiscFile.h"
 #include "Emu/RSX/GSFrameBase.h"
 #include "Emu/RSX/Null/NullGSRender.h"
@@ -52,6 +59,7 @@ namespace fs {
 	extern std::unique_ptr<file_base> (*g_emscripten_open_disc_file)();
 }
 extern std::string g_booted_disc_path;
+static std::atomic<int> g_firmware_install_status{0};
 
 #include "util/logs.hpp"
 
@@ -129,7 +137,7 @@ void CRpcs3VmJs::CreateVM()
 	// resolves to a config-dir-relative path on host (/home/web_user/
 	// .config/rpcs3/dev_flash/ under Emscripten); our preload writes to
 	// /dev_flash/ directly to keep the JS-side code simple.
-	g_cfg_vfs.dev_flash.from_string("/dev_flash/");
+	g_cfg_vfs.dev_flash.from_string("/home/web_user/.config/rpcs3/dev_flash/");
 
 	// "Potato" config — minimize memory + work for the wasm32 POC. The
 	// wasm linear-memory hard cap is 4 GiB (MAXIMUM_MEMORY in
@@ -406,6 +414,123 @@ void CRpcs3VmJs::BootDiscImage(std::string path)
 	// file is recognised as a PS3 disc image — see Loader/ISO.cpp's
 	// iso_archive::mount + Loader/disc.cpp's get_disc_type.
 	Boot(path, "", /*direct=*/true);
+}
+
+void CRpcs3VmJs::InstallFirmware(std::string path)
+{
+#ifdef HAS_EMUCORE
+	int expected = 0;
+	if (!g_firmware_install_status.compare_exchange_strong(expected, 1))
+	{
+		printf("[Firmware] installation already started (status=%d)\n", expected);
+		return;
+	}
+
+	std::thread([path = std::move(path)]()
+	{
+		auto fail = [](const char* reason)
+		{
+			printf("[Firmware] installation failed: %s\n", reason);
+			g_firmware_install_status.store(-1);
+		};
+
+		Emu.GracefulShutdown(false);
+		fs::file pup_file(path);
+		if (!pup_file)
+		{
+			fail("could not open selected PUP file");
+			return;
+		}
+
+		pup_object pup(std::move(pup_file));
+		if (pup.operator pup_error() != pup_error::ok)
+		{
+			printf("[Firmware] invalid PUP: %s\n", pup.get_formatted_error().c_str());
+			fail("PUP validation failed");
+			return;
+		}
+
+		fs::file update_files_file = pup.get_file(0x300);
+		if (!update_files_file)
+		{
+			fail("PUP has no update package table");
+			return;
+		}
+
+		tar_object update_files(update_files_file);
+		auto packages = update_files.get_filenames();
+		packages.erase(std::remove_if(packages.begin(), packages.end(), [](const std::string& name)
+		{
+			return !name.starts_with("dev_flash_");
+		}), packages.end());
+		if (packages.empty())
+		{
+			fail("PUP contains no dev_flash packages");
+			return;
+		}
+
+		const std::string dev_flash_path = g_cfg_vfs.get_dev_flash();
+		fs::create_path(dev_flash_path);
+		if (!vfs::mount("/dev_flash", dev_flash_path))
+		{
+			fail("could not mount the local dev_flash directory");
+			return;
+		}
+
+		printf("[Firmware] installing %zu firmware packages\n", packages.size());
+		for (const auto& package_name : packages)
+		{
+			auto package_stream = update_files.get_file(package_name);
+			if (!package_stream)
+			{
+				fail("could not read a firmware package");
+				return;
+			}
+			if (package_stream->m_file_handler)
+			{
+				package_stream->m_file_handler->handle_file_op(*package_stream, 0, package_stream->get_size(umax), nullptr);
+			}
+
+			fs::file package_file = fs::make_stream(std::move(package_stream->data));
+			SCEDecrypter decrypter(package_file);
+			if (!decrypter.LoadHeaders() || !decrypter.LoadMetadata(SCEPKG_ERK, SCEPKG_RIV) || !decrypter.DecryptData())
+			{
+				fail("RPCS3 could not decode a firmware package");
+				return;
+			}
+
+			auto package_contents = decrypter.MakeFile();
+			if (package_contents.size() < 3 || package_contents[2].size() < 3)
+			{
+				fail("decoded firmware package is incomplete");
+				return;
+			}
+			tar_object dev_flash_tar(package_contents[2]);
+			if (!dev_flash_tar.extract())
+			{
+				fail("RPCS3 could not extract a firmware package");
+				return;
+			}
+		}
+
+		update_files_file.close();
+		Emu.Init();
+		g_firmware_install_status.store(2);
+		printf("[Firmware] installation complete\n");
+	}).detach();
+#else
+	(void)path;
+	printf("[Firmware] emulator core is not linked\n");
+#endif
+}
+
+int CRpcs3VmJs::GetFirmwareInstallStatus() const
+{
+#ifdef HAS_EMUCORE
+	return g_firmware_install_status.load();
+#else
+	return -1;
+#endif
 }
 
 void CRpcs3VmJs::BootXmb()

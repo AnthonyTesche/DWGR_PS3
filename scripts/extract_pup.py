@@ -13,12 +13,9 @@ Usage:
     python3 scripts/extract_pup.py PS3UPDAT.PUP out/dev_flash/
 
 Notes:
-  - The PUP/TAR formats are simple enough that we don't need rpcs3's
-    binaries. Standard library `tarfile` handles both the outer and
-    nested TARs.
-  - Only the un-encrypted entries land in dev_flash. The SELF/SPRX files
-    are still SCE-encrypted but rpcs3 unwraps them at runtime via its
-    decryption module, so we don't need to touch encryption here.
+  Firmware update entries are SCE packages and must be processed by
+  RPCS3's supported firmware installer. This diagnostic script only
+  extracts raw TAR payloads; it does not decrypt SCE packages.
 """
 
 import io
@@ -27,6 +24,7 @@ import struct
 import sys
 import tarfile
 from pathlib import Path
+from pathlib import PurePosixPath
 
 # PUPHeader (rpcs3/Loader/PUP.h):
 #   le_t<u64> magic            — "SCEUF\0\0\0" (LE — i.e. raw bytes "SCEUF\0\0\0")
@@ -50,9 +48,18 @@ UPDATE_FILES_ENTRY_ID = 0x300
 def parse_pup(pup_path: Path):
     """Yield (entry_id, bytes) for each file inside the PUP."""
     data = pup_path.read_bytes()
+    if len(data) < PUP_HEADER.size:
+        raise SystemExit("PUP is shorter than its header.")
     magic, pkg_ver, img_ver, file_count, header_len, data_len = PUP_HEADER.unpack_from(data, 0)
     if magic != b"SCEUF\x00\x00\x00":
         raise SystemExit(f"Bad PUP magic: {magic!r}")
+    if file_count > 65536:
+        raise SystemExit(f"Unreasonable PUP file count: {file_count}")
+    table_end = PUP_HEADER.size + file_count * PUP_FILE_ENTRY.size
+    if header_len < table_end or header_len > len(data):
+        raise SystemExit(f"Invalid PUP header length: {header_len}")
+    if data_len > len(data) - header_len:
+        raise SystemExit("PUP data length exceeds the input file.")
 
     print(f"  PUP package_version=0x{pkg_ver:016x} image_version=0x{img_ver:016x}")
     print(f"  files={file_count} header_len={header_len} data_len={data_len}")
@@ -64,6 +71,8 @@ def parse_pup(pup_path: Path):
     entries = []
     for _ in range(file_count):
         entry_id, data_offset, data_length, _pad = PUP_FILE_ENTRY.unpack_from(data, off)
+        if data_offset > len(data) or data_length > len(data) - data_offset:
+            raise SystemExit(f"PUP entry 0x{entry_id:x} exceeds the input file.")
         entries.append((entry_id, data_offset, data_length))
         off += PUP_FILE_ENTRY.size
 
@@ -73,6 +82,7 @@ def parse_pup(pup_path: Path):
 
 def extract_dev_flash(pup_path: Path, out_dir: Path) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
+    output_root = out_dir.resolve()
 
     update_files_bytes = None
     for entry_id, blob in parse_pup(pup_path):
@@ -86,6 +96,12 @@ def extract_dev_flash(pup_path: Path, out_dir: Path) -> int:
     print(f"  update_files.tar size={len(update_files_bytes)} bytes")
 
     extracted = 0
+    outer_magic = update_files_bytes[:4]
+    if outer_magic == b"SCE\x00":
+        raise SystemExit(
+            "PUP entry 0x300 is an SCE package table in this firmware. "
+            "Install it with RPCS3; this helper only reads raw TAR payloads."
+        )
     with tarfile.open(fileobj=io.BytesIO(update_files_bytes), mode="r|") as outer:
         for member in outer:
             if not member.name.startswith("dev_flash_") or not member.isfile():
@@ -95,12 +111,26 @@ def extract_dev_flash(pup_path: Path, out_dir: Path) -> int:
                 continue
             print(f"  → unpacking nested TAR {member.name} ({member.size} bytes)")
             nested_data = nested.read()
+            if nested_data.startswith(b"SCE\x00"):
+                raise SystemExit(
+                    f"{member.name} is an encrypted SCE package; use RPCS3's firmware installer."
+                )
             try:
                 with tarfile.open(fileobj=io.BytesIO(nested_data), mode="r|") as inner:
                     for f in inner:
                         if not f.isfile():
                             continue
-                        dst = out_dir / f.name.lstrip("/")
+                        # TAR paths are untrusted. Strip the firmware's
+                        # conventional leading slash, then reject traversal
+                        # and platform-specific separators before writing.
+                        normalized = f.name.replace("\\", "/").lstrip("/")
+                        relative = PurePosixPath(normalized)
+                        if (not normalized or relative.is_absolute() or
+                                any(part in ("", ".", "..") for part in relative.parts)):
+                            raise SystemExit(f"Unsafe path in firmware TAR: {f.name!r}")
+                        dst = output_root.joinpath(*relative.parts).resolve()
+                        if os.path.commonpath((str(output_root), str(dst))) != str(output_root):
+                            raise SystemExit(f"Firmware path escapes output directory: {f.name!r}")
                         dst.parent.mkdir(parents=True, exist_ok=True)
                         with inner.extractfile(f) as src, open(dst, "wb") as out:
                             out.write(src.read())

@@ -170,6 +170,7 @@ set_target_properties(Rpcs3 PROPERTIES OUTPUT_NAME "Rpcs31024")
 target_link_options(Rpcs3 PRIVATE "--bind")
 target_link_options(Rpcs3 PRIVATE "-sMODULARIZE=1")
 target_link_options(Rpcs3 PRIVATE "-sEXPORT_ES6=1")
+target_link_options(Rpcs3 PRIVATE "-sINCOMING_MODULE_JS_API=['locateFile','mainScriptUrlOrBlob','print','printErr']")
 
 if(ENABLE_WEBGPU)
     target_compile_definitions(Rpcs3 PRIVATE HAS_WEBGPU)

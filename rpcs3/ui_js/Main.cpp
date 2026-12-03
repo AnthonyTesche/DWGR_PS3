@@ -289,6 +289,14 @@ namespace
 	{
 		if (g_virtualMachine) g_virtualMachine->BootXmb();
 	}
+	void installFirmware(std::string path)
+	{
+		if (g_virtualMachine) g_virtualMachine->InstallFirmware(std::move(path));
+	}
+	int getFirmwareInstallStatus()
+	{
+		return g_virtualMachine ? g_virtualMachine->GetFirmwareInstallStatus() : -1;
+	}
 	void pause()       { if (g_virtualMachine) g_virtualMachine->Pause();  }
 	void resume()      { if (g_virtualMachine) g_virtualMachine->Resume(); }
 	void stop()        { if (g_virtualMachine) g_virtualMachine->Stop();   }
@@ -337,6 +345,8 @@ EMSCRIPTEN_BINDINGS(rpcs3_js_module)
 	emscripten::function("bootElf",                 &bootElf);
 	emscripten::function("bootDiscImage",           &bootDiscImage);
 	emscripten::function("bootXmb",                 &bootXmb);
+	emscripten::function("installFirmware",          &installFirmware);
+	emscripten::function("getFirmwareInstallStatus",  &getFirmwareInstallStatus);
 	emscripten::function("pause",                   &pause);
 	emscripten::function("resume",                  &resume);
 	emscripten::function("stop",                    &stop);

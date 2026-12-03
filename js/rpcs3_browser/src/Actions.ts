@@ -52,11 +52,50 @@ export const bootFile = createAsyncThunk<void, File>('bootFile',
     }
 );
 
+export const installFirmware = createAsyncThunk<void, File>('installFirmware',
+    async (file, thunkAPI) => {
+        if (!file.name.toLowerCase().endsWith('.pup')) {
+            return thunkAPI.rejectWithValue('Selecione PS3UPDAT.PUP');
+        }
+        if (file.size < 48) return thunkAPI.rejectWithValue('Arquivo PUP vazio ou inválido');
+
+        const path = '/work/PS3UPDAT.PUP';
+        const fs = Rpcs3Module.FS;
+        const stream = fs.open(path, 'w+');
+        try {
+            const chunkSize = 8 * 1024 * 1024;
+            for (let offset = 0; offset < file.size; offset += chunkSize) {
+                const chunk = new Uint8Array(await file.slice(offset, offset + chunkSize).arrayBuffer());
+                fs.write(stream, chunk, 0, chunk.length, offset);
+            }
+        } finally {
+            fs.close(stream);
+        }
+
+        Rpcs3Module.installFirmware(path);
+        await new Promise<void>((resolve, reject) => {
+            const started = Date.now();
+            const poll = () => {
+                const status = Rpcs3Module.getFirmwareInstallStatus();
+                if (status === 2) return resolve();
+                if (status < 0) return reject(new Error('RPCS3 não conseguiu instalar este firmware.'));
+                if (Date.now() - started > 30 * 60 * 1000) return reject(new Error('Tempo limite ao instalar firmware.'));
+                window.setTimeout(poll, 500);
+            };
+            poll();
+        });
+    }
+);
+
 const reducer = createReducer(initialState, (builder) => (
     builder
         .addCase(init.fulfilled, (state) => {
             console.log("init");
             state.value = "initialized";
+            return state;
+        })
+        .addCase(init.rejected, (state, action) => {
+            state.value = `initialization failed: ${action.error.message}`;
             return state;
         })
         .addCase(bootFile.fulfilled, (state) => {
@@ -65,6 +104,18 @@ const reducer = createReducer(initialState, (builder) => (
         })
         .addCase(bootFile.rejected, (state, action) => {
             state.value = `loading failed: ${action.error.message}`;
+            return state;
+        })
+        .addCase(installFirmware.pending, (state) => {
+            state.value = 'installing firmware';
+            return state;
+        })
+        .addCase(installFirmware.fulfilled, (state) => {
+            state.value = 'firmware installed';
+            return state;
+        })
+        .addCase(installFirmware.rejected, (state, action) => {
+            state.value = `firmware installation failed: ${action.error.message || action.payload}`;
             return state;
         })
 ));

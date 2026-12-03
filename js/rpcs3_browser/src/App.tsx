@@ -1,7 +1,7 @@
 import './App.css';
 import { ChangeEvent, useState, useEffect, useRef } from 'react';
 import { Rpcs3Module } from './Rpcs3Module';
-import { useAppDispatch, useAppSelector, bootFile, init } from "./Actions";
+import { useAppDispatch, useAppSelector, bootFile, installFirmware, init } from "./Actions";
 import { getRunnableGame } from './Games';
 
 // Fixed-ROM fileserver — matches Play!'s `loadFixedRomAndState=true` flow
@@ -212,6 +212,12 @@ function App() {
     }
   };
 
+  const onPickFirmware = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) dispatch(installFirmware(file));
+    e.target.value = '';
+  };
+
   const onBootXmb = () => {
     // No file — try the XMB. The C++ side will refuse if no firmware is
     // installed, but it's a handy smoke test for the init path.
@@ -235,6 +241,12 @@ function App() {
           <h2>RPCS3 — WebGPU PS3 emulator (POC)</h2>
           <div style={{ marginBottom: 12, opacity: 0.75, fontSize: 13 }}>
             Status: {state.value}
+          </div>
+          <div style={{ marginBottom: 12 }}>
+            <label>
+              Install PS3 firmware (.PUP):{' '}
+              <input type="file" accept=".pup" onChange={onPickFirmware} disabled={state.value !== 'initialized' && state.value !== 'firmware installed'} />
+            </label>
           </div>
           <div>
             <input

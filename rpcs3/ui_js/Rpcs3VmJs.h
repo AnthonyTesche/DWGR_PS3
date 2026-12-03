@@ -57,6 +57,11 @@ public:
 	// true) which then calls Emu.GracefulShutdown(false) + Emu.BootGame.
 	void BootDiscImage(std::string path);
 
+	// Install a user-selected PS3 firmware PUP through RPCS3's native
+	// installer code. The PUP stays in the browser's local MEMFS.
+	void InstallFirmware(std::string path);
+	int GetFirmwareInstallStatus() const;
+
 	// Boot the XMB / firmware front-end (vsh.self). Requires firmware to
 	// have been installed into the OPFS-backed dev_flash mount. Mirrors
 	// main_window::BootVSH → Boot(g_cfg_vfs.get_dev_flash() +
