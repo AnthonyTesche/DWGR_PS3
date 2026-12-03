@@ -14,12 +14,70 @@
 #include <cstdint>
 #include <atomic>
 #include <string>
+#include <algorithm>
+#include <cstring>
+#include <chrono>
 
 #include <emscripten/bind.h>
 #include <emscripten/val.h>
 #include <emscripten/html5.h>
 
+#include "../Emu/Memory/vm.h"
+#include "../Emu/IdManager.h"
+#include "../Emu/Cell/PPUFunction.h"
+#include "../Emu/Cell/PPUThread.h"
+#include "../Emu/Cell/SPUThread.h"
+#include "../Emu/Cell/lv2/sys_spu.h"
+
+extern std::vector<std::string> g_ppu_function_names;
+
+extern std::atomic<std::uint32_t> g_boot_main_ppu_cia;
+extern std::atomic<std::uint32_t> g_boot_main_ppu_opcode;
+extern std::atomic<std::uint32_t> g_boot_main_ppu_lr;
+extern std::atomic<std::uint32_t> g_boot_main_ppu_r3;
+extern std::atomic<std::uint32_t> g_boot_main_ppu_r4;
+extern std::atomic<std::uint32_t> g_boot_main_ppu_r31;
+extern std::atomic<std::uint32_t> g_boot_main_ppu_r11;
+extern std::atomic<std::uint32_t> g_boot_ppu_thread_pc[16];
+extern std::atomic<std::uint32_t> g_boot_ppu_thread_created[16];
+extern std::atomic<std::uint32_t> g_boot_ppu_thread_started[16];
+extern std::atomic<std::uint32_t> g_boot_ppu_thread_entry[16];
+extern std::atomic<std::uint32_t> g_boot_ppu_thread_toc[16];
+extern std::atomic<std::uint32_t> g_boot_ppu_thread_creator[16];
+extern std::atomic<std::uint32_t> g_boot_ppu_thread_create_cia[16];
+extern std::atomic<std::uint32_t> g_boot_ppu_thread_create_lr[16];
+extern std::atomic<std::uint32_t> g_boot_ppu_thread_arg[16];
+extern std::atomic<std::uint32_t> g_boot_ppu_thread_lr[16];
+extern std::atomic<std::uint32_t> g_boot_ppu_thread_r3[16];
+extern std::atomic<std::uint32_t> g_boot_ppu_thread_r4[16];
+extern std::atomic<std::uint32_t> g_boot_ppu_thread_r31[16];
+extern std::atomic<std::uint32_t> g_boot_wait_flag_addr;
+extern std::atomic<std::uint32_t> g_boot_wait_expected_addr;
+extern std::atomic<std::uint32_t> g_boot_wait_store_count;
+extern std::atomic<std::uint32_t> g_boot_wait_store_addr;
+extern std::atomic<std::uint32_t> g_boot_wait_store_value;
+extern std::atomic<std::uint32_t> g_boot_wait_store_cia;
+extern std::atomic<std::uint32_t> g_boot_wait_store_thread;
+extern std::atomic<std::uint32_t> g_boot_wait_store_kind;
+extern std::atomic<std::uint32_t> g_boot_spurs_addr;
+extern std::atomic<std::uint32_t> g_boot_spurs_handler_id;
+extern std::atomic<std::uint32_t> g_boot_spurs_handler_pc;
+extern std::atomic<std::uint32_t> g_boot_spurs_handler_lr;
+extern std::atomic<std::uint32_t> g_boot_spurs_flags;
+extern std::atomic<std::uint32_t> g_boot_spurs_handler_flags;
+extern std::atomic<std::uint32_t> g_boot_spurs_runnable_mask;
+extern std::atomic<std::uint32_t> g_boot_spurs_ready_mask;
+extern std::atomic<std::uint32_t> g_boot_spurs_ready_total;
+extern std::atomic<std::uint32_t> g_boot_spurs_signal1;
+extern std::atomic<std::uint32_t> g_boot_spurs_signal2;
+extern std::atomic<std::uint32_t> g_boot_spurs_group_id;
+extern std::atomic<std::uint32_t> g_boot_spurs_group_state;
+extern std::atomic<std::uint32_t> g_boot_spurs_group_running;
+extern std::atomic<std::uint32_t> g_boot_spurs_spu_id[8];
+extern std::atomic<std::uint32_t> g_boot_spurs_workload_diag[16];
+
 #include "Rpcs3VmJs.h"
+#include "JsDiscBridge.h"
 #include "InputProviderEmscripten.h"
 #ifdef HAS_WEBGPU
 #include "GSH_WebGPUJs.h"
@@ -96,7 +154,10 @@ extern "C" {
 int main(int argc, const char** argv)
 {
 	printf("RPCS3 (WebGPU POC) - main()\n");
-	return 0;
+	// The browser keeps using exported RPCS3/Embind functions after main().
+	// With pthreads enabled, Emscripten otherwise drops callbacks when main
+	// returns because the runtime keepalive counter is zero.
+	emscripten_exit_with_live_runtime();
 }
 
 // Browser → emulator keyboard bridge.
@@ -275,8 +336,17 @@ extern "C" void recreateWebGPUDevice(emscripten::val device, emscripten::val ada
 #endif // HAS_WEBGPU
 
 // ───────── small embind surface used by the React UI ─────────
+extern std::atomic<uint64_t> g_browser_disc_size;
 namespace
 {
+	void setDiscImageSize(uint32_t low, uint32_t high)
+	{
+		g_browser_disc_size.store((static_cast<uint64_t>(high) << 32) | low, std::memory_order_release);
+	}
+	uint32_t getDiscReadMailboxAddress()
+	{
+		return static_cast<uint32_t>(get_disc_read_mailbox_address());
+	}
 	void bootElf(std::string path)
 	{
 		if (g_virtualMachine) g_virtualMachine->BootElf(std::move(path));
@@ -296,6 +366,188 @@ namespace
 	int getFirmwareInstallStatus()
 	{
 		return g_virtualMachine ? g_virtualMachine->GetFirmwareInstallStatus() : -1;
+	}
+	int getBootProgress()
+	{
+		return g_virtualMachine ? g_virtualMachine->GetBootProgress() : -1;
+	}
+	std::string getBootDetail()
+	{
+		return g_virtualMachine ? g_virtualMachine->GetBootDetail() : std::string{};
+	}
+	uint32_t getBootMainPpuCia()
+	{
+		return g_boot_main_ppu_cia.load(std::memory_order_relaxed);
+	}
+	std::string getBootMainPpuState()
+	{
+		char state[1536]{};
+		const std::uint32_t cia = g_boot_main_ppu_cia.load(std::memory_order_relaxed);
+		const std::uint32_t r3 = g_boot_main_ppu_r3.load(std::memory_order_relaxed);
+		const std::uint32_t lr = g_boot_main_ppu_lr.load(std::memory_order_relaxed);
+		const std::uint32_t r31 = g_boot_main_ppu_r31.load(std::memory_order_relaxed);
+		const bool r3_readable = r3 < 0xfffffffdu && vm::check_addr(r3, vm::page_readable) && vm::check_addr(r3 + 2, vm::page_readable);
+		const u16 r3_first = r3_readable ? reinterpret_cast<be_t<u16>*>(vm::base(r3))->value() : 0;
+		const u16 r3_wait = r3_readable ? reinterpret_cast<be_t<u16>*>(vm::base(r3 + 2))->value() : 0;
+		std::size_t used = std::snprintf(state, sizeof(state), "CIA=0x%x op=0x%08x LR=0x%x r3=0x%x r3mem=%04x/%04x r4=0x%x r11=0x%x r31=0x%x mem=%08x/%08x/%08x [",
+			cia,
+			g_boot_main_ppu_opcode.load(std::memory_order_relaxed),
+			g_boot_main_ppu_lr.load(std::memory_order_relaxed),
+			r3, r3_first, r3_wait,
+			g_boot_main_ppu_r4.load(std::memory_order_relaxed),
+			g_boot_main_ppu_r11.load(std::memory_order_relaxed), r31,
+			vm::check_addr(r31, vm::page_readable) ? reinterpret_cast<be_t<u32>*>(vm::base(r31))->value() : 0,
+			vm::check_addr(r31 + 0x6c, vm::page_readable) ? reinterpret_cast<be_t<u32>*>(vm::base(r31 + 0x6c))->value() : 0,
+			vm::check_addr(r31 + 0x78, vm::page_readable) ? reinterpret_cast<be_t<u32>*>(vm::base(r31 + 0x78))->value() : 0);
+		for (int offset = -64; offset <= 32 && used + 16 < sizeof(state); offset += 4)
+		{
+			const std::uint32_t addr = cia + static_cast<std::uint32_t>(offset);
+			const std::uint32_t word = vm::check_addr(addr, vm::page_executable)
+				? reinterpret_cast<be_t<u32>*>(vm::base(addr))->value() : 0;
+			const int written = std::snprintf(state + used, sizeof(state) - used, "%s%+d:%08x", offset == -16 ? "" : " ", offset, word);
+			if (written < 0) break;
+			used += static_cast<std::size_t>(written);
+		}
+		if (r3 < 0xfffffff0u)
+		{
+			for (u32 offset = 4; offset <= 14 && used + 16 < sizeof(state); offset += 2)
+			{
+				const u16 word = vm::check_addr(r3 + offset, vm::page_readable)
+					? reinterpret_cast<be_t<u16>*>(vm::base(r3 + offset))->value() : 0;
+				const int written = std::snprintf(state + used, sizeof(state) - used, " r3+%x=%04x", offset, word);
+				if (written < 0) break;
+				used += static_cast<std::size_t>(written);
+			}
+		}
+		if (lr >= 16 && lr < 0x60000000u)
+		{
+			for (s32 offset = -16; offset <= 16 && used + 20 < sizeof(state); offset += 4)
+			{
+				const u32 addr = lr + static_cast<u32>(offset);
+				const u32 word = vm::check_addr(addr, vm::page_executable)
+					? reinterpret_cast<be_t<u32>*>(vm::base(addr))->value() : 0;
+				const int written = std::snprintf(state + used, sizeof(state) - used, " lr%+d:%08x", offset, word);
+				if (written < 0) break;
+				used += static_cast<std::size_t>(written);
+			}
+		}
+		std::snprintf(state + std::min(used, sizeof(state) - 2), 2, "]");
+		return state;
+	}
+	std::string getBootPpuThreads()
+	{
+		char state[4096]{};
+		const u32 flag_addr = g_boot_wait_flag_addr.load(std::memory_order_relaxed);
+		const u32 expected_addr = g_boot_wait_expected_addr.load(std::memory_order_relaxed);
+		const u32 flag_value = vm::check_addr(flag_addr, vm::page_readable)
+			? reinterpret_cast<be_t<u32>*>(vm::base(flag_addr))->value() : 0;
+		const u32 expected_value = vm::check_addr(expected_addr, vm::page_readable)
+			? reinterpret_cast<be_t<u32>*>(vm::base(expected_addr))->value() : 0;
+		std::size_t used = std::snprintf(state, sizeof(state), "wait 0x%x=%x/0x%x=%x writes=%u last[k%u tid%x pc%x 0x%x=%x]", flag_addr, flag_value, expected_addr, expected_value,
+			g_boot_wait_store_count.load(std::memory_order_relaxed),
+			g_boot_wait_store_kind.load(std::memory_order_relaxed),
+			g_boot_wait_store_thread.load(std::memory_order_relaxed),
+			g_boot_wait_store_cia.load(std::memory_order_relaxed),
+			g_boot_wait_store_addr.load(std::memory_order_relaxed),
+			g_boot_wait_store_value.load(std::memory_order_relaxed));
+		const int spurs_written = std::snprintf(state + used, sizeof(state) - used,
+			" spurs@%x handler=SpursHdlr0#%x pc=%x lr=%x f=%x hf=%x run=%08x ready=%08x:%u sig=%x/%x tg=%x:%u/%u spu=%x,%x,%x,%x,%x,%x,%x,%x",
+			g_boot_spurs_addr.load(std::memory_order_relaxed),
+			g_boot_spurs_handler_id.load(std::memory_order_relaxed), g_boot_spurs_handler_pc.load(std::memory_order_relaxed),
+			g_boot_spurs_handler_lr.load(std::memory_order_relaxed), g_boot_spurs_flags.load(std::memory_order_relaxed),
+			g_boot_spurs_handler_flags.load(std::memory_order_relaxed), g_boot_spurs_runnable_mask.load(std::memory_order_relaxed),
+			g_boot_spurs_ready_mask.load(std::memory_order_relaxed), g_boot_spurs_ready_total.load(std::memory_order_relaxed),
+			g_boot_spurs_signal1.load(std::memory_order_relaxed), g_boot_spurs_signal2.load(std::memory_order_relaxed),
+			g_boot_spurs_group_id.load(std::memory_order_relaxed), g_boot_spurs_group_state.load(std::memory_order_relaxed),
+			g_boot_spurs_group_running.load(std::memory_order_relaxed),
+			g_boot_spurs_spu_id[0].load(std::memory_order_relaxed), g_boot_spurs_spu_id[1].load(std::memory_order_relaxed),
+			g_boot_spurs_spu_id[2].load(std::memory_order_relaxed), g_boot_spurs_spu_id[3].load(std::memory_order_relaxed),
+			g_boot_spurs_spu_id[4].load(std::memory_order_relaxed), g_boot_spurs_spu_id[5].load(std::memory_order_relaxed),
+			g_boot_spurs_spu_id[6].load(std::memory_order_relaxed), g_boot_spurs_spu_id[7].load(std::memory_order_relaxed));
+		if (spurs_written > 0 && static_cast<std::size_t>(spurs_written) < sizeof(state) - used)
+			used += static_cast<std::size_t>(spurs_written);
+		for (u32 i = 0; i < 16; i++)
+		{
+			const u32 diag = g_boot_spurs_workload_diag[i].load(std::memory_order_relaxed);
+			const u32 signal = g_boot_spurs_signal1.load(std::memory_order_relaxed) & (0x8000u >> i);
+			const int written = std::snprintf(state + used, sizeof(state) - used, " w%u:s%u/m%x/r%u/p%x/q%u", i,
+				diag & 0xffu, (diag >> 8) & 0xffu, (diag >> 16) & 0xffu, diag >> 24, signal ? 1u : 0u);
+			if (written < 0 || static_cast<std::size_t>(written) >= sizeof(state) - used) break;
+			used += static_cast<std::size_t>(written);
+		}
+	static std::chrono::steady_clock::time_point next_live_sample{};
+	static std::string live_snapshot;
+	const auto now = std::chrono::steady_clock::now();
+	if (now >= next_live_sample)
+	{
+		next_live_sample = now + std::chrono::milliseconds(250);
+		live_snapshot.clear();
+		const u32 handler_id = g_boot_spurs_handler_id.load(std::memory_order_relaxed);
+		if (auto handler = idm::get<named_thread<ppu_thread>>(handler_id, [](auto&) {}))
+		{
+			const auto name = handler->ppu_tname.load();
+			char diag[256]{};
+			std::snprintf(diag, sizeof(diag), " livePpu#%x:%s pc=%x lr=%x e=%x/t=%x st=%x", handler_id,
+				name ? name->c_str() : "?", handler->get_pc(), static_cast<u32>(handler->lr),
+				static_cast<u32>(+handler->entry_func.addr), static_cast<u32>(+handler->entry_func.rtoc),
+				static_cast<u32>(+handler->state.load()));
+			live_snapshot = diag;
+		}
+		for (u32 i = 0; i < 8; i++)
+		{
+			const u32 spu_id = g_boot_spurs_spu_id[i].load(std::memory_order_relaxed);
+			if (!spu_id) continue;
+			if (auto spu = idm::get<named_thread<spu_thread>>(spu_id, [](auto&) {}))
+			{
+				const u32 pc = spu->pc;
+				const u32 opcode = pc <= SPU_LS_SIZE - sizeof(u32) && !(pc & 3)
+					? reinterpret_cast<const be_t<u32>*>(spu->ls + pc)->value() : 0;
+				const auto name = spu->spu_tname.load();
+				char diag[256]{};
+				std::snprintf(diag, sizeof(diag), " liveSpu%u#%x:%s pc=%x st=%x op=%08x", i, spu_id,
+					name ? name->c_str() : "?", pc, static_cast<u32>(+spu->state.load()), opcode);
+				live_snapshot += diag;
+			}
+		}
+	}
+	if (!live_snapshot.empty() && used < sizeof(state) - 1)
+	{
+		const int written = std::snprintf(state + used, sizeof(state) - used, "%s", live_snapshot.c_str());
+		if (written > 0 && static_cast<std::size_t>(written) < sizeof(state) - used)
+			used += static_cast<std::size_t>(written);
+	}
+		for (std::uint32_t i = 0; i < 16; ++i)
+		{
+			const auto cia = g_boot_ppu_thread_pc[i].load(std::memory_order_relaxed);
+			const auto created = g_boot_ppu_thread_created[i].load(std::memory_order_relaxed);
+			const auto started = g_boot_ppu_thread_started[i].load(std::memory_order_relaxed);
+			const auto entry = g_boot_ppu_thread_entry[i].load(std::memory_order_relaxed);
+			const auto toc = g_boot_ppu_thread_toc[i].load(std::memory_order_relaxed);
+			const auto creator = g_boot_ppu_thread_creator[i].load(std::memory_order_relaxed);
+			const auto create_cia = g_boot_ppu_thread_create_cia[i].load(std::memory_order_relaxed);
+			const auto create_lr = g_boot_ppu_thread_create_lr[i].load(std::memory_order_relaxed);
+			const auto arg = g_boot_ppu_thread_arg[i].load(std::memory_order_relaxed);
+			if (!created && !started && !cia) continue;
+			const auto hle_base = g_fxo->is_init<ppu_function_manager>() ? g_fxo->get<ppu_function_manager>().addr : 0;
+			const u32 fn_index = hle_base && entry >= hle_base ? (entry - hle_base) / 8 : 0xffffffffu;
+			const char* fn_name = fn_index < g_ppu_function_names.size() && !g_ppu_function_names[fn_index].empty()
+				? g_ppu_function_names[fn_index].c_str() : "?";
+			const auto instruction = [cia](u32 offset)
+			{
+				const u32 address = cia + offset;
+				return vm::check_addr(address, vm::page_executable)
+					? reinterpret_cast<be_t<u32>*>(vm::base(address))->value() : 0u;
+			};
+			const int written = std::snprintf(state + used, sizeof(state) - used, "%s%x:c%u/s%u@0x%x[%08x,%08x,%08x,%08x] lr=%x r3=%x r4=%x r31=%x e=%x/t=%x[%s] from=%x@%x/lr%x arg=%x", used ? " " : "", i, created, started, cia,
+				instruction(0), instruction(4), instruction(8), instruction(12),
+				g_boot_ppu_thread_lr[i].load(std::memory_order_relaxed),
+				g_boot_ppu_thread_r3[i].load(std::memory_order_relaxed),
+				g_boot_ppu_thread_r4[i].load(std::memory_order_relaxed),
+				g_boot_ppu_thread_r31[i].load(std::memory_order_relaxed), entry, toc, fn_name, creator, create_cia, create_lr, arg);
+			if (written < 0 || static_cast<std::size_t>(written) >= sizeof(state) - used) break;
+			used += static_cast<std::size_t>(written);
+		}
+		return state;
 	}
 	void pause()       { if (g_virtualMachine) g_virtualMachine->Pause();  }
 	void resume()      { if (g_virtualMachine) g_virtualMachine->Resume(); }
@@ -344,9 +596,16 @@ EMSCRIPTEN_BINDINGS(rpcs3_js_module)
 {
 	emscripten::function("bootElf",                 &bootElf);
 	emscripten::function("bootDiscImage",           &bootDiscImage);
+	emscripten::function("setDiscImageSize",        &setDiscImageSize);
+	emscripten::function("getDiscReadMailboxAddress", &getDiscReadMailboxAddress);
 	emscripten::function("bootXmb",                 &bootXmb);
 	emscripten::function("installFirmware",          &installFirmware);
 	emscripten::function("getFirmwareInstallStatus",  &getFirmwareInstallStatus);
+	emscripten::function("getBootProgress",            &getBootProgress);
+	emscripten::function("getBootDetail",              &getBootDetail);
+	emscripten::function("getBootMainPpuCia",          &getBootMainPpuCia);
+	emscripten::function("getBootMainPpuState",        &getBootMainPpuState);
+	emscripten::function("getBootPpuThreads",          &getBootPpuThreads);
 	emscripten::function("pause",                   &pause);
 	emscripten::function("resume",                  &resume);
 	emscripten::function("stop",                    &stop);

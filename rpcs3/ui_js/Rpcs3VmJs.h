@@ -61,6 +61,8 @@ public:
 	// installer code. The PUP stays in the browser's local MEMFS.
 	void InstallFirmware(std::string path);
 	int GetFirmwareInstallStatus() const;
+	int GetBootProgress() const;
+	std::string GetBootDetail() const;
 
 	// Boot the XMB / firmware front-end (vsh.self). Requires firmware to
 	// have been installed into the OPFS-backed dev_flash mount. Mirrors

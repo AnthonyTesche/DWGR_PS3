@@ -8,6 +8,10 @@
 #include <atomic>
 #include <algorithm>
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten/threading.h>
+#endif
+
 #include "JsDiscBridge.h"
 
 // Implementation mirrors rpcs3qt/main_window.cpp's bootIsoAct → BootISO →
@@ -32,7 +36,6 @@
 
 #ifdef HAS_EMUCORE
 #include "Emu/System.h"
-#include "Emu/VFS.h"
 #include "Emu/system_config.h"
 #include "Emu/system_config_types.h"
 #include "Emu/vfs_config.h"
@@ -59,7 +62,69 @@ namespace fs {
 	extern std::unique_ptr<file_base> (*g_emscripten_open_disc_file)();
 }
 extern std::string g_booted_disc_path;
-static std::atomic<int> g_firmware_install_status{0};
+std::atomic<int> g_firmware_install_status{0};
+std::atomic<int> g_boot_progress{0};
+std::atomic<u32> g_boot_main_ppu_cia{0};
+std::atomic<u32> g_boot_main_ppu_opcode{0};
+std::atomic<u32> g_boot_main_ppu_lr{0};
+std::atomic<u32> g_boot_main_ppu_r3{0};
+std::atomic<u32> g_boot_main_ppu_r4{0};
+std::atomic<u32> g_boot_main_ppu_r31{0};
+std::atomic<u32> g_boot_main_ppu_r11{0};
+std::atomic<u32> g_boot_ppu_thread_pc[16]{};
+std::atomic<u32> g_boot_ppu_thread_created[16]{};
+std::atomic<u32> g_boot_ppu_thread_started[16]{};
+std::atomic<u32> g_boot_ppu_thread_entry[16]{};
+std::atomic<u32> g_boot_ppu_thread_toc[16]{};
+std::atomic<u32> g_boot_ppu_thread_creator[16]{};
+std::atomic<u32> g_boot_ppu_thread_create_cia[16]{};
+std::atomic<u32> g_boot_ppu_thread_create_lr[16]{};
+std::atomic<u32> g_boot_ppu_thread_arg[16]{};
+std::atomic<u32> g_boot_ppu_thread_lr[16]{};
+std::atomic<u32> g_boot_ppu_thread_r3[16]{};
+std::atomic<u32> g_boot_ppu_thread_r4[16]{};
+std::atomic<u32> g_boot_ppu_thread_r31[16]{};
+std::atomic<u32> g_boot_wait_flag_addr{0};
+std::atomic<u32> g_boot_wait_expected_addr{0};
+std::atomic<u32> g_boot_wait_store_count{0};
+std::atomic<u32> g_boot_wait_store_addr{0};
+std::atomic<u32> g_boot_wait_store_value{0};
+std::atomic<u32> g_boot_wait_store_cia{0};
+std::atomic<u32> g_boot_wait_store_thread{0};
+std::atomic<u32> g_boot_wait_store_kind{0};
+std::atomic<u32> g_boot_spurs_addr{0};
+std::atomic<u32> g_boot_spurs_handler_id{0};
+std::atomic<u32> g_boot_spurs_handler_pc{0};
+std::atomic<u32> g_boot_spurs_handler_lr{0};
+std::atomic<u32> g_boot_spurs_flags{0};
+std::atomic<u32> g_boot_spurs_handler_flags{0};
+std::atomic<u32> g_boot_spurs_runnable_mask{0};
+std::atomic<u32> g_boot_spurs_ready_mask{0};
+std::atomic<u32> g_boot_spurs_ready_total{0};
+std::atomic<u32> g_boot_spurs_signal1{0};
+std::atomic<u32> g_boot_spurs_signal2{0};
+std::atomic<u32> g_boot_spurs_group_id{0};
+std::atomic<u32> g_boot_spurs_group_state{0xffffffffu};
+std::atomic<u32> g_boot_spurs_group_running{0};
+std::atomic<u32> g_boot_spurs_spu_id[8]{};
+std::atomic<u32> g_boot_spurs_workload_diag[16]{};
+char g_boot_detail[256]{};
+std::atomic<int> g_boot_failure_status{0};
+char g_boot_failure_detail[256]{};
+
+extern "C" void emcc_set_boot_failure_detail(const char* detail)
+{
+	if (!detail)
+	{
+		return;
+	}
+	const auto length = std::min(std::strlen(detail), sizeof(g_boot_failure_detail) - 1);
+	std::memcpy(g_boot_failure_detail, detail, length);
+	g_boot_failure_detail[length] = '\0';
+	g_boot_failure_status.store(1, std::memory_order_release);
+}
+std::atomic<bool> g_skip_first_load_init{true};
+std::atomic<uint64_t> g_browser_disc_size{0};
 
 #include "util/logs.hpp"
 
@@ -67,6 +132,15 @@ struct JseConsoleLogListener final : logs::listener
 {
 	void log(u64 /*stamp*/, const logs::message& msg, std::string_view prefix, std::string_view text) override
 	{
+		// Console callbacks from pthreads can block the emu worker while the
+		// browser main runtime is busy in the event loop. Keep browser logs on
+		// the main runtime thread; atomic boot progress carries worker state.
+#ifdef __EMSCRIPTEN__
+		if (!emscripten_is_main_runtime_thread())
+		{
+			return;
+		}
+#endif
 		// Drop low-severity spam (notice/trace) on wasm. The early-boot
 		// ppu_loader import/export flood is THOUSANDS of notice logs, each
 		// costing a slow emscripten->console->CDP round-trip that throttles
@@ -113,6 +187,8 @@ struct InitDiscFileCallback {
 		logs::listener::add(&g_consoleLogListener);
 	}
 } g_initDiscFileCallback;
+#else
+std::atomic<uint64_t> g_browser_disc_size{0};
 #endif
 
 CRpcs3VmJs* g_virtualMachine = nullptr;
@@ -295,31 +371,32 @@ void CRpcs3VmJs::Boot(const std::string& path, const std::string& title_id, bool
 	printf("[Rpcs3VmJs] Boot path='%s' title_id='%s' direct=%d\n",
 	       path.c_str(), title_id.c_str(), direct ? 1 : 0);
 
+	const bool needs_shutdown = m_status == Status::Running;
 	m_status = Status::Booting;
+	g_boot_progress.store(1);
 
 #ifdef HAS_EMUCORE
-	std::thread([this, path, title_id, direct]() {
-		printf("[Rpcs3VmJs] BootGame thread entered\n");
-		Emu.GracefulShutdown(false);
-		printf("[Rpcs3VmJs] Emu.GracefulShutdown(false) returned\n");
-
-		printf("[Rpcs3VmJs] calling Emu.BootGame(path='%s', tid='%s', direct=%d)...\n",
-			path.c_str(), title_id.c_str(), direct ? 1 : 0);
-		const auto error = Emu.BootGame(path, title_id, direct);
-		printf("[Rpcs3VmJs] Emu.BootGame returned: %d\n", static_cast<int>(error));
+	std::thread([this, path, title_id, direct, needs_shutdown]() {
+		g_boot_progress.store(2);
+		if (needs_shutdown)
+		{
+			Emu.GracefulShutdown(false);
+		}
+		g_boot_progress.store(3);
+		g_boot_progress.store(4);
+		// Browser builds currently have no per-game config picker or persistent
+		// YAML profile store. Use the global settings loaded by Emu.Init and skip
+		// RPCS3's native custom-config filesystem probes during boot.
+		const auto error = Emu.BootGame(path, title_id, direct, cfg_mode::database_config);
 		if (error != game_boot_result::no_errors)
 		{
-			printf("[Rpcs3VmJs] Emu.BootGame failed: %d\n", static_cast<int>(error));
+			g_boot_progress.store(-1);
 			m_status = Status::Stopped;
 			return;
 		}
-		printf("[Rpcs3VmJs] Emu.BootGame succeeded — path=%s\n", Emu.GetBoot().c_str());
-		printf("[Rpcs3VmJs] post-boot state: IsReady=%d IsStarting=%d IsRunning=%d IsStopped=%d\n",
-			Emu.IsReady() ? 1 : 0, Emu.IsStarting() ? 1 : 0,
-			Emu.IsRunning() ? 1 : 0, Emu.IsStopped() ? 1 : 0);
+		g_boot_progress.store(7);
 		if (Emu.IsReady())
 		{
-			printf("[Rpcs3VmJs] calling Emu.Run(true) to start PPU execution...\n");
 			Emu.Run(true);
 		}
 		// BootGame's autostart path leaves us in 'starting' state. On
@@ -328,9 +405,12 @@ void CRpcs3VmJs::Boot(const std::string& path, const std::string& title_id, bool
 		// rsx::thread, that callback fires automatically. Don't call
 		// RunPPU() here (would race with rsx::thread::on_task and can
 		// double-clear stop flags before RSX is ready).
-		printf("[Rpcs3VmJs] post-boot: deferring Run to rsx::thread::on_task\n");
 		m_bootPath = Emu.GetBoot();
 		m_status = Status::Running;
+		// RSX may enter RunPPU while BootGame is returning. Preserve that
+		// later milestone instead of overwriting it with the generic ready code.
+		int expected_progress = 7;
+		g_boot_progress.compare_exchange_strong(expected_progress, 6, std::memory_order_release);
 	}).detach();
 #else
 	// POC scaffold path — emucore not linked. Log the same milestones so
@@ -341,6 +421,7 @@ void CRpcs3VmJs::Boot(const std::string& path, const std::string& title_id, bool
 	       path.c_str(), title_id.c_str(), direct ? 1 : 0);
 	m_bootPath = path;
 	m_status = Status::Running;
+	g_boot_progress.store(6);
 #endif
 }
 
@@ -358,57 +439,6 @@ void CRpcs3VmJs::BootDiscImage(std::string path)
 	g_booted_disc_path = path;
 #endif
 
-	// Phase 2 smoke test (plan-poc-ps3-webgpu.md) — exercise the JS disc
-	// bridge before the emucore is hooked up, so we can confirm
-	// end-to-end streaming works even in the standalone build.
-	//
-	// MUST run on a worker thread: BootDiscImage is invoked from the
-	// embind entry point (main DOM thread). The bridge polls
-	// `Module.discImageDevice.isDone()` in a tight loop while waiting
-	// for File.slice() to resolve — and that .then() callback can only
-	// fire when the main thread is idle. So calling the bridge inline
-	// from main deadlocks. In the real boot path the same call lands on
-	// the PPU thread (a pthread worker), which is fine — this detached
-	// std::thread imitates that future caller.
-	//
-	// Reads:
-	//   - bytes [0, 16)      — usually zero on ISO9660/UDF system areas
-	//   - bytes [0x8000, 32) — ISO9660 Primary Volume Descriptor; offset
-	//                          0x8001 carries the "CD001" magic for plain
-	//                          ISO9660 disks. PS3 BD-ROMs are UDF + a
-	//                          second ISO9660 layer so this should match
-	//                          for most images served through the bridge.
-	std::thread([]() {
-		JsDiscBridge bridge;
-		if (!bridge.HasFile())
-		{
-			printf("[Rpcs3VmJs] JsDiscBridge: no file attached on Module.discImageDevice\n");
-			return;
-		}
-		const uint64_t totalSize = bridge.GetSize();
-		printf("[Rpcs3VmJs] JsDiscBridge: file attached, size=%llu bytes\n",
-		       static_cast<unsigned long long>(totalSize));
-
-		uint8_t head[16] = {};
-		const uint64_t got0 = bridge.ReadAt(0, head, sizeof(head));
-		printf("[Rpcs3VmJs] JsDiscBridge: read %llu bytes @ 0  → %02X %02X %02X %02X %02X %02X %02X %02X\n",
-		       static_cast<unsigned long long>(got0),
-		       head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7]);
-
-		if (totalSize >= 0x8000 + 16)
-		{
-			uint8_t pvd[16] = {};
-			const uint64_t got1 = bridge.ReadAt(0x8000, pvd, sizeof(pvd));
-			const bool magicOk = pvd[1] == 'C' && pvd[2] == 'D' && pvd[3] == '0' && pvd[4] == '0' && pvd[5] == '1';
-			printf("[Rpcs3VmJs] JsDiscBridge: read %llu bytes @ 0x8000 → %02X '%c%c%c%c%c' (CD001 magic %s)\n",
-			       static_cast<unsigned long long>(got1),
-			       pvd[0],
-			       pvd[1] ? pvd[1] : '.', pvd[2] ? pvd[2] : '.', pvd[3] ? pvd[3] : '.',
-			       pvd[4] ? pvd[4] : '.', pvd[5] ? pvd[5] : '.',
-			       magicOk ? "OK" : "miss");
-		}
-	}).detach();
-
 	// `direct=true` matches main_window::BootISO. The full Boot chain
 	// (Emu.BootGame) will resolve the path through iso_device when the
 	// file is recognised as a PS3 disc image — see Loader/ISO.cpp's
@@ -419,6 +449,7 @@ void CRpcs3VmJs::BootDiscImage(std::string path)
 void CRpcs3VmJs::InstallFirmware(std::string path)
 {
 #ifdef HAS_EMUCORE
+	printf("[Firmware] install request received for '%s'\n", path.c_str());
 	int expected = 0;
 	if (!g_firmware_install_status.compare_exchange_strong(expected, 1))
 	{
@@ -426,31 +457,35 @@ void CRpcs3VmJs::InstallFirmware(std::string path)
 		return;
 	}
 
-	std::thread([path = std::move(path)]()
+	// Emscripten's MEMFS syscalls proxy to the runtime thread. Keep both file
+	// access and PUP parsing on that thread; doing lseek/read from a pthread
+	// can wait forever when the runtime is already inside the browser loop.
+	fs::file pup_file(path);
+	if (!pup_file)
+	{
+		g_firmware_install_status.store(-1);
+		return;
+	}
+
+	auto install = [pup_file = std::move(pup_file)]() mutable
 	{
 		auto fail = [](const char* reason)
 		{
-			printf("[Firmware] installation failed: %s\n", reason);
+			(void)reason;
 			g_firmware_install_status.store(-1);
 		};
 
-		Emu.GracefulShutdown(false);
-		fs::file pup_file(path);
-		if (!pup_file)
-		{
-			fail("could not open selected PUP file");
-			return;
-		}
-
+		g_firmware_install_status.store(8);
 		pup_object pup(std::move(pup_file));
+		g_firmware_install_status.store(9);
 		if (pup.operator pup_error() != pup_error::ok)
 		{
-			printf("[Firmware] invalid PUP: %s\n", pup.get_formatted_error().c_str());
 			fail("PUP validation failed");
 			return;
 		}
 
 		fs::file update_files_file = pup.get_file(0x300);
+		g_firmware_install_status.store(10);
 		if (!update_files_file)
 		{
 			fail("PUP has no update package table");
@@ -471,13 +506,10 @@ void CRpcs3VmJs::InstallFirmware(std::string path)
 
 		const std::string dev_flash_path = g_cfg_vfs.get_dev_flash();
 		fs::create_path(dev_flash_path);
-		if (!vfs::mount("/dev_flash", dev_flash_path))
-		{
-			fail("could not mount the local dev_flash directory");
-			return;
-		}
+		// Emu.Init() already mounted /dev_flash during browser startup. Avoid
+		// remounting it while the emulator's global VFS is live.
 
-		printf("[Firmware] installing %zu firmware packages\n", packages.size());
+		g_firmware_install_status.store(11);
 		for (const auto& package_name : packages)
 		{
 			auto package_stream = update_files.get_file(package_name);
@@ -514,10 +546,10 @@ void CRpcs3VmJs::InstallFirmware(std::string path)
 		}
 
 		update_files_file.close();
-		Emu.Init();
 		g_firmware_install_status.store(2);
 		printf("[Firmware] installation complete\n");
-	}).detach();
+	};
+	install();
 #else
 	(void)path;
 	printf("[Firmware] emulator core is not linked\n");
@@ -531,6 +563,16 @@ int CRpcs3VmJs::GetFirmwareInstallStatus() const
 #else
 	return -1;
 #endif
+}
+
+int CRpcs3VmJs::GetBootProgress() const
+{
+	return g_boot_progress.load();
+}
+
+std::string CRpcs3VmJs::GetBootDetail() const
+{
+	return g_boot_failure_status.load(std::memory_order_acquire) ? g_boot_failure_detail : g_boot_detail;
 }
 
 void CRpcs3VmJs::BootXmb()

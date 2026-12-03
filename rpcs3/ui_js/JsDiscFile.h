@@ -19,13 +19,16 @@
 
 #ifdef HAS_EMUCORE
 
+#include <array>
+#include <mutex>
+
 #include "Utilities/File.h"
 #include "JsDiscBridge.h"
 
 class JsDiscFile final : public fs::file_base
 {
 public:
-	JsDiscFile();
+	JsDiscFile() = default;
 	~JsDiscFile() override = default;
 
 	fs::stat_t get_stat() override;
@@ -37,7 +40,13 @@ public:
 	u64 size() override;
 
 private:
+	static constexpr u64 read_cache_size = 64 * 1024;
+
 	JsDiscBridge m_bridge;
+	u64 m_read_cache_offset = static_cast<u64>(-1);
+	u64 m_read_cache_length = 0;
+	std::array<u8, read_cache_size> m_read_cache{};
+	std::mutex m_read_cache_mutex;
 	u64 m_pos = 0;
 	u64 m_cachedSize = 0;
 	bool m_sizeKnown = false;

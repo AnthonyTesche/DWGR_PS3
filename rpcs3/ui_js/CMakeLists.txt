@@ -170,7 +170,7 @@ set_target_properties(Rpcs3 PROPERTIES OUTPUT_NAME "Rpcs31024")
 target_link_options(Rpcs3 PRIVATE "--bind")
 target_link_options(Rpcs3 PRIVATE "-sMODULARIZE=1")
 target_link_options(Rpcs3 PRIVATE "-sEXPORT_ES6=1")
-target_link_options(Rpcs3 PRIVATE "-sINCOMING_MODULE_JS_API=['locateFile','mainScriptUrlOrBlob','print','printErr']")
+target_link_options(Rpcs3 PRIVATE "-sINCOMING_MODULE_JS_API=['locateFile','mainScriptUrlOrBlob','onAbort','print','printErr']")
 
 if(ENABLE_WEBGPU)
     target_compile_definitions(Rpcs3 PRIVATE HAS_WEBGPU)
@@ -178,10 +178,10 @@ if(ENABLE_WEBGPU)
     # webgpu/webgpu_cpp.h, not just the link-time runtime.
     target_compile_options(Rpcs3 PRIVATE "--use-port=emdawnwebgpu")
     target_link_options(Rpcs3 PRIVATE "-sEXPORTED_FUNCTIONS=['_main','_initVm','_initVmWebGPU','_recreateWebGPUDevice']")
-    target_link_options(Rpcs3 PRIVATE "-sEXPORTED_RUNTIME_METHODS=['ccall','FS','HEAP8','HEAPU8','HEAP32','HEAPF32','WebGPU','PThread','print','printErr','out','err']")
+    target_link_options(Rpcs3 PRIVATE "-sEXPORTED_RUNTIME_METHODS=['ccall','FS','HEAP8','HEAPU8','HEAP32','HEAPF32','wasmMemory','WebGPU','PThread','print','printErr','out','err']")
 else()
     target_link_options(Rpcs3 PRIVATE "-sEXPORTED_FUNCTIONS=['_main','_initVm']")
-    target_link_options(Rpcs3 PRIVATE "-sEXPORTED_RUNTIME_METHODS=['ccall','FS','HEAP8','HEAPU8','HEAP32','HEAPF32']")
+    target_link_options(Rpcs3 PRIVATE "-sEXPORTED_RUNTIME_METHODS=['ccall','FS','HEAP8','HEAPU8','HEAP32','HEAPF32','wasmMemory']")
 endif()
 
 target_link_options(Rpcs3 PRIVATE "-sFORCE_FILESYSTEM")
@@ -259,9 +259,6 @@ target_link_options(Rpcs3 PRIVATE "--profiling-funcs")
 # scheduler. ALLOW_NEW_THREADS=1 (default) lets us grow if needed.
 target_link_options(Rpcs3 PRIVATE "-sPTHREAD_POOL_SIZE=64")
 target_link_options(Rpcs3 PRIVATE "-sPTHREAD_POOL_SIZE_STRICT=0")
-# PTHREADS_DEBUG=1 was useful for the diagnostic in iteration v28 but
-# spams console for every worker message; disabled. Re-enable when
-# debugging pthread issues by uncommenting.
 # target_link_options(Rpcs3 PRIVATE "-sPTHREADS_DEBUG=1")
 # rpcs3 named_thread defaults to 8 MiB stack on native. Default
 # emscripten pthread stack is 64 KiB — too small. Bump to 4 MiB.

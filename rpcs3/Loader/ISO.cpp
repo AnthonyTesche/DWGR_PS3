@@ -12,8 +12,14 @@
 #include <stack>
 #include <cstdlib>
 
+#ifdef __EMSCRIPTEN__
+#include <atomic>
+extern std::atomic<int> g_boot_progress;
+#endif
+
 LOG_CHANNEL(sys_log, "SYS");
 LOG_CHANNEL(iso_log, "ISO");
+
 
 struct iso_sector
 {
@@ -63,7 +69,13 @@ static bool is_iso_file(iso_file& file, u64* size = nullptr)
 
 	char magic[5];
 
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(395);
+	#endif
 	file.read_at(32768ULL + 1, magic, 5);
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(396);
+	#endif
 
 	const bool ret = magic[0] == 'C' && magic[1] == 'D' && magic[2] == '0' && magic[3] == '0' && magic[4] == '1';
 
@@ -87,17 +99,32 @@ bool is_iso_file(const std::string& path, u64* size, bool* is_raw_device)
 	// "new_path" is updated with the raw device path in case "path" points to a BD drive
 	const bool raw_device = fs::get_optical_raw_device(path, &new_path);
 
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(391);
+	#endif
 	if (!raw_device && !fs::is_file(path))
 	{
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(392);
+		#endif
 		return false;
 	}
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(392);
+	#endif
 
 	if (is_raw_device)
 	{
 		*is_raw_device = raw_device;
 	}
 
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(393);
+	#endif
 	iso_file file(new_path);
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(394);
+	#endif
 
 	return is_iso_file(file, size);
 }
@@ -1485,7 +1512,7 @@ void iso_dir::rewind()
 
 bool iso_device::stat(const std::string& path, fs::stat_t& info)
 {
-	const auto relative_path = std::filesystem::relative(std::filesystem::path(path), std::filesystem::path(fs_prefix)).string();
+	const auto relative_path = std::filesystem::path(path).lexically_relative(std::filesystem::path(fs_prefix)).string();
 
 	const auto node = m_archive.retrieve(relative_path);
 
@@ -1507,13 +1534,12 @@ bool iso_device::stat(const std::string& path, fs::stat_t& info)
 		.mtime = meta.time,
 		.ctime = meta.time
 	};
-
 	return true;
 }
 
 bool iso_device::statfs(const std::string& path, fs::device_stat& info)
 {
-	const auto relative_path = std::filesystem::relative(std::filesystem::path(path), std::filesystem::path(fs_prefix)).string();
+	const auto relative_path = std::filesystem::path(path).lexically_relative(std::filesystem::path(fs_prefix)).string();
 
 	const auto node = m_archive.retrieve(relative_path);
 
@@ -1538,7 +1564,7 @@ bool iso_device::statfs(const std::string& path, fs::device_stat& info)
 
 std::unique_ptr<fs::file_base> iso_device::open(const std::string& path, bs_t<fs::open_mode> mode)
 {
-	const auto relative_path = std::filesystem::relative(std::filesystem::path(path), std::filesystem::path(fs_prefix)).string();
+	const auto relative_path = std::filesystem::path(path).lexically_relative(std::filesystem::path(fs_prefix)).string();
 
 	const auto node = m_archive.retrieve(relative_path);
 
@@ -1559,7 +1585,7 @@ std::unique_ptr<fs::file_base> iso_device::open(const std::string& path, bs_t<fs
 
 std::unique_ptr<fs::dir_base> iso_device::open_dir(const std::string& path)
 {
-	const auto relative_path = std::filesystem::relative(std::filesystem::path(path), std::filesystem::path(fs_prefix)).string();
+	const auto relative_path = std::filesystem::path(path).lexically_relative(std::filesystem::path(fs_prefix)).string();
 
 	const auto node = m_archive.retrieve(relative_path);
 

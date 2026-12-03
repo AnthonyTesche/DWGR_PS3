@@ -5,6 +5,10 @@
 
 #include "PUP.h"
 
+#include <atomic>
+
+extern std::atomic<int> g_firmware_install_status;
+
 pup_object::pup_object(fs::file&& file) : m_file(std::move(file))
 {
 	if (!m_file)
@@ -13,10 +17,13 @@ pup_object::pup_object(fs::file&& file) : m_file(std::move(file))
 		return;
 	}
 
+	g_firmware_install_status.store(80);
 	m_file.seek(0);
+	g_firmware_install_status.store(81);
 	PUPHeader m_header{};
 
 	const usz file_size = m_file.size();
+	g_firmware_install_status.store(82);
 
 	if (!m_file.read(m_header))
 	{
@@ -25,6 +32,7 @@ pup_object::pup_object(fs::file&& file) : m_file(std::move(file))
 		m_formatted_error = fmt::format("Too small PUP file to contain header: 0x%x", file_size);
 		return;
 	}
+	g_firmware_install_status.store(83);
 
 	if (m_header.magic != "SCEUF\0\0\0"_u64)
 	{
@@ -51,6 +59,7 @@ pup_object::pup_object(fs::file&& file) : m_file(std::move(file))
 		m_error = pup_error::header_file_count;
 		return;
 	}
+	g_firmware_install_status.store(84);
 
 	if (pup_error err = validate_hashes(); err != pup_error::ok)
 	{
@@ -86,6 +95,7 @@ pup_error pup_object::validate_hashes()
 	std::vector<u8> buffer;
 
 	const usz size = m_file.size();
+	g_firmware_install_status.store(86);
 
 	for (const PUPFileEntry& file : m_file_tbl)
 	{
@@ -97,12 +107,15 @@ pup_error pup_object::validate_hashes()
 		}
 
 		// Reuse buffer
+		g_firmware_install_status.store(87);
 		buffer.resize(file.data_length);
 		m_file.seek(file.data_offset);
 		m_file.read(buffer.data(), file.data_length);
+		g_firmware_install_status.store(88);
 
 		u8 output[20] = {};
 		sha1_hmac(PUP_KEY, sizeof(PUP_KEY), buffer.data(), buffer.size(), output);
+		g_firmware_install_status.store(89);
 
 		// Compare to hash entry
 		if (std::memcmp(output, m_hash_tbl[&file - m_file_tbl.data()].hash, 20) != 0)
