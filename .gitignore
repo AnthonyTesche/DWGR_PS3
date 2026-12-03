@@ -149,3 +149,13 @@ js/rpcs3_browser/src/Rpcs3*.wasm
 js/rpcs3_browser/public/dev_flash
 js/rpcs3_browser/public/PS3UPDAT.PUP
 js/rpcs3_browser/build
+
+# User-provided game dump and locally extracted PS3 content (never commit).
+/Dynasty.Warriors.Gundam.Reborn.PS3-DUPLEX/
+/PS3_GAME/
+/PS3_UPDATE/
+*.iso
+*.pup
+*.rap
+*.edat
+*.ird

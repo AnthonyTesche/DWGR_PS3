@@ -1,0 +1,70 @@
+# Volumes comprimidos da cópia local: não indexar os 9 GB no contexto.
+# AGENTS.md autoriza leitura de metadados e extração local direcionada quando necessária.
+Dynasty.Warriors.Gundam.Reborn.PS3-DUPLEX/*.rar
+Dynasty.Warriors.Gundam.Reborn.PS3-DUPLEX/*.r[0-9][0-9]
+
+# Controle de versão e metadados locais
+.git/
+.svn/
+.hg/
+.DS_Store
+Thumbs.db
+
+# Dependências e caches
+node_modules/
+bower_components/
+vendor/
+.cache/
+.parcel-cache/
+.vite/
+.turbo/
+.next/
+.nuxt/
+coverage/
+
+# Saídas geradas e artefatos de build
+dist/
+build/
+out/
+target/
+*.wasm
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.class
+
+# Logs e temporários
+*.log
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+
+# Grandes arquivos de mídia e imagens de disco não devem ser carregados no contexto.
+# Consulte apenas metadados ou documentação de licença quando necessário.
+*.iso
+*.bin
+*.cue
+*.pkg
+*.rap
+*.edat
+*.psarc
+*.img
+*.vob
+*.mp4
+*.mov
+*.wav
+*.mp3
+*.flac
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.tif
+*.tiff
