@@ -21,6 +21,7 @@ PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # artifacts in rpcs3/ui_js/Release/ — we'd need a second BUILD_DIR for that
 # branch if/when we add the wasm-ninja preset to CMakePresets.json.
 BUILD_DIR="$PROJECT_DIR/build_cmake/build/wasm-ninja"
+CORE_BUILD_DIR="${RPCS3_WASM_CORE_BUILD_DIR:-$PROJECT_DIR/build_cmake/build/wasm-core}"
 JS_SRC="$PROJECT_DIR/js/rpcs3_browser/src"
 JS_PUB="$PROJECT_DIR/js/rpcs3_browser/public"
 CMAKE_LISTS="$PROJECT_DIR/rpcs3/ui_js/CMakeLists.txt"
@@ -149,9 +150,31 @@ copy_outputs() {
     echo "  → Deployed ${name}.js + ${name}.wasm to js/rpcs3_browser/{src,public}/"
 }
 
-# Resolve the wasm-ninja preset. If CMakePresets.json has no wasm-ninja
-# entry yet, fall back to a manual emcmake invocation. Either way the
-# binary dir winds up at $BUILD_DIR.
+# Build the emucore first, then resolve the wasm-ninja preset. If
+# CMakePresets.json has no wasm-ninja entry, configure the browser target
+# directly with emcmake.
+configure_core() {
+    : "${EMSDK:?EMSDK env var not set — run \"source emsdk_env.sh\" first}"
+    mkdir -p "$CORE_BUILD_DIR"
+    ( cd "$CORE_BUILD_DIR" && emcmake "$CMAKE" \
+        -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DWITH_LLVM=OFF \
+        -DUSE_VULKAN=OFF \
+        -DUSE_FAUDIO=OFF \
+        -DUSE_DISCORD_RPC=OFF \
+        -DUSE_LIBEVDEV=OFF \
+        -DUSE_SDL=OFF \
+        -DUSE_SYSTEM_ZLIB=OFF \
+        -DZLIB_INCLUDE_DIRS="$PROJECT_DIR/3rdparty/zlib/zlib" \
+        -DCMAKE_C_FLAGS="-pthread -I$PROJECT_DIR/3rdparty/zlib/zlib" \
+        -DCMAKE_CXX_FLAGS=-pthread \
+        -DBUILD_RPCS3_TESTS=OFF \
+        -DBUILD_LLVM=OFF \
+        "$PROJECT_DIR" )
+    "$CMAKE" --build "$CORE_BUILD_DIR" --target rpcs3_emu
+}
+
 configure_and_build() {
     local webgpu="$1"
     local optsize="$2"
@@ -165,6 +188,7 @@ configure_and_build() {
         "$CMAKE" --preset wasm-ninja \
             -DENABLE_WEBGPU="${webgpu}" \
             -DOPTIMIZE_SIZE="${optsize}" \
+            -DRPCS3_WASM_CORE_BUILD_DIR="$CORE_BUILD_DIR" \
             ${CMAKE_EXTRA_FLAGS} 2>&1 | tail -5
         "$CMAKE" --build --preset wasm-ninja-release --target Rpcs3
     else
@@ -180,13 +204,16 @@ configure_and_build() {
             -DENABLE_WEBGPU="${webgpu}" \
             -DOPTIMIZE_SIZE="${optsize}" \
             -DHAS_EMUCORE=ON \
+            -DRPCS3_WASM_CORE_BUILD_DIR="$CORE_BUILD_DIR" \
             ${CMAKE_EXTRA_FLAGS} \
             "$PROJECT_DIR/rpcs3/ui_js" )
         "$CMAKE" --build "$BIN_DIR" --target Rpcs3
     fi
 }
 
-# Build each requested variant
+# Build the shared emucore once, then each requested memory variant.
+configure_core
+
 for variant in "${VARIANTS[@]}"; do
     name="Rpcs3${variant}"
     memory=$(memory_for "$variant")

@@ -137,6 +137,7 @@ js/rpcs3_browser/node_modules
 # ~120 MB per commit. Source lives in C++ / TS; binaries should never be
 # tracked.
 build_cmake/build/wasm-ninja/
+build_cmake/build/wasm-core/
 js/rpcs3_browser/public/Rpcs3*.js
 js/rpcs3_browser/public/Rpcs3*.wasm
 js/rpcs3_browser/src/Rpcs3*.js
