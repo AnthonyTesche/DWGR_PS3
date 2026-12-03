@@ -1,12 +1,13 @@
 # Instruções do projeto
 
 ## Objetivo
-- Este projeto busca executar *Dynasty Warriors: Gundam Reborn* (PS3, identificador BLES02057) no navegador por meio de WebAssembly. O usuário confirmou que tem permissão para usar a cópia local.
+- O alvo ativo do port é *Drakengard 3* (PS3 USA, BLUS31197), para execução no navegador por WebAssembly. O usuário confirmou que tem permissão para usar as cópias locais fornecidas.
 - Use este repositório como base de emulação PS3 e mantenha o port focado em fazer o jogo real iniciar e ficar jogável no browser; demonstrações visuais, mockups e telas de launcher não contam como conclusão.
 - Preserve os avisos e obrigações da licença GPL-2.0 da base RPCS3. Não redistribua firmware, imagem, arquivos do jogo, chaves ou outros dados fornecidos pelo usuário.
 - Não afirme boot, renderização, desempenho ou jogabilidade sem evidência observada no browser com este jogo.
 - Não implemente mecanismos para contornar DRM, criptografia, autenticação, proteções anticópia ou restrições da plataforma. O uso local autorizado da cópia não autoriza compartilhar chaves ou dados protegidos.
-- A pasta `Dynasty.Warriors.Gundam.Reborn.PS3-DUPLEX/` contém arquivos RAR divididos da cópia autorizada do usuário. Eles podem ser inspecionados, extraídos e usados localmente quando necessários ao port. Não os altere nem os distribua; mantenha outputs extraídos fora do repositório salvo necessidade técnica explícita.
+- O arquivo `Drakengard 3 (USA) (En,Fr).7z` fornecido pelo usuário é um dump de diretório PS3, não uma ISO. Ele pode ser inspecionado e extraído para testes locais; mantenha dump, imagem convertida e outputs fora do repositório e não os distribua.
+- A cópia anterior de *Dynasty Warriors: Gundam Reborn* foi usada para diagnóstico histórico; não presuma que seus resultados de boot se aplicam a *Drakengard 3*.
 
 ## Estado e descoberta
 - Antes de alterar código, examine apenas arquivos de texto relevantes do projeto: instruções locais, README, manifests, configuração de build e fontes.

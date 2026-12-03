@@ -156,9 +156,16 @@ copy_outputs() {
 configure_core() {
     : "${EMSDK:?EMSDK env var not set — run \"source emsdk_env.sh\" first}"
     mkdir -p "$CORE_BUILD_DIR"
+    local fetchcontent_mode="OFF"
+    # The first CMake configure fetches Abseil. Later rebuilds should reuse
+    # the populated FetchContent cache instead of repeatedly checking GitHub.
+    if [ -f "$CORE_BUILD_DIR/_deps/absl-src/CMakeLists.txt" ]; then
+        fetchcontent_mode="ON"
+    fi
     ( cd "$CORE_BUILD_DIR" && emcmake "$CMAKE" \
         -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
+        -DFETCHCONTENT_FULLY_DISCONNECTED="$fetchcontent_mode" \
         -DWITH_LLVM=OFF \
         -DUSE_VULKAN=OFF \
         -DUSE_FAUDIO=OFF \

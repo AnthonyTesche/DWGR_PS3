@@ -1,25 +1,24 @@
-# Estado do port: Dynasty Warriors: Gundam Reborn
+# Estado do port: Drakengard 3
 
-Alvo confirmado: versão PS3 europeia BLES02057, disponível localmente no arquivo multipartido `Dynasty.Warriors.Gundam.Reborn.PS3-DUPLEX/`.
+Alvo ativo: versão PS3 USA, ID `BLUS31197`. O arquivo local fornecido, `Drakengard 3 (USA) (En,Fr).7z`, é um dump de diretório PS3, não uma imagem de disco. O firmware e os arquivos do jogo permanecem fora do repositório.
 
 ## Estado atual
 
-- O arquivo local foi reconhecido como 65 volumes RAR e extraído integralmente para `/private/tmp/dwg3-reborn/` (cerca de 11 GB extraídos). A extração inclui `PS3_GAME/USRDIR/EBOOT.BIN`, `LINKDATA_PS3/` e `PS3_UPDATE/PS3UPDAT.PUP`. Os binários permanecem fora do repositório.
-- A base está na fork RPCS3 em `main`. O alvo wasm 2048 compila e linka com `HAS_EMUCORE`; compilação/link não demonstram inicialização do jogo.
-- O UI atual aceita arquivos `.iso`, `.bin`, `.pkg`, `.elf` e `.self`; não oferece seletor de diretório de jogo. A ponte C++ `JsDiscFile` é uma ponte de leitura de imagem de disco, não de árvore de arquivos extraída.
-- A interface aceita um `.PUP` selecionado pelo usuário e chama a rotina nativa do RPCS3 (`pup_object`, `SCEDecrypter`, `tar_object`). O PUP é gravado em blocos no MEMFS e os arquivos de firmware ficam em MEMFS, sem persistência entre recargas. Na validação browser com o PUP local de 204 MB, o runtime wasm encerrou durante o upload/processamento antes de retornar status; a instalação não está confirmada.
-- A inicialização da pasta de jogo extraída segue sem suporte. A ponte existente lê imagens de disco sob demanda; ela não mapeia diretórios locais nem lê `LINKDATA_PS3`.
-- O CMake do alvo wasm tem `HAS_EMUCORE` e caminho para `Emu.BootGame`, porém o checkout raso atual aponta para um commit inicial e inclui código marcado como POC/stub. A documentação de roadmap do próprio fork enumera bloqueios em execução PPU/SPU, inicialização de firmware, comandos RSX e desempenho.
+- O dump foi extraído para uso local e convertido em uma imagem ISO9660/Joliet com estrutura de disco PS3. A imagem de teste fica em `/private/tmp/Drakengard3-BLUS31197.iso` e não deve ser versionada nem distribuída.
+- O PUP local instala pelo fluxo do navegador e a ISO é reconhecida. A leitura do disco chega à execução do PPU principal; o cache de leitura de 64 KiB reduziu o tempo de varredura inicial de vários minutos para cerca de 30 segundos.
+- O jogo ainda não iniciou a renderização. O PPU principal fica em `CIA=0xe993ac`, repetindo uma espera por zero em `r3+2`, onde o valor observado é `0x0065`. Não foram observadas escritas que liberem essa espera nem threads PPU/SPU de trabalho ou frames do jogo.
+- Esta captura indica um bloqueio de inicialização no runtime/boot atual; não prova que a ISO esteja defeituosa. O diagnóstico da cópia anterior de *Dynasty Warriors: Gundam Reborn* é histórico e não se aplica automaticamente a este alvo.
+- `build_wasm.sh 2048` compila e linka o alvo WebGPU de 2048 MB. Compilar não demonstra que o jogo seja jogável.
 
-## Próximas etapas técnicas
+## Próximos passos
 
-1. Fixar uma revisão da fork em que o core emulador e o fluxo de boot estejam realmente integrados; verificar todos os patches locais antes de atualizar o checkout.
-2. Substituir MEMFS por armazenamento persistente apropriado (OPFS/WasmFS ou outro backend compatível com pthreads) para firmware e dados do usuário, sem empacotar conteúdo protegido no site ou no Git.
-3. Implementar carregamento da pasta de jogo via File System Access API/OPFS e adaptadores de filesystem no RPCS3, ou suportar uma imagem de disco PS3 válida por leitura sob demanda. Não copiar gigabytes para MEMFS.
-4. Inicializar RPCS3 e carregar BLES02057; corrigir primeiro erros determinísticos de boot observados nos logs.
-5. Confirmar comandos RSX reais, apresentação WebGPU e entrada do usuário. Medir memória e desempenho no navegador alvo; só então otimizar PPU/SPU e considerar AOT/JIT.
-6. Não distribuir jogo, firmware, chaves ou dados protegidos. A entrega futura deve receber dados locais do usuário e manter as licenças do emulador.
+1. Usar a amostra de registradores, memória ao redor de `r3` e instruções em `LR` para identificar a rotina que aguarda a inicialização.
+2. Seguir a rotina de criação de workers PPU/SPU e primitivas de sincronização no RPCS3; corrigir a causa no emulador, sem forçar flags da memória do jogo.
+3. Repetir um boot curto e confirmar que a espera progride; então investigar criação de SPU, comandos RSX e apresentação WebGPU.
+4. Validar entrada e áudio, depois medir memória e desempenho no navegador alvo.
 
-## Verificação alcançada
+## Verificações realizadas
 
-`unar` listou 65 volumes e completou a extração. `build_wasm.sh 2048` compilou e linkou o core wasm com os bindings do instalador; `npm run build` produziu a interface de produção. O app inicializou no browser, mas a instalação do PUP falhou por encerramento do runtime e o jogo ainda não foi iniciado; este port não está jogável. Próximo passo: reduzir o custo de upload (IndexedDB/OPFS ou stream de arquivo) e instrumentar o runtime para capturar o ponto de encerramento antes de tentar instalar novamente.
+- `build_wasm.sh 2048`: compilação e link concluídos, WASM de aproximadamente 12.9 MB.
+- Browser: PUP aceito, imagem reconhecida, execução chegou ao PPU em `0xe993ac`; após mais de dois minutos, o valor esperado continuava `0x0065`, sem frames observados.
+- Não versionar dumps, PUP, imagem convertida, chaves nem arquivos derivados da cópia do usuário.
