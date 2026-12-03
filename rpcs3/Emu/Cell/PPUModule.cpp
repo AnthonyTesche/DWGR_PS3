@@ -31,6 +31,9 @@
 #include "util/asm.hpp"
 
 LOG_CHANNEL(ppu_loader);
+#if defined(__EMSCRIPTEN__)
+extern std::atomic<int> g_boot_progress;
+#endif
 
 extern std::string ppu_get_function_name(const std::string& _module, u32 fnid);
 extern std::string ppu_get_variable_name(const std::string& _module, u32 vnid);
@@ -1068,6 +1071,9 @@ void ppu_manual_load_imports_exports(u32 imports_start, u32 imports_size, u32 ex
 {
 	auto& _main = g_fxo->get<main_ppu_module<lv2_obj>>();
 	auto& link = g_fxo->get<ppu_linkage_info>();
+#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(23985);
+#endif
 
 	ppu_module<lv2_obj> vm_all_fake_module{};
 	vm_all_fake_module.segs.emplace_back(ppu_segment{0x10000, 0 - 0x10000u, 1 /*LOAD*/, 0, 0 - 0x1000u, vm::base(0x10000)});
@@ -2097,16 +2103,26 @@ void ppu_unload_prx(const lv2_prx& prx)
 bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::string& elf_path, utils::serial* ar)
 {
 #if defined(__EMSCRIPTEN__)
-	printf("[ppu_load_exec] WASM32-BISECT entry; progs=%zu\n", elf.progs.size());
+	g_boot_progress.store(23981);
 #endif
 	if (elf != elf_error::ok)
 	{
 		return false;
 	}
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239815);
+	#endif
 
 	// Check if it is a standalone executable first
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239800);
+	#endif
+	int wasm_validation_index = 0;
 	for (const auto& prog : elf.progs)
 	{
+		#if defined(__EMSCRIPTEN__)
+		g_boot_progress.store(239800 + wasm_validation_index++);
+		#endif
 		if (prog.p_type == 0x1u /* LOAD */ && prog.p_memsz)
 		{
 			using addr_range = utils::address_range32;
@@ -2119,29 +2135,24 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 			}
 		}
 	}
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239809);
+	#endif
 
 #if defined(__EMSCRIPTEN__)
-	printf("[ppu_load_exec] WASM32-BISECT pre init_ppu_functions\n");
+	g_boot_progress.store(23982);
 #endif
 	init_ppu_functions(ar, false);
 #if defined(__EMSCRIPTEN__)
-	printf("[ppu_load_exec] WASM32-BISECT post init_ppu_functions\n");
+	g_boot_progress.store(23983);
+
 #endif
 
 	// Set for delayed initialization in ppu_initialize()
 	auto& _main = g_fxo->get<main_ppu_module<lv2_obj>>();
-#if defined(__EMSCRIPTEN__)
-	printf("[ppu_load_exec] WASM32-BISECT post fxo::get main_ppu_module\n");
-#endif
 
 	// Access linkage information object
-#if defined(__EMSCRIPTEN__)
-	printf("[ppu_load_exec] WASM32-BISECT pre g_fxo->get<ppu_linkage_info>\n");
-#endif
 	auto& link = g_fxo->get<ppu_linkage_info>();
-#if defined(__EMSCRIPTEN__)
-	printf("[ppu_load_exec] WASM32-BISECT post g_fxo->get<ppu_linkage_info> ptr=%p\n", reinterpret_cast<void*>(&link));
-#endif
 
 	// TLS information
 	u32 tls_vaddr = 0;
@@ -2195,8 +2206,8 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 
 	// Allocate memory at fixed positions
 #if defined(__EMSCRIPTEN__)
-	printf("[ppu_load_exec] WASM32-BISECT pre alloc-segs loop\n");
-	int _bs_idx = 0;
+
+	g_boot_progress.store(23986);
 #endif
 #if defined(__EMSCRIPTEN__)
 	// wasm32: elf.progs gets clobbered between iterations of the seg
@@ -2205,16 +2216,7 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 	// original storage is corrupted later. The snapshot lives on the
 	// loop's own stack frame so it's independent of caller state.
 	const auto progs_snapshot = elf.progs;
-	printf("[ppu_load_exec] WASM32-BISECT progs.data=%p progs.size=%zu sizeof(prog)=%zu snapshot.data=%p snapshot.size=%zu\n",
-		static_cast<const void*>(elf.progs.data()), elf.progs.size(),
-		sizeof(decltype(elf.progs)::value_type),
-		static_cast<const void*>(progs_snapshot.data()), progs_snapshot.size());
-	for (size_t _i = 0; _i < progs_snapshot.size(); ++_i)
-	{
-		const auto& _p = progs_snapshot[_i];
-		printf("[ppu_load_exec] WASM32-BISECT pre-loop prog[%zu] type=0x%x vaddr=0x%llx memsz=0x%llx\n",
-			_i, _p.p_type, static_cast<unsigned long long>(_p.p_vaddr), static_cast<unsigned long long>(_p.p_memsz));
-	}
+
 	for (const auto& prog : progs_snapshot)
 	{
 #else
@@ -2222,29 +2224,19 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 	{
 #endif
 #if defined(__EMSCRIPTEN__)
-		printf("[ppu_load_exec] WASM32-BISECT loop-top idx=%d &prog=%p\n", _bs_idx, static_cast<const void*>(&prog));
-		printf("[ppu_load_exec] WASM32-BISECT alloc-seg #%d ENTER &prog=%p type=0x%x vaddr=0x%llx memsz=0x%llx p_filesz=0x%llx p_flags=0x%x\n", _bs_idx++, static_cast<const void*>(&prog), prog.p_type, static_cast<unsigned long long>(prog.p_vaddr), static_cast<unsigned long long>(prog.p_memsz), static_cast<unsigned long long>(prog.p_filesz), prog.p_flags);
-		printf("[ppu_load_exec] WASM32-BISECT pre-notice (skipping ppu_loader.notice on wasm32)\n");
-		// ppu_loader.notice via fmt machinery has been crashing with
-		// "function signature mismatch" on wasm32, even though seg #0
-		// went through fine. Suspect: indirect function-table corruption
-		// somewhere between the two calls. Skip the notice for now —
-		// the ENTER printf above already gives us the same info, so we
-		// lose nothing diagnostically.
+		g_boot_progress.store(23987);
+
+
+
+		// Skip the native formatter on wasm32 until its indirect-call path is compatible.
 #else
 		ppu_loader.notice("** Segment: p_type=0x%x, p_vaddr=0x%llx, p_filesz=0x%llx, p_memsz=0x%llx, flags=0x%x", prog.p_type, prog.p_vaddr, prog.p_filesz, prog.p_memsz, prog.p_flags);
-#endif
-#if defined(__EMSCRIPTEN__)
-		printf("[ppu_load_exec] WASM32-BISECT alloc-seg post-notice\n");
 #endif
 
 		ppu_segment _seg;
 		const u32 addr = _seg.addr = vm::cast(prog.p_vaddr);
 		const u32 size = _seg.size = ::narrow<u32>(prog.p_memsz);
 		const u32 type = _seg.type = prog.p_type;
-#if defined(__EMSCRIPTEN__)
-		printf("[ppu_load_exec] WASM32-BISECT alloc-seg post-narrow type=0x%x\n", type);
-#endif
 
 		_seg.flags  = prog.p_flags;
 		_seg.filesz = ::narrow<u32>(prog.p_filesz);
@@ -2253,19 +2245,15 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 		sha1_update(&sha, reinterpret_cast<const uchar*>(&prog.p_type), sizeof(prog.p_type));
 		sha1_update(&sha, reinterpret_cast<const uchar*>(&prog.p_flags), sizeof(prog.p_flags));
 #if defined(__EMSCRIPTEN__)
-		printf("[ppu_load_exec] WASM32-BISECT alloc-seg post-sha1 type=0x%x\n", type);
+
 		{
 			const u64 _pm = prog.p_memsz;
-			printf("[ppu_load_exec] WASM32-BISECT pre LOAD-check type==0x1?=%d p_memsz=0x%llx\n",
-				type == 0x1, static_cast<unsigned long long>(_pm));
+
 		}
 #endif
 
 		if (type == 0x1 /* LOAD */ && prog.p_memsz)
 		{
-#if defined(__EMSCRIPTEN__)
-			printf("[ppu_load_exec] WASM32-BISECT in LOAD branch, addr=0x%x size=0x%x\n", addr, size);
-#endif
 			if (prog.bin.size() > size || prog.bin.size() != prog.p_filesz)
 			{
 				ppu_loader.error("ppu_load_exec(): Invalid binary size (0x%llx, memsz=0x%x)", prog.bin.size(), size);
@@ -2273,9 +2261,6 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 			}
 
 			const bool already_loaded = ar && vm::check_addr(addr, vm::page_readable, size);
-#if defined(__EMSCRIPTEN__)
-			printf("[ppu_load_exec] WASM32-BISECT already_loaded=%d virtual=%d\n", already_loaded?1:0, virtual_load?1:0);
-#endif
 
 			_seg.ptr = vm::base(addr);
 
@@ -2298,12 +2283,14 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 				const u32 area_flags = (_seg.flags >> 28) ? vm::page_size_1m : vm::page_size_64k;
 				const u32 alloc_at = std::max<u32>(addr & -0x10000000, 0x10000);
 #if defined(__EMSCRIPTEN__)
-				printf("[ppu_load_exec] WASM32-BISECT lambda: area_flags=0x%x alloc_at=0x%x addr=0x%x size=0x%x\n", area_flags, alloc_at, addr, size);
+				g_boot_progress.store(23988);
+
 #endif
 
 				const auto area = vm::reserve_map(vm::any, std::max<u32>(addr & -0x10000000, 0x10000), 0x10000000, area_flags);
 #if defined(__EMSCRIPTEN__)
-				printf("[ppu_load_exec] WASM32-BISECT lambda: reserve_map -> area=%p\n", static_cast<void*>(area.get()));
+				g_boot_progress.store(23989);
+
 #endif
 
 				if (!area)
@@ -2317,12 +2304,10 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 					return false;
 				}
 
-#if defined(__EMSCRIPTEN__)
-				printf("[ppu_load_exec] WASM32-BISECT lambda: pre falloc addr=0x%x size=0x%x\n", addr, size);
-#endif
 				const bool fa = area->falloc(addr, size);
 #if defined(__EMSCRIPTEN__)
-				printf("[ppu_load_exec] WASM32-BISECT lambda: post falloc result=%d\n", fa);
+				g_boot_progress.store(23990);
+
 #endif
 				return fa;
 			}())
@@ -2332,16 +2317,13 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 			}
 
 			// Store only LOAD segments (TODO)
-#if defined(__EMSCRIPTEN__)
-			printf("[ppu_load_exec] WASM32-BISECT pre segs.emplace_back, current size=%zu\n", _main.segs.size());
-#endif
 			_main.segs.emplace_back(_seg);
 #if defined(__EMSCRIPTEN__)
-			printf("[ppu_load_exec] WASM32-BISECT pre addr_to_seg_index.emplace, current size=%zu\n", _main.addr_to_seg_index.size());
+			g_boot_progress.store(23991);
 #endif
 			_main.addr_to_seg_index.emplace(addr, ::size32(_main.segs) - 1);
 #if defined(__EMSCRIPTEN__)
-			printf("[ppu_load_exec] WASM32-BISECT post addr_to_seg_index.emplace\n");
+			g_boot_progress.store(23992);
 #endif
 
 			// Copy segment data, hash it
@@ -2349,12 +2331,14 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 			{
 				void* dst = _main.get_ptr<void>(addr);
 				const void* src = prog.bin.data();
-				printf("[ppu_load_exec] WASM32-BISECT pre memcpy dst=%p src=%p bin_size=%zu vm_base=%p seg_ptr=%p\n",
-					dst, src, prog.bin.size(), reinterpret_cast<void*>(vm::base(0)), _seg.ptr);
+
 			}
 #endif
 			if (!already_loaded)
 			{
+#if defined(__EMSCRIPTEN__)
+				g_boot_progress.store(23993);
+#endif
 				std::memcpy(_main.get_ptr<void>(addr), prog.bin.data(), prog.bin.size());
 			}
 			else
@@ -2365,7 +2349,8 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 				vm::page_protect(addr0, size0, 0, vm::page_writable | vm::page_readable, vm::page_executable);
 			}
 #if defined(__EMSCRIPTEN__)
-			printf("[ppu_load_exec] WASM32-BISECT post memcpy\n");
+			g_boot_progress.store(23994);
+
 #endif
 
 			sha1_update(&sha, reinterpret_cast<const uchar*>(&prog.p_vaddr), sizeof(prog.p_vaddr));
@@ -2381,11 +2366,20 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 			segs_size += utils::align<u32>(size + (addr % 0x10000), 0x10000);
 		}
 	}
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(23995);
+	#endif
 
 	// Load section list, used by the analyser
 	for (const auto& s : elf.shdrs)
 	{
+		#if defined(__EMSCRIPTEN__)
+		g_boot_progress.store(23996);
+		#endif
 		ppu_loader.notice("** Section: sh_type=0x%x, addr=0x%llx, size=0x%llx, flags=0x%x", std::bit_cast<u32>(s.sh_type), s.sh_addr, s.sh_size, s._sh_flags);
+		#if defined(__EMSCRIPTEN__)
+		g_boot_progress.store(23997);
+		#endif
 
 		if (s.sh_type != sec_type::sht_progbits) continue;
 
@@ -2407,8 +2401,14 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 			}
 		}
 	}
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(23998);
+	#endif
 
 	sha1_finish(&sha, _main.sha1);
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239991);
+	#endif
 
 	// Format patch name
 	std::string hash("PPU-0000000000000000000000000000000000000000");
@@ -2420,9 +2420,15 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 	}
 
 	Emu.SetExecutableHash(hash);
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239992);
+	#endif
 
 	// Apply the patch
 	std::vector<u32> applied;
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239993);
+	#endif
 	g_fxo->get<patch_engine>().apply(applied, !ar ? hash : std::string{}, [&](u32 addr, u32 size) { return _main.get_ptr<u8>(addr, size);  });
 
 	if (!ar && !Emu.GetTitleID().empty())
@@ -2430,6 +2436,9 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 		// Alternative patch
 		g_fxo->get<patch_engine>().apply(applied, Emu.GetTitleID() + '-' + hash, [&](u32 addr, u32 size) { return _main.get_ptr<u8>(addr, size); });
 	}
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239994);
+	#endif
 
 	if (!applied.empty() || ar)
 	{
@@ -2469,13 +2478,22 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 	}
 
 	// Initialize HLE modules
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239995);
+	#endif
 	ppu_initialize_modules(&link, ar);
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239996);
+	#endif
 
 	// Embedded SPU elf patching
 	for (const auto& seg : _main.segs)
 	{
 		ppu_check_patch_spu_images(_main, seg);
 	}
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239997);
+	#endif
 
 	// Static HLE patching
 	if (g_cfg.core.hook_functions && !virtual_load)
@@ -2488,6 +2506,9 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 			shle->check_against_patterns(_ptr, (_main.segs[0].addr + _main.segs[0].size) - i, i);
 		}
 	}
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239998);
+	#endif
 
 	// Read control flags (0 if doesn't exist)
 	g_ps3_process_info.ctrl_flags1 = 0;
@@ -2512,10 +2533,20 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 		ppu_loader.notice("SELF header information found: ctrl_flags1=0x%x, authid=0x%llx",
 			g_ps3_process_info.ctrl_flags1, g_ps3_process_info.self_info.prog_id_hdr.program_authority_id);
 	}
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239999);
+	#endif
 
 	// Load other programs
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239910);
+	#endif
+	int wasm_program_index = 0;
 	for (auto& prog : elf.progs)
 	{
+		#if defined(__EMSCRIPTEN__)
+		g_boot_progress.store(239910 + wasm_program_index);
+		#endif
 		switch (const u32 p_type = prog.p_type)
 		{
 		case 0x00000001: break; // LOAD (already loaded)
@@ -2638,7 +2669,13 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 			ppu_loader.error("Unknown phdr type (0x%08x)", p_type);
 		}
 		}
+		#if defined(__EMSCRIPTEN__)
+		g_boot_progress.store(239920 + wasm_program_index++);
+		#endif
 	}
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239940);
+	#endif
 
 	// Initialize memory stats (according to sdk version)
 	u32 mem_size;
@@ -2703,12 +2740,21 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 
 	const std::string lle_dir = vfs::get("/dev_flash/sys/external/");
 
+#if !defined(__EMSCRIPTEN__)
 	if (!fs::is_file(lle_dir + "liblv2.sprx"))
 	{
 		ppu_loader.error("PS3 firmware is not installed or the installed firmware is invalid."
 			"\nYou should install the PS3 Firmware (Menu: File -> Install Firmware)."
 			"\nVisit https://rpcs3.net/ for Quickstart Guide and more information.");
 	}
+#else
+	// Browser builds execute RPCS3's HLE modules; native firmware PRX loading
+	// depends on host facilities that are not available in the WebAssembly VM.
+	load_libs.clear();
+#endif
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239941);
+	#endif
 
 	// Program entry
 	u32 entry = static_cast<u32>(elf.header.e_entry); // Run entry from elf (HLE)
@@ -2746,7 +2792,13 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 		}
 
 		void init_fxo_for_exec(utils::serial* ar, bool full);
+		#if defined(__EMSCRIPTEN__)
+		g_boot_progress.store(239942);
+		#endif
 		init_fxo_for_exec(ar, false);
+		#if defined(__EMSCRIPTEN__)
+		g_boot_progress.store(239943);
+		#endif
 
 		liblv2_begin = 0;
 		liblv2_end = 0;
@@ -2756,11 +2808,20 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 		g_ps3_process_info = old_process_info;
 	}
 
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239944);
+	#endif
 	if (!load_libs.empty())
 	{
 		for (const auto& name : load_libs)
 		{
+			#if defined(__EMSCRIPTEN__)
+			g_boot_progress.store(239945);
+			#endif
 			const ppu_prx_object obj = decrypt_self(fs::file(lle_dir + name));
+			#if defined(__EMSCRIPTEN__)
+			g_boot_progress.store(239946);
+			#endif
 
 			if (obj == elf_error::ok)
 			{
@@ -2796,6 +2857,9 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 			}
 		}
 	}
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239948);
+	#endif
 
 	if (ar || virtual_load)
 	{
@@ -2857,37 +2921,24 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 				break;
 			}
 		}
-		printf("[ppu_load_exec] EBOOT e_entry=0x%x opd={addr=0x%x rtoc=0x%x} code=[0x%x,0x%x) (null-TOC fix armed)\n",
-			e_entry, static_cast<u32>(eopd.addr), static_cast<u32>(eopd.rtoc),
-			g_eboot_code_beg.load(), g_eboot_code_end.load());
+
 	}
 #endif
 
 	// Initialize main thread
-#if defined(__EMSCRIPTEN__)
-	printf("[ppu_load_exec] preparing main_thread: primary_stacksize=0x%x entry=0x%x prio=%d\n",
-		primary_stacksize, entry, primary_prio);
-#endif
+	#if defined(__EMSCRIPTEN__)
+	g_boot_progress.store(239949);
+	#endif
 	ppu_thread_params p{};
-#if defined(__EMSCRIPTEN__)
-	printf("[ppu_load_exec] calling vm::alloc for primary stack...\n");
-#endif
 	p.stack_addr = vm::cast(vm::alloc(primary_stacksize, vm::stack, 4096));
-#if defined(__EMSCRIPTEN__)
-	printf("[ppu_load_exec] vm::alloc stack_addr=0x%x stack_size=0x%x\n", p.stack_addr, primary_stacksize);
-#endif
 	p.stack_size = primary_stacksize;
 	p.entry = vm::_ref<ppu_func_opd_t>(entry);
 #if defined(__EMSCRIPTEN__)
-	printf("[ppu_load_exec] entry func opd: addr=0x%x rtoc=0x%x\n",
-		static_cast<u32>(p.entry.addr), static_cast<u32>(p.entry.rtoc));
-	printf("[ppu_load_exec] creating named_thread<ppu_thread> main_thread...\n");
+
+
 #endif
 
 	auto ppu = idm::make_ptr<named_thread<ppu_thread>>(p, "main_thread", primary_prio, 1);
-#if defined(__EMSCRIPTEN__)
-	printf("[ppu_load_exec] main_thread created ppu=%p\n", static_cast<void*>(ppu.get()));
-#endif
 
 	// Write initial data (exitspawn)
 	if (!Emu.data.empty())

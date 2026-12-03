@@ -45,6 +45,11 @@ struct syscache_info
 
 	syscache_info() noexcept
 	{
+#ifdef __EMSCRIPTEN__
+		// The browser has no persistent hdd1 cache mounted during FXO startup.
+		// Cache requests are handled by the emulated filesystem after boot.
+		return;
+#else
 		// Check if dev_hdd1 is mounted by parent process
 		if (!Emu.hdd1.empty())
 		{
@@ -86,6 +91,7 @@ struct syscache_info
 				break;
 			}
 		}
+#endif
 	}
 
 	void clear(bool remove_root, bool lock = false) const noexcept

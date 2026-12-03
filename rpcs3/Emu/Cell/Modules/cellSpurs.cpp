@@ -3,6 +3,7 @@
 #include "Emu/system_config.h"
 #include "Emu/Memory/vm_reservation.h"
 #include "Emu/Cell/PPUModule.h"
+#include "Emu/Cell/PPUInterpreter.h"
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/Cell/lv2/sys_lwmutex.h"
 #include "Emu/Cell/lv2/sys_lwcond.h"
@@ -20,6 +21,86 @@
 #include "util/simd.hpp"
 
 LOG_CHANNEL(cellSpurs);
+
+#ifdef __EMSCRIPTEN__
+extern std::atomic<u32> g_boot_spurs_addr;
+extern std::atomic<u32> g_boot_spurs_handler_id;
+extern std::atomic<u32> g_boot_spurs_handler_pc;
+extern std::atomic<u32> g_boot_spurs_handler_lr;
+extern std::atomic<u32> g_boot_spurs_flags;
+extern std::atomic<u32> g_boot_spurs_handler_flags;
+extern std::atomic<u32> g_boot_spurs_runnable_mask;
+extern std::atomic<u32> g_boot_spurs_ready_mask;
+extern std::atomic<u32> g_boot_spurs_ready_total;
+extern std::atomic<u32> g_boot_spurs_signal1;
+extern std::atomic<u32> g_boot_spurs_signal2;
+extern std::atomic<u32> g_boot_spurs_group_id;
+extern std::atomic<u32> g_boot_spurs_group_state;
+extern std::atomic<u32> g_boot_spurs_group_running;
+extern std::atomic<u32> g_boot_spurs_spu_id[8];
+extern std::atomic<u32> g_boot_spurs_workload_diag[16];
+
+static void capture_boot_spurs_state(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
+{
+	if (!spurs)
+		return;
+
+	u32 runnable_mask = 0;
+	u32 ready_mask = 0;
+	u32 ready_total = 0;
+	const u32 max_workloads = std::min<u32>(spurs->max_workloads(), 32);
+	for (u32 i = 0; i < max_workloads; i++)
+	{
+		const bool second_half = i >= 16;
+		const u32 index = i & 0xf;
+		const auto state = +spurs->wklState(i);
+		const u8 ready = second_half ? +spurs->wklIdleSpuCountOrReadyCount2[index] : +spurs->wklReadyCount1[index];
+		const u8 contention = +spurs->wklMaxContention[index];
+		const bool priority_nonzero = std::bit_cast<u64>(second_half ? spurs->wklInfo2[index].priority : spurs->wklInfo1[index].priority) != 0;
+		const bool contention_enabled = second_half ? (contention & 0xf0) != 0 : (contention & 0x0f) != 0;
+		const bool signaled = (second_half ? (+spurs->wklSignal2 & (0x8000u >> index)) : (+spurs->wklSignal1 & (0x8000u >> index))) != 0;
+		const bool flag_ready = spurs->wklFlag.flag.load() == 0 && +spurs->wklFlagReceiver == i;
+		if (i < 16)
+		{
+			u32 priority_mask = 0;
+			for (u32 spu = 0; spu < 8; spu++)
+			{
+				if ((second_half ? spurs->wklInfo2[index].priority[spu] : spurs->wklInfo1[index].priority[spu]) != 0)
+					priority_mask |= 1u << spu;
+			}
+			const u32 packed = static_cast<u32>(state) | (static_cast<u32>(contention) << 8) |
+				(static_cast<u32>(ready) << 16) | (priority_mask << 24);
+			g_boot_spurs_workload_diag[i].store(packed, std::memory_order_relaxed);
+		}
+		if (state == SPURS_WKL_STATE_RUNNABLE && priority_nonzero && contention_enabled && (ready || signaled || flag_ready))
+			runnable_mask |= 1u << i;
+		if (ready)
+		{
+			ready_mask |= 1u << i;
+			ready_total += ready;
+		}
+	}
+
+	const u32 group_id = +spurs->spuTG;
+	const auto group = idm::check_unlocked<lv2_spu_group>(group_id);
+	g_boot_spurs_addr.store(static_cast<u32>(spurs.addr()), std::memory_order_relaxed);
+	g_boot_spurs_handler_id.store(ppu.id, std::memory_order_relaxed);
+	g_boot_spurs_handler_pc.store(static_cast<u32>(ppu.cia), std::memory_order_relaxed);
+	g_boot_spurs_handler_lr.store(static_cast<u32>(ppu.lr), std::memory_order_relaxed);
+	g_boot_spurs_flags.store(+spurs->flags1, std::memory_order_relaxed);
+	g_boot_spurs_handler_flags.store((+spurs->handlerWaiting ? 1u : 0u) | (+spurs->handlerDirty ? 2u : 0u) | (+spurs->handlerExiting ? 4u : 0u), std::memory_order_relaxed);
+	g_boot_spurs_runnable_mask.store(runnable_mask, std::memory_order_relaxed);
+	g_boot_spurs_ready_mask.store(ready_mask, std::memory_order_relaxed);
+	g_boot_spurs_ready_total.store(ready_total, std::memory_order_relaxed);
+	g_boot_spurs_signal1.store(+spurs->wklSignal1, std::memory_order_relaxed);
+	g_boot_spurs_signal2.store(+spurs->wklSignal2, std::memory_order_relaxed);
+	g_boot_spurs_group_id.store(group_id, std::memory_order_relaxed);
+	g_boot_spurs_group_state.store(group ? +group->run_state : 0xffffffffu, std::memory_order_relaxed);
+	g_boot_spurs_group_running.store(group ? +group->running : 0, std::memory_order_relaxed);
+	for (u32 i = 0; i < 8; i++)
+		g_boot_spurs_spu_id[i].store(+spurs->spus[i], std::memory_order_relaxed);
+}
+#endif
 
 template <>
 void fmt_class_string<CellSpursCoreError>::format(std::string& out, u64 arg)
@@ -619,16 +700,22 @@ s32 _spurs::detach_lv2_eq(vm::ptr<CellSpurs> spurs, u8 spuPort, bool spursCreate
 
 void _spurs::handler_wait_ready(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 {
+#ifdef __EMSCRIPTEN__
+	capture_boot_spurs_state(ppu, spurs);
+#endif
 	ensure(ppu_execute<&sys_lwmutex_lock>(ppu, spurs.ptr(&CellSpurs::mutex), 0) == 0);
 	static_cast<void>(ppu.test_stopped());
 
 	while (true)
 	{
+#ifdef __EMSCRIPTEN__
+		capture_boot_spurs_state(ppu, spurs);
+#endif
 		if (spurs->handlerExiting)
 		{
 			ensure(ppu_execute<&sys_lwmutex_unlock>(ppu, spurs.ptr(&CellSpurs::mutex)) == 0);
 
-			return sys_ppu_thread_exit(ppu, 0);
+			return _sys_ppu_thread_exit(ppu, 0);
 		}
 
 		// Find a runnable workload
@@ -688,23 +775,6 @@ void _spurs::handler_wait_ready(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 		}
 
 		spurs->handlerWaiting = 0;
-
-#if defined(__EMSCRIPTEN__)
-		// wasm: Terraria's resource-decode SPURS task never runs because no workload is ever
-		// detected RUNNABLE here (HLE workload-state management is incomplete), so the handler
-		// never starts the SPU group and resources never decode -> main hangs forever in the
-		// resource-load loop. Force the handler to proceed after waiting a while so the SPU
-		// thread group starts and the SPURS kernel runs the pending decode task(s).
-		{
-			static thread_local u32 s_hwr = 0;
-			if (++s_hwr > 20u)
-			{
-				s_hwr = 0;
-				printf("[SPURSFORCE] handler force-runnable after waits -> start SPU group (run decode kernel)\n");
-				break;
-			}
-		}
-#endif
 	}
 
 	// If we reach here then a runnable workload was found
@@ -714,9 +784,12 @@ void _spurs::handler_wait_ready(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 
 void _spurs::handler_entry(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 {
+#ifdef __EMSCRIPTEN__
+	capture_boot_spurs_state(ppu, spurs);
+#endif
 	if (spurs->flags & SAF_UNKNOWN_FLAG_30)
 	{
-		return sys_ppu_thread_exit(ppu, 0);
+		return _sys_ppu_thread_exit(ppu, 0);
 	}
 
 	while (true)
@@ -724,9 +797,16 @@ void _spurs::handler_entry(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 		if (spurs->flags1 & SF1_EXIT_IF_NO_WORK)
 		{
 			_spurs::handler_wait_ready(ppu, spurs);
+			if (ppu.test_stopped())
+			{
+				return;
+			}
 		}
 
 		ensure(sys_spu_thread_group_start(ppu, spurs->spuTG) == 0);
+#ifdef __EMSCRIPTEN__
+		capture_boot_spurs_state(ppu, spurs);
+#endif
 
 		const s32 rc = sys_spu_thread_group_join(ppu, spurs->spuTG, vm::null, vm::null);
 		static_cast<void>(ppu.test_stopped());
@@ -735,7 +815,7 @@ void _spurs::handler_entry(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 		{
 			if (rc + 0u == CELL_ESTAT)
 			{
-				return sys_ppu_thread_exit(ppu, 0);
+				return _sys_ppu_thread_exit(ppu, 0);
 			}
 
 			ensure(rc + 0u == CELL_EFAULT);
@@ -745,37 +825,82 @@ void _spurs::handler_entry(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 		{
 			ensure((spurs->handlerExiting == 1));
 
-			return sys_ppu_thread_exit(ppu, 0);
+			return _sys_ppu_thread_exit(ppu, 0);
 		}
 	}
 }
 
-s32 _spurs::create_handler(vm::ptr<CellSpurs> /*spurs*/, u32 /*ppuPriority*/)
+namespace _spurs
 {
-	struct handler_thread : ppu_thread
+	using ppu_entry_function = void(*)(ppu_thread&, ppu_opcode_t, be_t<u32>*, struct ppu_intrp_func*);
+
+	void handler_entry_call(ppu_thread& ppu, ppu_opcode_t, be_t<u32>*, struct ppu_intrp_func*)
 	{
-		using ppu_thread::ppu_thread;
+		_spurs::handler_entry(ppu, vm::cast(static_cast<u32>(ppu.gpr[3])));
+	}
 
-		void non_task()
+	void event_helper_entry_call(ppu_thread& ppu, ppu_opcode_t, be_t<u32>*, struct ppu_intrp_func*)
+	{
+		_spurs::event_helper_entry(ppu, vm::cast(static_cast<u32>(ppu.gpr[3])));
+	}
+
+	stx::shared_ptr<named_thread<ppu_thread>> create_internal_ppu_thread(vm::ptr<CellSpurs> spurs, u32 priority, u32 stack_size, std::string_view name, ppu_entry_function entry)
+	{
+		auto& container = g_fxo->get<lv2_memory_container>();
+		if (!container.take(stack_size))
 		{
-			//BIND_FUNC(_spurs::handler_entry)(*this);
+			return {};
 		}
-	};
 
-	// NOTE (wasm boot wall): this handler is disabled upstream AND the old spawn API
-	// (handler_thread::non_task + eht->run()) has rotted (ppu_thread has no run()). Enabling
-	// the SPURS handler is the only path to starting the SPU group so the SPURS kernel +
-	// Terraria's resource-decode SPU task actually run (the boot's final wall: ~158 of 601
-	// resources never decode). That requires a non-trivial port to the current thread API +
-	// a working SPU-side SPURS kernel (cellSpursSpu.cpp has its reservation-ops commented) —
-	// a focused multi-day effort, not a quick uncomment.
-	// auto eht = idm::make_ptr<ppu_thread, handler_thread>(std::string(spurs->prefix, spurs->prefixSize) + "SpursHdlr0", ppuPriority, 0x4000);
+		const vm::addr_t stack_addr{vm::alloc(stack_size, vm::stack, 4096)};
+		if (!stack_addr)
+		{
+			container.free(stack_size);
+			return {};
+		}
 
-	// spurs->ppu0 = eht->id;
+		ppu_thread_params params{};
+		params.stack_addr = stack_addr;
+		params.stack_size = stack_size;
+		params.arg0 = spurs.addr();
 
-	// eht->gpr[3] = spurs.addr();
-	// eht->run();
+		auto thread = idm::make_ptr<named_thread<ppu_thread>>(params, std::string(name), priority);
+		if (!thread)
+		{
+			vm::dealloc(stack_addr, vm::stack);
+			container.free(stack_size);
+			return {};
+		}
 
+		thread->cmd_list
+		({
+			{ ppu_cmd::ptr_call, 0 },
+			static_cast<u64>(std::bit_cast<uptr>(entry)),
+		});
+		return thread;
+	}
+
+	void start_internal_ppu_thread(const stx::shared_ptr<named_thread<ppu_thread>>& thread)
+	{
+		ensure(thread->state.test_and_reset(cpu_flag::stop));
+		ensure(lv2_obj::awake(thread.get()));
+		thread->state.notify_one();
+		thread->cmd_notify.store(1);
+		thread->cmd_notify.notify_one();
+	}
+}
+
+s32 _spurs::create_handler(vm::ptr<CellSpurs> spurs, u32 ppuPriority)
+{
+	const std::string name = std::string(spurs->prefix, spurs->prefixSize) + "SpursHdlr0";
+	auto handler = create_internal_ppu_thread(spurs, ppuPriority, 0x4000, name, &handler_entry_call);
+	if (!handler)
+	{
+		return CELL_SPURS_CORE_ERROR_NOMEM;
+	}
+
+	spurs->ppu0 = handler->id;
+	start_internal_ppu_thread(handler);
 	return CELL_OK;
 }
 
@@ -892,6 +1017,7 @@ void _spurs::event_helper_entry(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 
 			if (data0 == 1)
 			{
+				_sys_ppu_thread_exit(ppu, 0);
 				return;
 			}
 			else if (data0 < 1)
@@ -928,7 +1054,7 @@ void _spurs::event_helper_entry(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 	}
 }
 
-s32 _spurs::create_event_helper(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 /*ppuPriority*/)
+s32 _spurs::create_event_helper(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 ppuPriority)
 {
 	if (s32 rc = _spurs::create_lv2_eq(ppu, spurs, spurs.ptr(&CellSpurs::eventQueue), spurs.ptr(&CellSpurs::spuPort), 0x2A, sys_event_queue_attribute_t{SYS_SYNC_PRIORITY, SYS_PPU_QUEUE, {"_spuPrv\0"_u64}}))
 	{
@@ -959,20 +1085,9 @@ s32 _spurs::create_event_helper(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 /
 		return CELL_SPURS_CORE_ERROR_STAT;
 	}
 
-	struct event_helper_thread : ppu_thread
-	{
-		using ppu_thread::ppu_thread;
-
-		void non_task()
-		{
-			//BIND_FUNC(_spurs::event_helper_entry)(*this);
-		}
-	};
-
-	//auto eht = idm::make_ptr<ppu_thread, event_helper_thread>(std::string(spurs->prefix, spurs->prefixSize) + "SpursHdlr1", ppuPriority, 0x8000);
-
-#ifndef __EMSCRIPTEN__
-	//if (!eht)
+	const std::string name = std::string(spurs->prefix, spurs->prefixSize) + "SpursHdlr1";
+	auto helper = create_internal_ppu_thread(spurs, ppuPriority, 0x8000, name, &event_helper_entry_call);
+	if (!helper)
 	{
 		sys_event_port_disconnect(ppu, spurs->eventPort);
 		sys_event_port_destroy(ppu, spurs->eventPort);
@@ -983,20 +1098,11 @@ s32 _spurs::create_event_helper(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 /
 		}
 
 		sys_event_queue_destroy(ppu, spurs->eventQueue, SYS_EVENT_QUEUE_DESTROY_FORCE);
-		return CELL_SPURS_CORE_ERROR_STAT;
+		return CELL_SPURS_CORE_ERROR_NOMEM;
 	}
-#else
-	// wasm: RPCS3 leaves the HLE event-helper-thread creation above disabled, so
-	// this teardown block (originally guarded by `if (!eht)`) ran unconditionally
-	// and made create_event_helper / cellSpursInitializeWithAttribute ALWAYS fail
-	// with EINVAL, deadlocking the game task system at boot. Keep the event queue
-	// and port we just created and fall through to CELL_OK, like create_handler.
-#endif
 
-	// eht->gpr[3] = spurs.addr();
-	// eht->run();
-
-	// spurs->ppu1 = eht->id;
+	spurs->ppu1 = helper->id;
+	start_internal_ppu_thread(helper);
 	return CELL_OK;
 }
 
@@ -2800,29 +2906,6 @@ s32 cellSpursWakeUp(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 	{
 		_spurs::signal_to_handler_thread(ppu, spurs);
 	}
-
-#ifdef __EMSCRIPTEN__
-	// ROOT-CAUSE FIX ATTEMPT (2026-06-03): the SPURS PPU handler (_spurs::create_handler) is
-	// commented out, so `_spurs::handler_entry`'s `sys_spu_thread_group_start(spuTG)` never runs
-	// → the SPU thread group is NEVER started → the SPU SPURS kernels never reach the interpreter
-	// (verified: [SPURUN]/[SPUPROG] never fire) → decode/audio SPU tasks never execute → their
-	// completion sems never post → main's boot barriers (sem_wait, limit=1 each) hang forever.
-	// Start the group directly when SPURS is woken (each group once). group_start alone unblocks
-	// the SPU threads (parked waiting for the stop-flag to clear) so the kernel runs the pending
-	// workload — no managing PPU thread needed just to get them executing.
-	{
-		const u32 tg = spurs->spuTG;
-		static thread_local u32 s_tg[8] = {}; static thread_local u32 s_tgn = 0;
-		bool seen = false;
-		for (u32 i = 0; i < s_tgn && i < 8; i++) if (s_tg[i] == tg) seen = true;
-		if (tg && !seen)
-		{
-			if (s_tgn < 8) s_tg[s_tgn++] = tg;
-			const s32 sr = sys_spu_thread_group_start(ppu, tg);
-			printf("[SPURSSTART] cellSpursWakeUp -> sys_spu_thread_group_start(spuTG=0x%x) = %d\n", static_cast<unsigned>(tg), static_cast<int>(sr));
-		}
-	}
-#endif
 
 	return CELL_OK;
 }

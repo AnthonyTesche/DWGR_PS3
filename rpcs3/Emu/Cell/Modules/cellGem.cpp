@@ -611,6 +611,7 @@ public:
 
 	static void load_configs()
 	{
+#ifndef __EMSCRIPTEN__
 		if (!g_cfg_gem_real.load())
 		{
 			cellGem.notice("Could not load real gem config. Using defaults.");
@@ -629,6 +630,7 @@ public:
 		cellGem.notice("Real gem config=%s", g_cfg_gem_real.to_string());
 		cellGem.notice("Fake gem config=%s", g_cfg_gem_fake.to_string());
 		cellGem.notice("Mouse gem config=%s", g_cfg_gem_mouse.to_string());
+#endif
 	}
 };
 

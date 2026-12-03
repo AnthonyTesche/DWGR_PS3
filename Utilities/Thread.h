@@ -498,19 +498,6 @@ class named_thread final : public Context, result_storage<Context>, thread_base
 
 	u64 entry_point2()
 	{
-#if defined(__EMSCRIPTEN__) || defined(__wasm__)
-		{
-			auto sp = static_cast<thread_base*>(this)->get_name_ptr();
-			const char* nm = (sp && !sp->empty()) ? sp->c_str() : "<unnamed>";
-			// pthread_self() lets us correlate this thread with the
-			// "Pthread 0x... sent an error!" lines Emscripten prints when
-			// a worker traps — without it, we can't tell which named
-			// thread the crashing pthread ID belonged to.
-			printf("[named_thread::entry_point2] start name='%s' this=%p pthread=%p\n",
-				nm, static_cast<void*>(this),
-				reinterpret_cast<void*>(static_cast<uintptr_t>(pthread_self())));
-		}
-#endif
 		while (u32 value = stx::g_launch_retainer)
 		{
 			stx::g_launch_retainer.wait(value);
@@ -525,15 +512,6 @@ class named_thread final : public Context, result_storage<Context>, thread_base
 			}
 		});
 
-#if defined(__EMSCRIPTEN__) || defined(__wasm__)
-		{
-			auto sp = static_cast<thread_base*>(this)->get_name_ptr();
-			const char* nm = (sp && !sp->empty()) ? sp->c_str() : "<unnamed>";
-			printf("[named_thread::entry_point2] about-to-op name='%s' pthread=%p\n",
-				nm,
-				reinterpret_cast<void*>(static_cast<uintptr_t>(pthread_self())));
-		}
-#endif
 		if constexpr (result::empty)
 		{
 			// No result
@@ -555,13 +533,6 @@ class named_thread final : public Context, result_storage<Context>, thread_base
 			// Construct the result using placement new (copy elision should happen)
 			new (result::_get()) decltype(auto)(Context::operator()());
 		}
-#if defined(__EMSCRIPTEN__) || defined(__wasm__)
-		{
-			auto sp = static_cast<thread_base*>(this)->get_name_ptr();
-			const char* nm = (sp && !sp->empty()) ? sp->c_str() : "<unnamed>";
-			printf("[named_thread::entry_point2] post-op name='%s'\n", nm);
-		}
-#endif
 
 		return thread::finalize(thread_state::finished);
 	}

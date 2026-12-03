@@ -20,6 +20,45 @@
 #include "util/sysinfo.hpp"
 #include "Utilities/JIT.h"
 
+#ifdef __EMSCRIPTEN__
+extern std::atomic<u32> g_boot_wait_flag_addr;
+extern std::atomic<u32> g_boot_wait_expected_addr;
+extern std::atomic<u32> g_boot_wait_store_count;
+extern std::atomic<u32> g_boot_wait_store_addr;
+extern std::atomic<u32> g_boot_wait_store_value;
+extern std::atomic<u32> g_boot_wait_store_cia;
+extern std::atomic<u32> g_boot_wait_store_thread;
+extern std::atomic<u32> g_boot_wait_store_kind;
+
+static inline void ppu_wait_store_watch(ppu_thread& ppu, u32 addr, u32 size)
+{
+	const u32 flag_addr = g_boot_wait_flag_addr.load(std::memory_order_relaxed);
+	const u32 expected_addr = g_boot_wait_expected_addr.load(std::memory_order_relaxed);
+	const u64 write_begin = addr;
+	const u64 write_end = write_begin + size;
+	const auto intersects = [write_begin, write_end](u32 target)
+	{
+		return target && write_begin < u64{target} + sizeof(u32) && u64{target} < write_end;
+	};
+
+	const u32 target = intersects(flag_addr) ? flag_addr : (intersects(expected_addr) ? expected_addr : 0);
+	if (!target)
+		return;
+
+	const u32 value = vm::check_addr(target, vm::page_readable) ? +vm::read32(target) : 0;
+	g_boot_wait_store_addr.store(addr, std::memory_order_relaxed);
+	g_boot_wait_store_value.store(value, std::memory_order_relaxed);
+	g_boot_wait_store_cia.store(static_cast<u32>(ppu.cia), std::memory_order_relaxed);
+	g_boot_wait_store_thread.store(ppu.id, std::memory_order_relaxed);
+	g_boot_wait_store_kind.store(1, std::memory_order_relaxed);
+	g_boot_wait_store_count.fetch_add(1, std::memory_order_relaxed);
+}
+
+#define PPU_WAIT_STORE_WATCH(addr, size) ppu_wait_store_watch(ppu, static_cast<u32>(addr), size)
+#else
+#define PPU_WAIT_STORE_WATCH(addr, size) ((void)0)
+#endif
+
 #if !defined(_MSC_VER)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wold-style-cast"
@@ -38,17 +77,17 @@ void ppubreak(ppu_thread& ppu)
 	}
 }
 
-#define PPU_WRITE(type, addr, value) vm::write<type>(addr, value, &ppu);
-#define PPU_WRITE_8(addr, value) vm::write8(addr, value, &ppu);
-#define PPU_WRITE_16(addr, value) vm::write16(addr, value, &ppu);
-#define PPU_WRITE_32(addr, value) vm::write32(addr, value, &ppu);
-#define PPU_WRITE_64(addr, value) vm::write64(addr, value, &ppu);
+#define PPU_WRITE(type, addr, value) do { const auto _addr = (addr); vm::write<type>(_addr, value, &ppu); PPU_WAIT_STORE_WATCH(_addr, sizeof(type)); } while (0)
+#define PPU_WRITE_8(addr, value) do { const auto _addr = (addr); vm::write8(_addr, value, &ppu); PPU_WAIT_STORE_WATCH(_addr, 1); } while (0)
+#define PPU_WRITE_16(addr, value) do { const auto _addr = (addr); vm::write16(_addr, value, &ppu); PPU_WAIT_STORE_WATCH(_addr, 2); } while (0)
+#define PPU_WRITE_32(addr, value) do { const auto _addr = (addr); vm::write32(_addr, value, &ppu); PPU_WAIT_STORE_WATCH(_addr, 4); } while (0)
+#define PPU_WRITE_64(addr, value) do { const auto _addr = (addr); vm::write64(_addr, value, &ppu); PPU_WAIT_STORE_WATCH(_addr, 8); } while (0)
 #else
-#define PPU_WRITE(type, addr, value) vm::write<type>(addr, value);
-#define PPU_WRITE_8(addr, value) vm::write8(addr, value);
-#define PPU_WRITE_16(addr, value) vm::write16(addr, value);
-#define PPU_WRITE_32(addr, value) vm::write32(addr, value);
-#define PPU_WRITE_64(addr, value) vm::write64(addr, value);
+#define PPU_WRITE(type, addr, value) do { const auto _addr = (addr); vm::write<type>(_addr, value); PPU_WAIT_STORE_WATCH(_addr, sizeof(type)); } while (0)
+#define PPU_WRITE_8(addr, value) do { const auto _addr = (addr); vm::write8(_addr, value); PPU_WAIT_STORE_WATCH(_addr, 1); } while (0)
+#define PPU_WRITE_16(addr, value) do { const auto _addr = (addr); vm::write16(_addr, value); PPU_WAIT_STORE_WATCH(_addr, 2); } while (0)
+#define PPU_WRITE_32(addr, value) do { const auto _addr = (addr); vm::write32(_addr, value); PPU_WAIT_STORE_WATCH(_addr, 4); } while (0)
+#define PPU_WRITE_64(addr, value) do { const auto _addr = (addr); vm::write64(_addr, value); PPU_WAIT_STORE_WATCH(_addr, 8); } while (0)
 #endif
 
 #ifdef __EMSCRIPTEN__
@@ -4561,7 +4600,9 @@ auto STWCX()
 
 	static const auto exec = [](ppu_thread& ppu, ppu_opcode_t op) {
 	const u64 addr = op.ra ? ppu.gpr[op.ra] + ppu.gpr[op.rb] : ppu.gpr[op.rb];
-	ppu_cr_set(ppu, 0, false, false, ppu_stwcx(ppu, vm::cast(addr), static_cast<u32>(ppu.gpr[op.rs])), ppu.xer.so);
+	const bool stored = ppu_stwcx(ppu, vm::cast(addr), static_cast<u32>(ppu.gpr[op.rs]));
+	if (stored) PPU_WAIT_STORE_WATCH(vm::cast(addr), 4);
+	ppu_cr_set(ppu, 0, false, false, stored, ppu.xer.so);
 	};
 	RETURN_(ppu, op);
 }
@@ -4691,7 +4732,9 @@ auto STDCX()
 
 	static const auto exec = [](ppu_thread& ppu, ppu_opcode_t op) {
 	const u64 addr = op.ra ? ppu.gpr[op.ra] + ppu.gpr[op.rb] : ppu.gpr[op.rb];
-	ppu_cr_set(ppu, 0, false, false, ppu_stdcx(ppu, vm::cast(addr), ppu.gpr[op.rs]), ppu.xer.so);
+	const bool stored = ppu_stdcx(ppu, vm::cast(addr), ppu.gpr[op.rs]);
+	if (stored) PPU_WAIT_STORE_WATCH(vm::cast(addr), 8);
+	ppu_cr_set(ppu, 0, false, false, stored, ppu.xer.so);
 	};
 	RETURN_(ppu, op);
 }

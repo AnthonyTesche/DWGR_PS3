@@ -38,6 +38,41 @@
 #include "util/sysinfo.hpp"
 #include "util/serialization.hpp"
 
+#ifdef __EMSCRIPTEN__
+extern std::atomic<u32> g_boot_wait_flag_addr;
+extern std::atomic<u32> g_boot_wait_expected_addr;
+extern std::atomic<u32> g_boot_wait_store_count;
+extern std::atomic<u32> g_boot_wait_store_addr;
+extern std::atomic<u32> g_boot_wait_store_value;
+extern std::atomic<u32> g_boot_wait_store_cia;
+extern std::atomic<u32> g_boot_wait_store_thread;
+extern std::atomic<u32> g_boot_wait_store_kind;
+
+static inline void spu_wait_store_watch(u32 addr, u32 size, spu_thread* spu, u32 kind)
+{
+	const u32 flag_addr = g_boot_wait_flag_addr.load(std::memory_order_relaxed);
+	const u32 expected_addr = g_boot_wait_expected_addr.load(std::memory_order_relaxed);
+	const u64 write_begin = addr;
+	const u64 write_end = write_begin + size;
+	const auto intersects = [write_begin, write_end](u32 target)
+	{
+		return target && write_begin < u64{target} + sizeof(u32) && u64{target} < write_end;
+	};
+
+	const u32 target = intersects(flag_addr) ? flag_addr : (intersects(expected_addr) ? expected_addr : 0);
+	if (!target)
+		return;
+
+	const u32 value = vm::check_addr(target, vm::page_readable) ? +vm::read32(target) : 0;
+	g_boot_wait_store_addr.store(addr, std::memory_order_relaxed);
+	g_boot_wait_store_value.store(value, std::memory_order_relaxed);
+	g_boot_wait_store_cia.store(spu ? spu->pc : 0, std::memory_order_relaxed);
+	g_boot_wait_store_thread.store(spu ? spu->id : 0, std::memory_order_relaxed);
+	g_boot_wait_store_kind.store(kind, std::memory_order_relaxed);
+	g_boot_wait_store_count.fetch_add(1, std::memory_order_relaxed);
+}
+#endif
+
 #if defined(ARCH_X64)
 #ifdef _MSC_VER
 #include <intrin.h>
@@ -2512,6 +2547,10 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 				std::memcpy(dump.data, is_get ? dst : src, std::min<u32>(args.size, 128));
 			}
 
+#ifdef __EMSCRIPTEN__
+			if (!is_get)
+				spu_wait_store_watch(args.eal, args.size, _this, 2);
+#endif
 			return;
 		}
 		else
@@ -2716,6 +2755,10 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 			std::memcpy(dump.data, is_get ? dst : src, std::min<u32>(args.size, 128));
 		}
 
+#ifdef __EMSCRIPTEN__
+		if (!is_get)
+			spu_wait_store_watch(args.eal, args.size, _this, 2);
+#endif
 		return;
 	}
 
@@ -2792,6 +2835,11 @@ plain_access:
 		dump.block_hash = _this->block_hash;
 		std::memcpy(dump.data, is_get ? dst : src, std::min<u32>(args.size, 128));
 	}
+
+#ifdef __EMSCRIPTEN__
+	if (!is_get)
+		spu_wait_store_watch(args.eal, args.size, _this, 2);
+#endif
 }
 
 bool spu_thread::do_dma_check(const spu_mfc_cmd& args)
@@ -3482,6 +3530,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 			{
 				mov_rdata(*vm::_ptr<spu_rdata_t>(addr), to_write);
 				res += 64;
+#ifdef __EMSCRIPTEN__
+				spu_wait_store_watch(addr, 128, this, 3);
+#endif
 				return true;
 			}
 		}
@@ -3544,6 +3595,9 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 		}
 
 		perf0.reset();
+#ifdef __EMSCRIPTEN__
+		spu_wait_store_watch(addr, 128, this, 3);
+#endif
 		return true;
 	}
 	else
@@ -3735,6 +3789,9 @@ void spu_thread::do_putlluc(const spu_mfc_cmd& args)
 	}
 
 	do_cell_atomic_128_store(addr, _ptr<spu_rdata_t>(args.lsa & 0x3ff80));
+#ifdef __EMSCRIPTEN__
+	spu_wait_store_watch(addr, 128, this, 3);
+#endif
 
 	// Cover all waiters (TODO: Get reservation time atomically)
 	const u64 rtime = vm::reservation_acquire(addr);

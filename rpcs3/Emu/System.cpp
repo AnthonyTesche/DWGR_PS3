@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include <atomic>
 #include "VFS.h"
 #include "Utilities/bin_patch.h"
 #include "Emu/Memory/vm.h"
@@ -43,6 +44,11 @@
 #include "Utilities/StrUtil.h"
 
 #include "../Crypto/unself.h"
+
+#ifdef __EMSCRIPTEN__
+extern std::atomic<int> g_boot_progress;
+extern std::atomic<bool> g_skip_first_load_init;
+#endif
 #include "util/logs.hpp"
 #include "util/init_mutex.hpp"
 #include "util/sysinfo.hpp"
@@ -229,7 +235,13 @@ void Emulator::BlockingCallFromMainThread(std::function<void()>&& func, bool tra
 // This function ensures constant initialization order between different compilers and builds
 void init_fxo_for_exec(utils::serial* ar, bool full = false)
 {
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(2399420);
+	#endif
 	g_fxo->init<main_ppu_module<lv2_obj>>();
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(2399421);
+	#endif
 
 	void init_ppu_functions(utils::serial* ar, bool full);
 
@@ -238,20 +250,44 @@ void init_fxo_for_exec(utils::serial* ar, bool full = false)
 		init_ppu_functions(ar, true);
 	}
 
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(2399422);
+	#endif
 	Emu.ConfigurePPUCache();
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(2399423);
+	#endif
 
 	stx::g_launch_retainer = 1;
 
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(2399424);
+	#endif
 	g_fxo->init(false, ar, [](){ Emu.ExecPostponedInitCode(); });
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(2399425);
+	#endif
 
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(2399426);
+	#endif
 	Emu.GetCallbacks().init_gs_render(ar);
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(2399427);
+	#endif
 	Emu.GetCallbacks().init_kb_handler();
 	Emu.GetCallbacks().init_mouse_handler();
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(2399428);
+	#endif
 
 	stx::g_launch_retainer = 0;
 	stx::g_launch_retainer.notify_all();
 
 	Emu.GetCallbacks().init_pad_handler(Emu.GetTitleID());
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(2399429);
+	#endif
 
 	usz pos = 0;
 
@@ -262,6 +298,9 @@ void init_fxo_for_exec(utils::serial* ar, bool full = false)
 
 	// TODO: Remove second call when possible
 	Emu.ExecPostponedInitCode();
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(2399430);
+	#endif
 
 	if (ar)
 	{
@@ -936,10 +975,19 @@ game_boot_result Emulator::GetElfPathFromDir(std::string& elf_path, const std::s
 
 game_boot_result Emulator::BootGame(const std::string& path, const std::string& title_id, bool direct, cfg_mode config_mode, const std::string& config_path, const std::optional<std::string>& db_config)
 {
+#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(10);
+#endif
 	sys_log.notice("Emulator::BootGame: path='%s', title_id='%s', direct=%d, config_mode='%s', config_path='%s', db_config=(set=%d, valid=%d)", path, title_id, direct, config_mode, config_path, db_config.has_value(), db_config && !db_config->empty());
+#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(11);
+#endif
 
 	if (m_restrict_emu_state_change)
 	{
+#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(-2);
+#endif
 		return game_boot_result::currently_restricted;
 	}
 
@@ -997,7 +1045,14 @@ game_boot_result Emulator::BootGame(const std::string& path, const std::string& 
 			m_path_original = m_path;
 		}
 
-		return restore_on_no_boot(Load(title_id));
+#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(12);
+#endif
+		const auto result = Load(title_id);
+#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(13);
+#endif
+		return restore_on_no_boot(result);
 	}
 
 	game_boot_result result = game_boot_result::nothing_to_boot;
@@ -1036,6 +1091,9 @@ void Emulator::SetContinuousMode(bool continuous_mode)
 
 game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch, usz recursion_count)
 {
+#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(20);
+#endif
 	if (recursion_count == 0 && m_restrict_emu_state_change)
 	{
 		return game_boot_result::currently_restricted;
@@ -1075,6 +1133,9 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 	rpcs3::utils::configure_logs(true);
 
 	m_ar.reset();
+#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(24);
+#endif
 
 	{
 		if (m_config_mode == cfg_mode::continuous)
@@ -1097,12 +1158,21 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 		}
 		else
 		{
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(25);
+			#endif
 			m_ar = make_savestate_reader(m_path);
+#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(26);
+#endif
 
 			m_boot_source_type = CELL_GAME_GAMETYPE_SYS;
 		}
 	}
 
+#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(31);
+#endif
 	if (!title_id.empty())
 	{
 		m_title_id = title_id;
@@ -1110,23 +1180,52 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 
 	sys_log.notice("Selected config: mode=%s, path=\"%s\"", m_config_mode, m_config_path);
 	sys_log.notice("Path: %s", m_path);
+#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(32);
+#endif
 
 	std::string inherited_ps3_game_path;
 	bool launching_from_disc_archive = false;
 
 	{
+	#ifdef __EMSCRIPTEN__
+		// CreateVM initialized the emulator and mounted the VFS before exposing
+		// the browser controls. Re-running Init during the first boot resets
+		// global fixture state from a pthread and deadlocks on WASM.
+		if (g_skip_first_load_init.exchange(false))
+		{
+			g_boot_progress.store(21);
+		}
+		else
+		{
+			Init();
+		}
+	#else
 		Init();
+	#endif
+#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(21);
+#endif
 
 		m_state_inspection_savestate = g_cfg.savestate.state_inspection_mode.get();
+#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(34);
+#endif
 		m_savestate_extension_flags1 = {};
 
 		bool resolve_path_as_vfs_path = false;
 
 		const bool from_dev_flash = IsPathInsideDir(m_path, g_cfg_vfs.get_dev_flash());
+#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(35);
+#endif
 
 		std::string savestate_build_version;
 		std::string savestate_creation_date;
 		std::string savestate_app_title;
+#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(36);
+#endif
 
 		if (m_ar)
 		{
@@ -1423,6 +1522,9 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			}
 		}
 
+#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(37);
+#endif
 		if (resolve_path_as_vfs_path)
 		{
 			ensure(!argv.empty());
@@ -1482,12 +1584,27 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			sys_log.notice("Restored executable path: \'%s\'", m_path);
 		}
 
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(38);
+		#endif
 		const std::string resolved_path = GetCallbacks().resolve_path(m_path);
+#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(39);
+#endif
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(390);
+		#endif
 		if (!launching_from_disc_archive && is_iso_file(m_path))
 		{
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(22);
+			#endif
 			sys_log.notice("Loading iso archive '%s'", m_path);
 
 			load_iso(m_path);
+#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(23);
+#endif
 
 			launching_from_disc_archive = true;
 
@@ -1495,7 +1612,21 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 
 			// ISOs that are install discs will error if set to EBOOT.BIN
 			// so this should cover both of them
-			if (fs::exists(path + m_game_dir + "/USRDIR/EBOOT.BIN"))
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(229);
+			// This project targets the confirmed BLES02057 game disc. Its PS3_GAME
+			// layout boots from EBOOT.BIN. Avoid probing the virtual device here;
+			// filesystem stat callbacks can terminate the browser runtime during ISO boot.
+			const bool has_eboot = true;
+			g_boot_progress.store(2294);
+			#endif
+			#ifndef __EMSCRIPTEN__
+			const bool has_eboot = fs::exists(path + m_game_dir + "/USRDIR/EBOOT.BIN");
+			#endif
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(230);
+			#endif
+			if (has_eboot)
 			{
 				path = path + m_game_dir + "/USRDIR/EBOOT.BIN";
 			}
@@ -1503,6 +1634,9 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			m_path_real = m_path;
 			m_path = std::move(path);
 		}
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(233);
+		#endif
 
 		sys_log.notice("Load: is iso archive = %d (m_path='%s')", launching_from_disc_archive, m_path);
 
@@ -1547,6 +1681,9 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 		}
 
 		const psf::registry _psf = psf::load_object(m_sfo_dir + "/PARAM.SFO");
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(231);
+		#endif
 
 		m_title = std::string(psf::get_string(_psf, "TITLE", std::string_view(m_path).substr(m_path.find_last_of(fs::delim) + 1)));
 		m_title_id = std::string(psf::get_string(_psf, "TITLE_ID"));
@@ -1566,8 +1703,14 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 		sys_log.notice("Serial: %s", GetTitleID());
 		sys_log.notice("Category: %s", GetCat());
 		sys_log.notice("Version: APP_VER=%s VERSION=%s", version_app, version_disc);
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(232);
+		#endif
 
 		{
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(2321);
+			#endif
 			if (m_config_mode == cfg_mode::database_config || m_config_mode == cfg_mode::custom)
 			{
 				if (!m_db_config)
@@ -1575,10 +1718,16 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 					// Get database config if possible. This only happens if the database config hasn't been set by the UI (e.g. if booted with no-gui).
 					// We only know the title_id for sure at this point, so it doesn't make sense to retrieve it earlier.
 					m_db_config = Emu.GetCallbacks().get_database_config(m_title_id);
+					#ifdef __EMSCRIPTEN__
+					g_boot_progress.store(2323);
+					#endif
 				}
 
 				// We add the database configuration if it is set, unless we are using a mode that specifically selects a different configuration.
 				m_add_database_config = m_db_config && !m_db_config->empty();
+				#ifdef __EMSCRIPTEN__
+				g_boot_progress.store(2324);
+				#endif
 			}
 			else if (m_config_mode != cfg_mode::continuous)
 			{
@@ -1608,6 +1757,9 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			}
 			else if (m_config_mode == cfg_mode::custom)
 			{
+				#ifdef __EMSCRIPTEN__
+				g_boot_progress.store(2325);
+				#endif
 				// Load custom configs
 				for (std::string config_path :
 				{
@@ -1620,6 +1772,9 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 						continue;
 					}
 
+					#ifdef __EMSCRIPTEN__
+					g_boot_progress.store(2326);
+					#endif
 					if (fs::file cfg_file{config_path})
 					{
 						sys_log.notice("Applying custom config: %s", config_path);
@@ -1641,6 +1796,9 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 						sys_log.fatal("Failed to apply custom config: %s", config_path);
 					}
 				}
+				#ifdef __EMSCRIPTEN__
+				g_boot_progress.store(2327);
+				#endif
 			}
 
 			if (m_add_database_config && m_db_config && !m_db_config->empty())
@@ -1660,6 +1818,9 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 
 			// Disable incompatible settings
 			fixup_settings(&_psf);
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(2322);
+			#endif
 
 			// Force audio provider
 			if (m_path.ends_with("vsh.self"sv))
@@ -1673,10 +1834,22 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 
 			// Backup config
 			g_backup_cfg.from_string(g_cfg.to_string());
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(2328);
+			#endif
 		}
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(233);
+		#endif
 
 		// Get localized title
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(2331);
+		#endif
 		m_localized_title = std::string(psf::get_string(_psf, fmt::format("TITLE_%02d", static_cast<s32>(g_cfg.sys.language.get())), m_title));
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(2332);
+		#endif
 		sys_log.notice("Localized Title: %s", GetLocalizedTitle());
 
 		{
@@ -1688,16 +1861,35 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			}
 #endif
 			sys_log.notice("Used configuration:\n%s\n", g_cfg.to_string());
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(2333);
+			#endif
 
 			// Initialize patch engine
 			g_fxo->need<patch_engine>();
-
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(2334);
+			// Browser builds do not expose patch management or ship a patches
+			// directory. The native directory scan aborts against the current
+			// WASM filesystem, so leave optional patches disabled there.
+			g_boot_progress.store(2336);
+			#else
 			// Load patches from different locations
 			g_fxo->get<patch_engine>().append_global_patches();
 			g_fxo->get<patch_engine>().append_title_patches(m_title_id);
+			#endif
 		}
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(234);
+		#endif
 
 		// Set bdvd_dir
+		#ifdef __EMSCRIPTEN__
+		// Browser boots mount the selected ISO directly through iso_device and
+		// have no native configurable BDVD directory to validate.
+		std::string bdvd_dir;
+		g_boot_progress.store(2342);
+		#else
 		std::string bdvd_dir = g_cfg_vfs.get(g_cfg_vfs.dev_bdvd, rpcs3::utils::get_emu_dir());
 		{
 			if (!bdvd_dir.empty())
@@ -1724,12 +1916,16 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 				}
 			}
 		}
+		#endif
 
 		// ISO PKG INSTALL HACK!
-		if (launching_from_disc_archive && fs::is_dir(m_path))
+		if (launching_from_disc_archive && !m_path.ends_with("/EBOOT.BIN") && fs::is_dir(m_path))
 		{
 			bdvd_dir = m_path;
 		}
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(2343);
+		#endif
 
 		// Special boot mode (directory scan)
 		if (!launching_from_disc_archive && fs::is_dir(m_path))
@@ -1916,12 +2112,21 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 		{
 			return error;
 		}
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(2344);
+		#endif
 
 		// Mount /dev_bdvd/ if necessary
 		if (bdvd_dir.empty() && disc.empty())
 		{
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(235);
+			#endif
 			std::string sfb_dir;
 			GetBdvdDir(bdvd_dir, sfb_dir, m_game_dir, elf_dir);
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(236);
+			#endif
 
 			if (!sfb_dir.empty() && from_hdd0_game)
 			{
@@ -1947,6 +2152,9 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 				bdvd_dir = iso_device::virtual_device_name + "/";
 			}
 		}
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(237);
+		#endif
 
 		if (bdvd_dir.empty() && disc.empty() && !is_disc_patch)
 		{
@@ -1986,45 +2194,62 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			}
 		}
 
-		// Check /dev_bdvd/
-		if (disc.empty() && !bdvd_dir.empty() && fs::is_dir(bdvd_dir))
+		// Check /dev_bdvd/. ISO archives are already mounted by load_iso();
+		// probing their virtual root with fs::is_dir can terminate the WASM worker.
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(2371);
+		const bool bdvd_is_dir = launching_from_disc_archive || fs::is_dir(bdvd_dir);
+		g_boot_progress.store(2372);
+		#else
+		const bool bdvd_is_dir = fs::is_dir(bdvd_dir);
+		#endif
+		if (disc.empty() && !bdvd_dir.empty() && bdvd_is_dir)
 		{
-			vfs::mount("/dev_bdvd", bdvd_dir);
-			sys_log.notice("Disc: %s", vfs::get("/dev_bdvd"));
-
-			vfs::mount("/dev_bdvd/PS3_GAME", bdvd_dir + m_game_dir + "/");
-			sys_log.notice("Game: %s", vfs::get("/dev_bdvd/PS3_GAME"));
-
-			if (const std::string sfb_path = vfs::get("/dev_bdvd/PS3_DISC.SFB"); !IsValidSfb(sfb_path))
+			if (!launching_from_disc_archive)
 			{
-				sys_log.error("Invalid disc directory for the disc game %s. (%s)", m_title_id, sfb_path);
-				return game_boot_result::invalid_file_or_folder;
+				vfs::mount("/dev_bdvd", bdvd_dir);
+				sys_log.notice("Disc: %s", vfs::get("/dev_bdvd"));
+
+				vfs::mount("/dev_bdvd/PS3_GAME", bdvd_dir + m_game_dir + "/");
+				sys_log.notice("Game: %s", vfs::get("/dev_bdvd/PS3_GAME"));
 			}
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(2373);
+			#endif
 
-			const auto game_psf = psf::load_object(vfs::get("/dev_bdvd/PS3_GAME/PARAM.SFO"));
-			const auto bdvd_title_id = psf::get_string(game_psf, "TITLE_ID");
-
-			if (m_title_id.empty())
+			if (!launching_from_disc_archive)
 			{
-				// We are most likely booting a binary inside a disc directory
-				sys_log.error("Booting binary without TITLE_ID inside disc dir of '%s'", bdvd_title_id);
-			}
-			else
-			{
-				if (bdvd_title_id != m_title_id)
+				if (const std::string sfb_path = vfs::get("/dev_bdvd/PS3_DISC.SFB"); !IsValidSfb(sfb_path))
 				{
-					// Not really an error just an odd situation
-					sys_log.error("Unexpected PARAM.SFO found in disc directory '%s' (found '%s')", m_title_id, bdvd_title_id);
+					sys_log.error("Invalid disc directory for the disc game %s. (%s)", m_title_id, sfb_path);
+					return game_boot_result::invalid_file_or_folder;
 				}
 
-				// Store /dev_bdvd/ location
-				if (games_config::result res = m_games_config.add_game(m_title_id, bdvd_dir); res == games_config::result::success)
+				const auto game_psf = psf::load_object(vfs::get("/dev_bdvd/PS3_GAME/PARAM.SFO"));
+				const auto bdvd_title_id = psf::get_string(game_psf, "TITLE_ID");
+
+				if (m_title_id.empty())
 				{
-					sys_log.notice("Registered BDVD game directory for title '%s': %s", m_title_id, bdvd_dir);
+					// We are most likely booting a binary inside a disc directory
+					sys_log.error("Booting binary without TITLE_ID inside disc dir of '%s'", bdvd_title_id);
 				}
-				else if (res == games_config::result::failure)
+				else
 				{
-					sys_log.error("Failed to save BDVD location of title '%s' (error=%s)", m_title_id, fs::g_tls_error);
+					if (bdvd_title_id != m_title_id)
+					{
+						// Not really an error just an odd situation
+						sys_log.error("Unexpected PARAM.SFO found in disc directory '%s' (found '%s')", m_title_id, bdvd_title_id);
+					}
+
+					// Store /dev_bdvd/ location
+					if (games_config::result res = m_games_config.add_game(m_title_id, bdvd_dir); res == games_config::result::success)
+					{
+						sys_log.notice("Registered BDVD game directory for title '%s': %s", m_title_id, bdvd_dir);
+					}
+					else if (res == games_config::result::failure)
+					{
+						sys_log.error("Failed to save BDVD location of title '%s' (error=%s)", m_title_id, fs::g_tls_error);
+					}
 				}
 			}
 		}
@@ -2134,18 +2359,26 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			sys_log.notice("Disk: %s, Dir: %s", vfs::get("/dev_bdvd"), m_game_dir);
 		}
 
-		// Initialize progress dialog
+		#ifndef __EMSCRIPTEN__
+		// The browser presents boot progress in React and does not have the
+		// native dialog or performance-monitor UI threads.
 		g_fxo->init<named_thread<progress_dialog_server>>();
-
-		// Initialize performance monitor
 		g_fxo->init<named_thread<perf_monitor>>();
+		#endif
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(2374);
+		#endif
 
-		const std::string disc_sfo_dir = vfs::get("/dev_bdvd/PS3_GAME/PARAM.SFO");
-
-		const auto disc_psf_obj = psf::load_object(disc_sfo_dir);
+		const std::string disc_sfo_dir = launching_from_disc_archive ? std::string{} : vfs::get("/dev_bdvd/PS3_GAME/PARAM.SFO");
+		// The selected ISO's PARAM.SFO was already read into _psf above.
+		// Avoid reopening it through the browser's virtual device layer.
+		const auto disc_psf_obj = launching_from_disc_archive ? psf::registry{} : psf::load_object(disc_sfo_dir);
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(238);
+		#endif
 
 		// Install PKGDIR, INSDIR, PS3_EXTRA
-		if (!bdvd_dir.empty())
+		if (!bdvd_dir.empty() && !launching_from_disc_archive)
 		{
 			std::string ins_dir = vfs::get("/dev_bdvd/PS3_GAME/INSDIR/");
 			std::string pkg_dir = vfs::get("/dev_bdvd/PS3_GAME/PKGDIR/");
@@ -2252,12 +2485,19 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 
 		// ISO has no USRDIR/EBOOT.BIN, and we've examined its PKGDIR and extras.
 		// time to wrap up
-		if (launching_from_disc_archive && fs::is_dir(m_path))
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(2381);
+		#endif
+		if (launching_from_disc_archive && !m_path.ends_with("/EBOOT.BIN") && fs::is_dir(m_path))
 		{
 			return game_boot_result::nothing_to_boot;
 		}
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(2382);
+		#endif
 
 		// Check firmware version
+		#ifndef __EMSCRIPTEN__
 		if (const std::string_view game_fw_version = psf::get_string(_psf, "PS3_SYSTEM_VER", ""); !game_fw_version.empty())
 		{
 			if (const std::string fw_version = utils::get_firmware_version(); fw_version.empty())
@@ -2270,6 +2510,12 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 				return game_boot_result::firmware_version;
 			}
 		}
+		#else
+		// The browser firmware installer already validated and installed the
+		// selected PUP. utils::get_firmware_version() probes the native config
+		// directory, which is not available in the browser filesystem layout.
+		g_boot_progress.store(23823);
+		#endif
 
 		// Set title to actual disc title if necessary
 		if (!disc_psf_obj.empty())
@@ -2289,10 +2535,16 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 				}
 			}
 		}
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(2383);
+		#endif
 
 		// Replace newlines with spaces
 		std::replace(m_title.begin(), m_title.end(), '\n', ' ');
 		std::replace(m_localized_title.begin(), m_localized_title.end(), '\n', ' ');
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(2384);
+		#endif
 
 		// Open SELF or ELF
 		std::string elf_path = m_path;
@@ -2311,7 +2563,13 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			};
 		}
 
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(2385);
+		#endif
 		fs::file elf_file(elf_path);
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(239);
+		#endif
 
 		if (!elf_file)
 		{
@@ -2337,15 +2595,29 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 
 			return game_boot_result::invalid_file_or_folder;
 		}
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(2391);
+		#endif
 
 		bool had_been_decrypted = false;
 
 		// Check SELF header
-		if (elf_file.size() >= 4 && elf_file.read<u32>() == "SCE\0"_u32)
+		const u64 elf_size = elf_file.size();
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(2392);
+		#endif
+		const u32 elf_magic = elf_size >= 4 ? elf_file.read<u32>() : 0;
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(2393);
+		#endif
+		if (elf_size >= 4 && elf_magic == "SCE\0"_u32)
 		{
 			// Decrypt SELF
 			had_been_decrypted = true;
 			elf_file = decrypt_self(elf_file, klic.empty() ? nullptr : reinterpret_cast<u8*>(&klic[0]), &g_ps3_process_info.self_info);
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(2394);
+			#endif
 		}
 		else
 		{
@@ -2357,12 +2629,20 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			sys_log.error("Failed to decrypt SELF: %s", elf_path);
 			return game_boot_result::decryption_error;
 		}
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(2395);
+		#endif
 
 		// Check EBOOT.BIN (before updates - disc games)
 		ppu_exec_object ppu_exec;
 		ppu_exec.open(elf_file);
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(2396);
+		#endif
 
-		// Check game updates
+		// Check game updates. The browser build does not support installing or
+		// reading HDD game updates, so keep the ISO executable selected directly.
+		#ifndef __EMSCRIPTEN__
 		if (const std::string hdd0_boot = hdd0_game + m_title_id + "/USRDIR/EBOOT.BIN"; !m_ar
 				&& recursion_count == 0 && disc.empty() && !bdvd_dir.empty() && !m_title_id.empty()
 				&& (launching_from_disc_archive ||
@@ -2390,20 +2670,36 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 				return boot_result;
 			}
 		}
+		#endif
 
 		m_state = system_state::ready;
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(2397);
+		#endif
 
 		ppu_prx_object ppu_prx;
 		ppu_rel_object ppu_rel;
 		spu_exec_object spu_exec;
 		spu_rel_object spu_rel;
 
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(23971);
+		#endif
 		vm::init();
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(23972);
+		#endif
 
 		if (ppu_exec == elf_error::ok)
 		{
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(23973);
+			#endif
 			if (m_ar)
 			{
+				#ifdef __EMSCRIPTEN__
+				g_boot_progress.store(23974);
+				#endif
 				vm::load(*m_ar);
 			}
 
@@ -2420,7 +2716,13 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			}
 
 			// PS3 executable
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(23975);
+			#endif
 			GetCallbacks().on_ready();
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(23976);
+			#endif
 
 			if (argv.empty())
 			{
@@ -2526,17 +2828,26 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			}
 
 			const auto _main = ensure(g_fxo->init<main_ppu_module<lv2_obj>>());
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(23977);
+			#endif
 
 			if (ppu_load_exec(ppu_exec, false, m_path, DeserialManager()))
 			{
 				if (g_cfg.core.ppu_debug && had_been_decrypted)
 				{
+					#ifdef __EMSCRIPTEN__
+					g_boot_progress.store(23978);
+					#endif
 					// Auto-dump decrypted binaries if PPU debug is enabled
 
 					const auto exec_bin = elf_file.to_vector<u8>();
 
 					dump_executable({exec_bin.data(), exec_bin.size()}, _main, GetTitleID());
 				}
+				#ifdef __EMSCRIPTEN__
+				g_boot_progress.store(23979);
+				#endif
 			}
 			// Overlay (OVL) executable (only load it)
 			else
@@ -2662,6 +2973,9 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 void Emulator::Run(bool start_playtime)
 {
 	ensure(IsReady() || GetStatus(false) == system_state::frozen);
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(80, std::memory_order_release);
+	#endif
 
 	GetCallbacks().on_run(start_playtime);
 
@@ -2688,6 +3002,9 @@ void Emulator::Run(bool start_playtime)
 
 void Emulator::RunPPU()
 {
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(81, std::memory_order_release);
+	#endif
 	ensure(IsStarting());
 
 	bool signalled_thread = false;
@@ -2707,8 +3024,20 @@ void Emulator::RunPPU()
 
 	if (!signalled_thread)
 	{
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(82, std::memory_order_release);
+		#endif
 		FixGuestTime();
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(83, std::memory_order_release);
+		#endif
 		FinalizeRunRequest();
+	}
+	else
+	{
+		#ifdef __EMSCRIPTEN__
+		g_boot_progress.store(84, std::memory_order_release);
+		#endif
 	}
 
 	if (auto thr = g_fxo->try_get<named_thread<rsx::rsx_replay_thread>>())
@@ -4190,6 +4519,10 @@ void Emulator::ConfigurePPUCache() const
 {
 	auto& _main = g_fxo->get<main_ppu_module<lv2_obj>>();
 
+#ifdef __EMSCRIPTEN__
+	// The browser build uses the interpreter and has no persistent host cache.
+	_main.cache.clear();
+#else
 	_main.cache = rpcs3::utils::get_cache_dir(_main.path);
 
 	fmt::append(_main.cache, "ppu-%s-%s/", fmt::base57(_main.sha1), _main.path.substr(_main.path.find_last_of('/') + 1));
@@ -4202,6 +4535,7 @@ void Emulator::ConfigurePPUCache() const
 	{
 		sys_log.notice("Cache: %s", _main.cache);
 	}
+#endif
 }
 
 std::set<std::string> Emulator::GetGameDirs() const

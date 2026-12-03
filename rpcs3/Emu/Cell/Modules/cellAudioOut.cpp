@@ -40,8 +40,19 @@ audio_out_configuration::audio_out_configuration()
 	std::vector<CellAudioOutSoundMode>& primary_modes = primary_output.sound_modes;
 	std::vector<CellAudioOutSoundMode>& secondary_modes = secondary_output.sound_modes;
 
-	const psf::registry sfo = psf::load_object(Emu.GetSfoDir(true) + "/PARAM.SFO");
-	const s32 sound_format = psf::get_integer(sfo, "SOUND_FORMAT", psf::sound_format_flag::lpcm_2); // Default to Linear PCM 2 Ch.
+	// The browser boot path has already identified the title from PARAM.SFO.
+	// Avoid reopening it through the host VFS during FXO construction.
+	// Stereo LPCM is supported by every title and is the safe browser default.
+	const s32 sound_format =
+#ifdef __EMSCRIPTEN__
+		psf::sound_format_flag::lpcm_2;
+#else
+		[]
+		{
+			const psf::registry sfo = psf::load_object(Emu.GetSfoDir(true) + "/PARAM.SFO");
+			return psf::get_integer(sfo, "SOUND_FORMAT", psf::sound_format_flag::lpcm_2);
+		}();
+#endif
 
 	const bool supports_lpcm_2   = (sound_format & psf::sound_format_flag::lpcm_2);   // Linear PCM 2 Ch.
 	const bool supports_lpcm_5_1 = (sound_format & psf::sound_format_flag::lpcm_5_1); // Linear PCM 5.1 Ch.

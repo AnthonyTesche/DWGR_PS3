@@ -438,7 +438,13 @@ namespace np
 	np_handler::np_handler()
 	{
 		{
+#ifdef __EMSCRIPTEN__
+			// Player history is optional UI data and the browser build does not
+			// need to touch the host configuration filesystem during boot.
+			auto history = std::map<std::string, player_history>{};
+#else
 			auto history = load_players_history();
+#endif
 
 			std::lock_guard lock(mutex_history);
 			players_history = std::move(history);

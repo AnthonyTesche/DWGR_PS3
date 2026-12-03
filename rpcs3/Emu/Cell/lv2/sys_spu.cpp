@@ -720,14 +720,12 @@ error_code sys_spu_thread_initialize(ppu_thread& ppu, vm::ptr<u32> thread, u32 g
 	case SYS_SPU_IMAGE_TYPE_USER:
 	{
 #if defined(__EMSCRIPTEN__)
-		// wasm/HLE-SPURS boot-unblock: the SPURS kernel image is intentionally empty
-		// (nsegs=0, entry=CELL_SPURS_KERNEL1_ENTRY_ADDR=0x818) because RPCS3 expected
-		// to run it as an HLE SPU function — a mechanism this build has removed. The
-		// nsegs<=0 / COPY-segment checks reject it with EINVAL, failing
-		// cellSpursInitializeWithAttribute and deadlocking the game task system at
-		// boot. Accept the empty kernel image so SPURS init can complete.
-		if (image.nsegs == 0 && image.entry_point <= 0x3fffc)
+		// SPURS kernel code is dispatched by the wasm SPU interpreter at its two
+		// documented HLE entry points. Permit only those exact empty images; an
+		// arbitrary empty user image is malformed and must still fail validation.
+		if (image.nsegs == 0 && (image.entry_point == 0x818 || image.entry_point == 0x848))
 		{
+			printf("[SPUINIT] accepted HLE SPURS kernel entry=0x%x\n", +image.entry_point);
 			break;
 		}
 #endif
@@ -741,7 +739,11 @@ error_code sys_spu_thread_initialize(ppu_thread& ppu, vm::ptr<u32> thread, u32 g
 	default: return CELL_EINVAL;
 	}
 
-	std::vector<sys_spu_segment> spu_segs(image.segs.get_ptr(), image.segs.get_ptr() + image.nsegs);
+	std::vector<sys_spu_segment> spu_segs;
+	if (image.nsegs > 0)
+	{
+		spu_segs.assign(image.segs.get_ptr(), image.segs.get_ptr() + image.nsegs);
+	}
 
 	bool found_info_segment = false;
 	bool found_copy_segment = false;
@@ -804,12 +806,15 @@ error_code sys_spu_thread_initialize(ppu_thread& ppu, vm::ptr<u32> thread, u32 g
 		}
 	}
 
-	// There must be at least one COPY segment
-	if (!found_copy_segment
+	// There must be at least one COPY segment, except for the two known empty
+	// SPURS kernel images handled by the wasm HLE dispatcher above.
 #if defined(__EMSCRIPTEN__)
-		&& image.nsegs != 0  // allow the empty HLE-SPURS kernel image (see above)
+	const bool empty_hle_spurs_kernel = image.type == SYS_SPU_IMAGE_TYPE_USER && image.nsegs == 0 &&
+		(image.entry_point == 0x818 || image.entry_point == 0x848);
+	if (!found_copy_segment && !empty_hle_spurs_kernel)
+#else
+	if (!found_copy_segment)
 #endif
-		)
 	{
 		return CELL_EINVAL;
 	}
@@ -1696,22 +1701,11 @@ error_code sys_spu_thread_group_join(ppu_thread& ppu, u32 id, vm::ptr<u32> cause
 		else
 		{
 #if defined(__EMSCRIPTEN__)
-			// wasm32 bring-up: a SPURS SPU group can fault under the SPU
-			// interpreter (a wasm-specific SPU correctness issue) and never reach
-			// a clean INITIALIZED + join_state, so this join would block the
-			// caller — and the game's boot — forever. Don't wait: report the
-			// group as TERMINATED so the game proceeds to render. Audio ends up
-			// non-functional, but the splash path (RenderLoop->RSX->WebGPU) is
-			// unaffected. (Native joins normally; this only triggers when the
-			// group is not yet cleanly joinable.)
-			sys_spu.error("[wasm] sys_spu_thread_group_join(id=0x%x): group not cleanly joinable (run_state=%d) — returning TERMINATED to avoid boot stall", id, +group->run_state);
-			ppu.gpr[4] = SYS_SPU_THREAD_GROUP_JOIN_TERMINATED;
-			ppu.gpr[5] = group->exit_status;
-			break;
-#else
-			// Subscribe to receive status in r4-r5
-			group->waiter = &ppu;
+			sys_spu.notice("[wasm] group_join waiting for SPU completion: id=0x%x state=%u running=%u stop_count=%u join_state=0x%x",
+				id, static_cast<u32>(state), +group->running, +group->stop_count, +group->join_state);
 #endif
+			// Subscribe to receive the real completion cause/status in r4-r5.
+			group->waiter = &ppu;
 		}
 
 		{

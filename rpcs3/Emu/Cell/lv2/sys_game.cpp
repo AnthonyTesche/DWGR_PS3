@@ -20,16 +20,18 @@ struct system_sw_version
 	system_sw_version()
 	{
 		f64 version_f = 0;
+#ifdef __EMSCRIPTEN__
+		// The browser build may not have dev_flash mounted during global FXO
+		// construction. Avoid probing the virtual filesystem before boot.
+		version_f = 4.41;
+#else
 		if (!try_to_float(&version_f, utils::get_firmware_version(), 0.0f, 99.9999f))
 		{
 			sys_game.error("Error parsing firmware version");
-			// wasm: firmware not installed (no dev_flash/vsh/etc/version.txt) → empty
-			// string → version 0. A real PS3 always has a firmware version; default to
-			// 4.41 so version-gated game init (sceNp / online managers) doesn't bail.
 			version_f = 4.41;
 		}
+#endif
 		version = static_cast<usz>(version_f * 10000);
-		printf("[sys_game] system_sw_version ctor -> version=0x%llx\n", static_cast<unsigned long long>(version.load()));
 	}
 
 	system_sw_version(const system_sw_version&) = delete;
@@ -69,8 +71,10 @@ public:
 	board_storage()
 	{
 		memset(&storage.raw(), -1, size);
+#ifndef __EMSCRIPTEN__
 		if (fs::file file; file.open(file_path, fs::read))
 			file.read(&storage.raw(), std::min(file.size(), size));
+#endif
 	}
 
 	board_storage(const board_storage&) = delete;
@@ -79,6 +83,7 @@ public:
 
 	~board_storage()
 	{
+#ifndef __EMSCRIPTEN__
 		if (written)
 		{
 			if (fs::file file; file.open(file_path, fs::create + fs::write + fs::lock))
@@ -87,6 +92,7 @@ public:
 				file.trunc(size);
 			}
 		}
+#endif
 	}
 
 private:

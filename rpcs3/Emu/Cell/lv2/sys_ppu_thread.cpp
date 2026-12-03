@@ -23,6 +23,13 @@ LOG_CHANNEL(sys_ppu_thread);
 
 #if defined(__EMSCRIPTEN__)
 extern std::vector<std::string> g_ppu_function_names;
+extern std::atomic<u32> g_boot_ppu_thread_created[16];
+extern std::atomic<u32> g_boot_ppu_thread_entry[16];
+extern std::atomic<u32> g_boot_ppu_thread_toc[16];
+extern std::atomic<u32> g_boot_ppu_thread_creator[16];
+extern std::atomic<u32> g_boot_ppu_thread_create_cia[16];
+extern std::atomic<u32> g_boot_ppu_thread_create_lr[16];
+extern std::atomic<u32> g_boot_ppu_thread_arg[16];
 #endif
 
 // Simple structure to cleanup previous thread, because can't remove its own thread
@@ -500,6 +507,8 @@ error_code _sys_ppu_thread_create(ppu_thread& ppu, vm::ptr<u64> thread_id, vm::p
 	}
 
 	const ppu_func_opd_t entry = param->entry.opd();
+	const u32 requested_entry = static_cast<u32>(+entry.addr);
+	const u32 requested_toc = static_cast<u32>(+entry.rtoc);
 	const u32 tls = param->tls;
 
 #if defined(__EMSCRIPTEN__)
@@ -576,6 +585,20 @@ error_code _sys_ppu_thread_create(ppu_thread& ppu, vm::ptr<u64> thread_id, vm::p
 
 		return stx::make_shared<named_thread<ppu_thread>>(p, ppu_name, prio, 1 - static_cast<int>(flags & 3));
 	});
+
+#if defined(__EMSCRIPTEN__)
+	if ((tid & 0xffff0000u) == 0x01000000u)
+	{
+		const u32 slot = tid & 0xfu;
+		g_boot_ppu_thread_entry[slot].store(requested_entry, std::memory_order_relaxed);
+		g_boot_ppu_thread_toc[slot].store(requested_toc, std::memory_order_relaxed);
+		g_boot_ppu_thread_creator[slot].store(ppu.id, std::memory_order_relaxed);
+		g_boot_ppu_thread_create_cia[slot].store(static_cast<u32>(ppu.cia), std::memory_order_relaxed);
+		g_boot_ppu_thread_create_lr[slot].store(static_cast<u32>(ppu.lr), std::memory_order_relaxed);
+		g_boot_ppu_thread_arg[slot].store(static_cast<u32>(arg), std::memory_order_relaxed);
+		g_boot_ppu_thread_created[slot].fetch_add(1, std::memory_order_relaxed);
+	}
+#endif
 
 	if (!tid)
 	{

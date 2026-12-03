@@ -59,6 +59,25 @@
 #include <optional>
 #include <charconv>
 
+#ifdef __EMSCRIPTEN__
+extern std::atomic<int> g_boot_progress;
+extern std::atomic<u32> g_boot_main_ppu_cia;
+extern std::atomic<u32> g_boot_main_ppu_opcode;
+extern std::atomic<u32> g_boot_main_ppu_lr;
+extern std::atomic<u32> g_boot_main_ppu_r3;
+extern std::atomic<u32> g_boot_main_ppu_r4;
+extern std::atomic<u32> g_boot_main_ppu_r31;
+extern std::atomic<u32> g_boot_main_ppu_r11;
+extern std::atomic<u32> g_boot_ppu_thread_pc[16];
+extern std::atomic<u32> g_boot_ppu_thread_started[16];
+extern std::atomic<u32> g_boot_ppu_thread_lr[16];
+extern std::atomic<u32> g_boot_ppu_thread_r3[16];
+extern std::atomic<u32> g_boot_ppu_thread_r4[16];
+extern std::atomic<u32> g_boot_ppu_thread_r31[16];
+extern std::atomic<u32> g_boot_wait_flag_addr;
+extern std::atomic<u32> g_boot_wait_expected_addr;
+#endif
+
 #include "util/asm.hpp"
 #include "util/vm.hpp"
 #include "util/v128.hpp"
@@ -2469,6 +2488,8 @@ void ppu_thread::exec_task()
 	// through code, without taxing the hot path (one printf per ~10s of
 	// interpreter work on wasm32 ≈ 0 % overhead).
 	u32 s_hb = 0;
+	static thread_local u32 s_boot_main_sample = 0;
+	static thread_local u32 s_boot_thread_sample = 0;
 	// First-instruction guard: log the first dispatch + sanity-check that
 	// the interpreter cache slot is non-null. Without this guard, an
 	// unmapped cia (e.g. HLE_RETURN where the cache wasn't populated)
@@ -2488,6 +2509,67 @@ void ppu_thread::exec_task()
 
 #if defined(__EMSCRIPTEN__)
 		++s_hb;
+	if ((this->id & 0xffff0000u) == 0x01000000u)
+	{
+		const u32 slot = this->id & 0xfu;
+		if (g_boot_ppu_thread_started[slot].exchange(1, std::memory_order_relaxed) == 0)
+			g_boot_ppu_thread_pc[slot].store(cia, std::memory_order_relaxed);
+		// Refresh worker PCs more often than the coarse 16K-dispatch window.
+		// The entry address can otherwise remain visible for minutes when a
+		// thread blocks before reaching that threshold, falsely suggesting it
+		// never left its entry point. One relaxed atomic snapshot per 1024
+		// interpreter dispatches is limited to the small set of boot workers.
+		if ((++s_boot_thread_sample & 0x3ffu) == 0u)
+		{
+			g_boot_ppu_thread_pc[slot].store(cia, std::memory_order_relaxed);
+			g_boot_ppu_thread_lr[slot].store(static_cast<u32>(lr), std::memory_order_relaxed);
+			g_boot_ppu_thread_r3[slot].store(static_cast<u32>(gpr[3]), std::memory_order_relaxed);
+			g_boot_ppu_thread_r4[slot].store(static_cast<u32>(gpr[4]), std::memory_order_relaxed);
+			g_boot_ppu_thread_r31[slot].store(static_cast<u32>(gpr[31]), std::memory_order_relaxed);
+		}
+	}
+	if (this->id == 0x1000000u)
+	{
+		if (s_boot_main_sample == 0)
+		{
+			g_boot_main_ppu_cia.store(cia, std::memory_order_relaxed);
+			if (cia == 0xe993acu)
+			{
+				g_boot_wait_flag_addr.store(static_cast<u32>(gpr[3]), std::memory_order_relaxed);
+				g_boot_wait_expected_addr.store(0, std::memory_order_relaxed);
+			}
+			if (cia == 0x369a58u || cia == 0x369a70u)
+			{
+				const u32 flag_addr = static_cast<u32>(gpr[31]);
+				g_boot_wait_flag_addr.store(flag_addr, std::memory_order_relaxed);
+				g_boot_wait_expected_addr.store(flag_addr + 0x78u, std::memory_order_relaxed);
+			}
+			int expected = 84;
+			g_boot_progress.compare_exchange_strong(expected, 85, std::memory_order_relaxed);
+		}
+		if ((++s_boot_main_sample & 0x3fffu) == 0u)
+		{
+			g_boot_main_ppu_cia.store(cia, std::memory_order_relaxed);
+			if (cia == 0xe993acu)
+			{
+				g_boot_wait_flag_addr.store(static_cast<u32>(gpr[3]), std::memory_order_relaxed);
+				g_boot_wait_expected_addr.store(0, std::memory_order_relaxed);
+			}
+			if (cia == 0x369a58u || cia == 0x369a70u)
+			{
+				const u32 flag_addr = static_cast<u32>(gpr[31]);
+				g_boot_wait_flag_addr.store(flag_addr, std::memory_order_relaxed);
+				g_boot_wait_expected_addr.store(flag_addr + 0x78u, std::memory_order_relaxed);
+			}
+			g_boot_main_ppu_lr.store(static_cast<u32>(lr), std::memory_order_relaxed);
+			g_boot_main_ppu_r3.store(static_cast<u32>(gpr[3]), std::memory_order_relaxed);
+			g_boot_main_ppu_r4.store(static_cast<u32>(gpr[4]), std::memory_order_relaxed);
+			g_boot_main_ppu_r31.store(static_cast<u32>(gpr[31]), std::memory_order_relaxed);
+			g_boot_main_ppu_r11.store(static_cast<u32>(gpr[11]), std::memory_order_relaxed);
+			if (vm::check_addr(cia, vm::page_executable))
+				g_boot_main_ppu_opcode.store(reinterpret_cast<be_t<u32>*>(mem_ + u64{cia})->value(), std::memory_order_relaxed);
+		}
+	}
 		// (heartbeat removed — s_hb resets on every block/preempt, so it rarely
 		// reached the threshold; using the lv2 sync-channel trace logs instead.)
 
@@ -2817,6 +2899,8 @@ void ppu_thread::exec_task()
 				{
 					static thread_local u32 s_hits = 0;
 					static thread_local bool s_forced = false;
+					(void)s_hits;
+					(void)s_forced;
 					if (!s_forced && ++s_hits == 15u)
 					{
 						s_forced = true;
@@ -5783,15 +5867,66 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
 	return false;
 }
 
+#ifdef __EMSCRIPTEN__
+extern void ppu_boot_wait_store(ppu_thread& ppu, u64 address, u32 size, u32 cia);
+#endif
+
 extern bool ppu_stwcx(ppu_thread& ppu, u32 addr, u32 reg_value)
 {
-	return ppu_store_reservation<u32>(ppu, addr, reg_value);
+	const bool stored = ppu_store_reservation<u32>(ppu, addr, reg_value);
+#ifdef __EMSCRIPTEN__
+	if (stored)
+		ppu_boot_wait_store(ppu, addr, sizeof(u32), static_cast<u32>(ppu.cia));
+#endif
+	return stored;
 }
 
 extern bool ppu_stdcx(ppu_thread& ppu, u32 addr, u64 reg_value)
 {
-	return ppu_store_reservation<u64>(ppu, addr, reg_value);
+	const bool stored = ppu_store_reservation<u64>(ppu, addr, reg_value);
+#ifdef __EMSCRIPTEN__
+	if (stored)
+		ppu_boot_wait_store(ppu, addr, sizeof(u64), static_cast<u32>(ppu.cia));
+#endif
+	return stored;
 }
+
+#ifdef __EMSCRIPTEN__
+extern std::atomic<u32> g_boot_wait_flag_addr;
+extern std::atomic<u32> g_boot_wait_expected_addr;
+extern std::atomic<u32> g_boot_wait_store_count;
+extern std::atomic<u32> g_boot_wait_store_addr;
+extern std::atomic<u32> g_boot_wait_store_value;
+extern std::atomic<u32> g_boot_wait_store_cia;
+extern std::atomic<u32> g_boot_wait_store_thread;
+extern std::atomic<u32> g_boot_wait_store_kind;
+
+extern void ppu_boot_wait_store(ppu_thread& ppu, u64 address, u32 size, u32 cia)
+{
+	const u32 flag_addr = g_boot_wait_flag_addr.load(std::memory_order_relaxed);
+	const u32 expected_addr = g_boot_wait_expected_addr.load(std::memory_order_relaxed);
+	if (!flag_addr && !expected_addr)
+		return;
+
+	const u32 addr = static_cast<u32>(address);
+	const u64 write_end = u64{addr} + size;
+	const auto intersects = [addr, write_end](u32 target)
+	{
+		return target && u64{addr} < u64{target} + sizeof(u32) && u64{target} < write_end;
+	};
+	const u32 target = intersects(flag_addr) ? flag_addr : (intersects(expected_addr) ? expected_addr : 0);
+	if (!target)
+		return;
+
+	const u32 value = vm::check_addr(target, vm::page_readable) ? +vm::read32(target) : 0;
+	g_boot_wait_store_addr.store(addr, std::memory_order_relaxed);
+	g_boot_wait_store_value.store(value, std::memory_order_relaxed);
+	g_boot_wait_store_cia.store(cia, std::memory_order_relaxed);
+	g_boot_wait_store_thread.store(ppu.id, std::memory_order_relaxed);
+	g_boot_wait_store_kind.store(4, std::memory_order_relaxed);
+	g_boot_wait_store_count.fetch_add(1, std::memory_order_relaxed);
+}
+#endif
 
 struct jit_core_allocator
 {
@@ -6880,6 +7015,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			{ "__ldarx", reinterpret_cast<u64>(ppu_ldarx) },
 			{ "__stwcx", reinterpret_cast<u64>(ppu_stwcx) },
 			{ "__stdcx", reinterpret_cast<u64>(ppu_stdcx) },
+#ifdef __EMSCRIPTEN__
+			{ "__boot_wait_store", reinterpret_cast<u64>(ppu_boot_wait_store) },
+#endif
 			{ "__dcbz", reinterpret_cast<u64>(+[](u32 addr){ alignas(64) static constexpr u8 z[128]{}; do_cell_atomic_128_store(addr, z); }) },
 			{ "__resupdate", reinterpret_cast<u64>(vm::reservation_update) },
 			{ "__resinterp", reinterpret_cast<u64>(ppu_reservation_fallback) },

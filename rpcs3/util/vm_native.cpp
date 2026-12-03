@@ -512,6 +512,10 @@ namespace utils
 
 		ensure(m_file >= 0);
 		ensure(::ftruncate(m_file, m_size) >= 0);
+#elif defined(__EMSCRIPTEN__)
+		// WebAssembly maps guest memory into the linear-memory arena directly;
+		// file-backed shared memory is unavailable and map_critical is a no-op.
+		m_file = -1;
 #else
 		const std::string name = "/rpcs3-mem-" + std::to_string(reinterpret_cast<u64>(this));
 
@@ -699,6 +703,10 @@ namespace utils
 		{
 			m_storage = std::move(storage1);
 		}
+	#elif defined(__EMSCRIPTEN__)
+		// No backing file is needed for Emscripten's linear-memory mapping path.
+		m_file = -1;
+		return;
 #else
 
 #ifdef __linux__
@@ -857,17 +865,12 @@ namespace utils
 		const u64 ptr64 = reinterpret_cast<u64>(ptr) & -0x10000;
 		if (ptr64)
 		{
-			printf("[shm::map] wasm32 fixed-ptr path ptr=%p m_size=0x%llx\n",
-				ptr, static_cast<unsigned long long>(m_size));
 			return reinterpret_cast<u8*>(ptr64);
 		}
 		else
 		{
 			void* mem = nullptr;
 			const int rc = posix_memalign(&mem, 0x10000, m_size);
-			printf("[shm::map] wasm32 posix_memalign(align=0x10000, size=0x%llx) rc=%d -> %p (end=%p)\n",
-				static_cast<unsigned long long>(m_size), rc, mem,
-				static_cast<void*>(static_cast<u8*>(mem) + m_size));
 			if (rc != 0)
 			{
 				return nullptr;

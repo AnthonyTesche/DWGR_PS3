@@ -20,6 +20,11 @@ struct lv2_update_manager
 {
 	lv2_update_manager()
 	{
+#ifdef __EMSCRIPTEN__
+		// Keep the same fallback used by system_sw_version without probing
+		// dev_flash during browser-side global initialization.
+		system_sw_version = 0x4410000000000;
+#else
 		std::string version_str = utils::get_firmware_version();
 
 		// For example, 4.90 should be converted to 0x4900000000000
@@ -28,6 +33,7 @@ struct lv2_update_manager
 			system_sw_version <<= 40;
 		else
 			system_sw_version = 0;
+#endif
 	}
 
 	lv2_update_manager(const lv2_update_manager&) = delete;

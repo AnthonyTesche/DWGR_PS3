@@ -8,6 +8,11 @@
 #include <utility>
 #include <type_traits>
 #include <algorithm>
+#if defined(__EMSCRIPTEN__)
+#include <atomic>
+extern std::atomic<int> g_boot_progress;
+extern char g_boot_detail[256];
+#endif
 
 enum class thread_state : u32;
 
@@ -286,7 +291,15 @@ namespace stx
 
 			for (pos = 0; pos < type_count; pos++)
 			{
+#if defined(__EMSCRIPTEN__)
+				g_boot_progress.store(2400000 + static_cast<int>(pos));
+#endif
 				const auto& type = *order[pos].second;
+#if defined(__EMSCRIPTEN__)
+				const auto detail_size = std::min(type.name.size(), sizeof(g_boot_detail) - 1);
+				std::memcpy(g_boot_detail, type.name.data(), detail_size);
+				g_boot_detail[detail_size] = '\0';
+#endif
 
 				const u32 id = type.index();
 				uchar* data = (Size ? +m_data : m_list) + type.pos();
@@ -311,20 +324,39 @@ namespace stx
 					}
 				}
 			}
+			#if defined(__EMSCRIPTEN__)
+			g_boot_progress.store(2401000);
+			#endif
 
 			if (func)
 			{
 				func();
 			}
+			#if defined(__EMSCRIPTEN__)
+			g_boot_progress.store(2401001);
+			#endif
 
 			// Launch threads
 			for (auto it = m_info; it != info_before; it--)
 			{
 				if (auto op = (*std::prev(it))->thread_op)
 				{
+#if defined(__EMSCRIPTEN__)
+					// PlayStation Move has no browser camera/controller backend.
+					// Do not start its global polling worker in the WASM build.
+					const auto type_name = (*std::prev(it))->name;
+					if (type_name.find("gem_config_data") != std::string_view::npos ||
+						type_name.find("camera_context") != std::string_view::npos)
+					{
+						continue;
+					}
+#endif
 					op(*std::prev(m_order, m_info - it + 1), thread_state{});
 				}
 			}
+			#if defined(__EMSCRIPTEN__)
+			g_boot_progress.store(2401002);
+			#endif
 
 			g_tls_serialize_name = {};
 		}

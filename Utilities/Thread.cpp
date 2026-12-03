@@ -2304,6 +2304,15 @@ DECLARE(thread_ctrl::g_native_core_layout) { native_core_arrangement::undefined 
 
 #if defined(__EMSCRIPTEN__) || defined(__wasm__)
 extern "C" void emcc_register_thread_entry(thread_base* base);
+extern char g_boot_detail[256];
+extern "C" void emcc_set_boot_failure_detail(const char* detail);
+
+static void set_wasm_thread_detail(const std::string_view name)
+{
+	const auto size = std::min(name.size(), sizeof(g_boot_detail) - 1);
+	std::memcpy(g_boot_detail, name.data(), size);
+	g_boot_detail[size] = '\0';
+}
 #endif
 
 void thread_base::start()
@@ -2318,13 +2327,6 @@ void thread_base::start()
 	// wasm32: register the entry function for our C trampoline so it
 	// can dispatch to the right callable when pthread_create returns.
 	emcc_register_thread_entry(this);
-	{
-		// Resolve the name from the m_tname shared_ptr for diagnostics.
-		const auto sp_name = m_tname.load();
-		const char* nm = (sp_name && !sp_name->empty()) ? sp_name->c_str() : "<unnamed>";
-		printf("[thread_base::start] wasm32 spawn name='%s' this=%p entry=%p\n",
-			nm, static_cast<void*>(this), reinterpret_cast<void*>(entry_point));
-	}
 #endif
 
 #ifdef _WIN32
@@ -2344,12 +2346,30 @@ void thread_base::start()
 	pthread_attr_setschedparam(&attrs, &sp);
 	ensure(pthread_create(reinterpret_cast<pthread_t*>(&m_thread.raw()), &attrs, entry_point, this) == 0);
 #else
+#if defined(__EMSCRIPTEN__) || defined(__wasm__)
+	const int result = pthread_create(reinterpret_cast<pthread_t*>(&m_thread.raw()), nullptr, entry_point, this);
+	if (result != 0)
+	{
+		char failure[256]{};
+		const auto name = get_name_ptr();
+		std::snprintf(failure, sizeof(failure), "pthread_create(%.*s) failed: %d", name ? static_cast<int>(name->size()) : 0, name ? name->data() : "", result);
+		emcc_set_boot_failure_detail(failure);
+	}
+	ensure(result == 0);
+#else
 	ensure(pthread_create(reinterpret_cast<pthread_t*>(&m_thread.raw()), nullptr, entry_point, this) == 0);
+#endif
 #endif
 }
 
 void thread_base::initialize(void (*error_cb)())
 {
+#if defined(__EMSCRIPTEN__) || defined(__wasm__)
+	if (const auto name = get_name_ptr())
+	{
+		set_wasm_thread_detail(*name);
+	}
+#endif
 #ifndef _WIN32
 #if defined(ANDROID) || defined(__EMSCRIPTEN__)
 	m_thread.release(static_cast<u64>(reinterpret_cast<uintptr_t>(pthread_self())));
@@ -2589,16 +2609,12 @@ namespace {
 extern "C" void* emcc_trampoline_pthread_entry(void* arg)
 {
 	auto* base = static_cast<thread_base*>(arg);
-	if (!base) { puts("[emcc_trampoline] null base"); return nullptr; }
-	const auto sp_name = base->get_name_ptr();
-	const char* nm = (sp_name && !sp_name->empty()) ? sp_name->c_str() : "<unnamed>";
-	printf("[emcc_trampoline] thread started name='%s' this=%p\n", nm, arg);
+	if (!base) return nullptr;
 	auto entry = base->emcc_entry;
-	if (!entry) { printf("[emcc_trampoline] no entry registered name='%s'\n", nm); return nullptr; }
-	printf("[emcc_trampoline] calling entry() name='%s' entry=%p\n", nm, reinterpret_cast<void*>(entry));
+	if (!entry) return nullptr;
+	if (const auto name = base->get_name_ptr()) set_wasm_thread_detail(*name);
 	u64 result = 0;
 	result = entry(base);
-	printf("[emcc_trampoline] entry() returned result=%llu name='%s'\n", static_cast<unsigned long long>(result), nm);
 	auto next_entry = g_emcc_finalize ? g_emcc_finalize(result) : nullptr;
 	while (next_entry)
 	{
@@ -2607,7 +2623,6 @@ extern "C" void* emcc_trampoline_pthread_entry(void* arg)
 		result = reinterpret_cast<u64(*)(thread_base*)>(next_entry)(current);
 		next_entry = g_emcc_finalize ? g_emcc_finalize(result) : nullptr;
 	}
-	printf("[emcc_trampoline] exit name='%s'\n", nm);
 	return nullptr;
 }
 

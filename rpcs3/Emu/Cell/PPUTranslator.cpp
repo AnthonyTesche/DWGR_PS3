@@ -959,6 +959,13 @@ void PPUTranslator::WriteMemory(Value* addr, Value* value, bool is_be, u32 align
 
 	// Write
 	m_ir->CreateAlignedStore(value, GetMemory(addr), llvm::MaybeAlign{align})->setVolatile(true);
+
+#ifdef __EMSCRIPTEN__
+	// The interpreter's store watch cannot see instructions compiled by LLVM.
+	// Keep this wasm-only diagnostic callback after the guest store so it can
+	// sample the boot flag when the actual write intersects the watched words.
+	Call(GetType<void>(), "__boot_wait_store", m_thread, addr, m_ir->getInt32(size / 8), m_ir->getInt32(static_cast<u32>(m_addr + (m_reloc ? m_reloc->addr : 0))));
+#endif
 }
 
 void PPUTranslator::CompilationError(const std::string& error)
@@ -3903,6 +3910,10 @@ void PPUTranslator::DCBZ(ppu_opcode_t op)
 	{
 		Call(GetType<void>(), "llvm.memset.p0.i32", GetMemory(addr), m_ir->getInt8(0), m_ir->getInt32(128), m_ir->getFalse());
 	}
+
+#ifdef __EMSCRIPTEN__
+	Call(GetType<void>(), "__boot_wait_store", m_thread, addr, m_ir->getInt32(128), m_ir->getInt32(static_cast<u32>(m_addr + (m_reloc ? m_reloc->addr : 0))));
+#endif
 }
 
 void PPUTranslator::LWZ(ppu_opcode_t op)

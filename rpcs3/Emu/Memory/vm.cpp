@@ -20,6 +20,9 @@
 #include <thread>
 
 LOG_CHANNEL(vm_log, "VM");
+#ifdef __EMSCRIPTEN__
+extern std::atomic<int> g_boot_progress;
+#endif
 
 void ppu_remove_hle_instructions(u32 addr, u32 size);
 extern bool is_memory_compatible_for_copy_from_executable_optimization(u32 addr, u32 size);
@@ -2314,6 +2317,10 @@ namespace vm
 
 		void init()
 		{
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(239711);
+			#endif
+			#ifndef __EMSCRIPTEN__
 			vm_log.notice("Guest memory bases address ranges:\n"
 			"vm::g_base_addr = %p - %p\n"
 			"vm::g_sudo_addr = %p - %p\n"
@@ -2327,8 +2334,15 @@ namespace vm
 			g_hook_addr, g_hook_addr + 0x800000000 - 1,
 			g_stat_addr, g_stat_addr + 0xffff'ffff,
 			g_reservations, g_reservations + sizeof(g_reservations) - 1);
+			#endif
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(239712);
+			#endif
 
 			std::memset(&g_pages, 0, sizeof(g_pages));
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(239713);
+			#endif
 
 #ifdef __EMSCRIPTEN__
 			// wasm32: shrink/relocate guest VM regions so the entire layout
@@ -2342,24 +2356,39 @@ namespace vm
 			// the 0xC0000000+ range (eg. RSX MMIO at 0xC0000000) will
 			// break — but Terraria as a 2D game doesn't do that. Native
 			// rpcs3 keeps the original layout (#else branch below).
-			g_locations =
-			{
-				std::make_shared<block_t>(0x00010000, 0x0FFF0000, page_size_64k | preallocated), // main: 256 MiB at 0x00010000
-				nullptr,                                                                         // user 64k pages
-				nullptr,                                                                         // user 1m pages
-				nullptr,                                                                         // rsx context (deferred _find_map; capped below 0x60000000 — see _find_map)
+			g_locations.clear();
+			g_locations.reserve(7);
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(239721);
+			#endif
+			g_locations.emplace_back(std::make_shared<block_t>(0x00010000, 0x0FFF0000, page_size_64k | preallocated)); // main: 256 MiB at 0x00010000
+			g_locations.emplace_back(nullptr); // user 64k pages
+			g_locations.emplace_back(nullptr); // user 1m pages
+			g_locations.emplace_back(nullptr); // rsx context (deferred _find_map; capped below 0x60000000 — see _find_map)
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(239722);
+			#endif
+			g_locations.emplace_back(
 				// local memory (video) placed HIGH at 0x40000000 (== local_mem_base) so it
 				// sits ABOVE the auto-placed user-memory pool and RSX device/context region
 				// (which land in the free 0x10000000-0x40000000 gap). sys_rsx_context_iomap
 				// requires the mapped EA (in those regions) < local_mem_base, so local mem
 				// must be the highest of {user, rsx_context, local}. Terraria allocs ~249 MiB
 				// RSX local mem via cellGcm/sys_rsx — needs the full 256 MiB block.
-				std::make_shared<block_t>(0x40000000, 0x10000000, page_size_64k | preallocated), // video (local mem): 256 MiB at 0x40000000
-				std::make_shared<block_t>(0x50000000, 0x04000000, page_size_4k  | preallocated | stack_guarded | bf0_0x1), // stack:  64 MiB at 0x50000000
-				std::make_shared<block_t>(0x54000000, 0x08000000, page_size_64k),                // SPU:   128 MiB at 0x54000000
+				std::make_shared<block_t>(0x40000000, 0x10000000, page_size_64k | preallocated)); // video (local mem): 256 MiB at 0x40000000
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(239723);
+			#endif
+			g_locations.emplace_back(std::make_shared<block_t>(0x50000000, 0x04000000, page_size_4k  | preallocated | stack_guarded | bf0_0x1)); // stack:  64 MiB at 0x50000000
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(239724);
+			#endif
+			g_locations.emplace_back(std::make_shared<block_t>(0x54000000, 0x08000000, page_size_64k)); // SPU: 128 MiB
 				// Highest used address = 0x5C000000 (1.44 GiB). Under the
 				// 0x60000000 (1.5 GiB) g_base_addr cap.
-			};
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(239714);
+			#endif
 #else
 			g_locations =
 			{
@@ -2374,14 +2403,32 @@ namespace vm
 #endif
 
 			std::memset(g_reservations, 0, sizeof(g_reservations));
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(239715);
+			#endif
 			std::memset(g_shmem, 0, sizeof(g_shmem));
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(239716);
+			#endif
 			std::memset(g_range_lock_set, 0, sizeof(g_range_lock_set));
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(239717);
+			#endif
 			std::memset(g_range_lock_bits, 0, sizeof(g_range_lock_bits));
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(239718);
+			#endif
 
 #ifdef _WIN32
 			utils::memory_release(g_hook_addr, 0x800000000);
 #endif
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(239719);
+			#endif
 			ensure(s_hook.map(g_hook_addr, utils::protection::rw, true));
+			#ifdef __EMSCRIPTEN__
+			g_boot_progress.store(239720);
+			#endif
 		}
 	}
 
