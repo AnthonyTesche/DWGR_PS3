@@ -305,7 +305,7 @@ error_code sys_time_get_timezone(vm::ptr<s32> timezone, vm::ptr<s32> summertime)
 		ensure(0);
 	}
 	}
-#elif __linux__
+#elif defined(__linux__) || defined(__EMSCRIPTEN__)
 	*timezone = ::narrow<s16>(-::timezone / 60);
 	*summertime = !::daylight ? 0 : []() -> s32
 	{

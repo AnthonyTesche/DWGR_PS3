@@ -1020,6 +1020,10 @@ namespace utils
 			if (!mapped)
 			{
 				mapped = this->map(nullptr, prot);
+				if (!mapped)
+				{
+					return nullptr;
+				}
 			}
 
 			// Install mapped memory
@@ -1042,6 +1046,8 @@ namespace utils
 	{
 #ifdef _WIN32
 		::UnmapViewOfFile(ptr);
+#elif defined(__EMSCRIPTEN__)
+		std::free(ptr);
 #else
 		::munmap(ptr, m_size);
 #endif
@@ -1049,6 +1055,10 @@ namespace utils
 
 	void shm::unmap_critical(void* ptr)
 	{
+#ifdef __EMSCRIPTEN__
+		(void)ptr;
+		return;
+#endif
 		const auto target = reinterpret_cast<u8*>(reinterpret_cast<u64>(ptr) & -0x10000);
 
 #ifdef _WIN32

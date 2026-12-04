@@ -42,6 +42,12 @@ namespace vm
 		return g_base_addr + guest_addr;
 	}
 
+	std::atomic<u32> g_wasm_alloc_scan_pages{0};
+	std::atomic<u32> g_wasm_alloc_scan_addr{0};
+	std::atomic<u32> g_wasm_vm_alloc_stage{0};
+	std::atomic<u64> g_wasm_vm_rlock_t{0};
+	std::atomic<u64> g_wasm_vm_rlock_f{0};
+
 	void report_wasm_heap_zero_write(u32 guest_addr, u32 size, const char* source)
 	{
 		const auto base = static_cast<u32>(reinterpret_cast<std::uintptr_t>(g_sudo_addr));
@@ -850,6 +856,7 @@ namespace vm
 			fmt::throw_exception("Invalid arguments (addr=0x%x, size=0x%x)", addr, size);
 		}
 
+		g_wasm_vm_alloc_stage.store(6, std::memory_order_relaxed);
 		for (u32 i = addr / 4096; i < addr / 4096 + size / 4096; i++)
 		{
 			if (g_pages[i])
@@ -862,7 +869,11 @@ namespace vm
 		const bool is_noop = bflags & page_size_4k && utils::get_page_size() > 4096;
 
 		// Lock range being mapped
+		g_wasm_vm_alloc_stage.store(3, std::memory_order_relaxed);
+		g_wasm_vm_rlock_t.store(get_range_lock_bits(true).load(), std::memory_order_relaxed);
+		g_wasm_vm_rlock_f.store(get_range_lock_bits(false).load(), std::memory_order_relaxed);
 		auto range_lock = _lock_main_range_lock(range_allocation, addr, size);
+		g_wasm_vm_alloc_stage.store(4, std::memory_order_relaxed);
 
 		if (shm && shm->flags() != 0 && shm->info++)
 		{
@@ -922,6 +933,7 @@ namespace vm
 		{
 			rsxthr->on_notify_memory_mapped(addr, size);
 		}
+		g_wasm_vm_alloc_stage.store(5, std::memory_order_relaxed);
 
 		auto prot = utils::protection::rw;
 		if (~flags & page_writable)
@@ -975,6 +987,7 @@ namespace vm
 			}
 		}
 
+		g_wasm_vm_alloc_stage.store(6, std::memory_order_relaxed);
 		for (u32 i = addr / 4096; i < addr / 4096 + size / 4096; i++)
 		{
 			#ifdef __EMSCRIPTEN__
@@ -987,6 +1000,7 @@ namespace vm
 		}
 
 		range_lock->release(0);
+		g_wasm_vm_alloc_stage.store(7, std::memory_order_relaxed);
 	}
 
 	bool page_protect(u32 addr, u32 size, u8 flags_test, u8 flags_set, u8 flags_clear)
@@ -1117,6 +1131,7 @@ namespace vm
 			}
 		}
 
+		g_wasm_vm_alloc_stage.store(6, std::memory_order_relaxed);
 		for (u32 i = addr / 4096; i < addr / 4096 + size / 4096; i++)
 		{
 			if (!(g_pages[i] & page_allocated))
@@ -1290,12 +1305,15 @@ namespace vm
 		// Check if memory area is already mapped
 		for (u32 i = addr / 4096; i <= (addr + size - 1) / 4096; i++)
 		{
+#ifdef __EMSCRIPTEN__
+			g_wasm_alloc_scan_pages.fetch_add(1, std::memory_order_relaxed);
+			g_wasm_alloc_scan_addr.store(i * 4096, std::memory_order_relaxed);
+#endif
 			if (g_pages[i])
 			{
 				return false;
 			}
 		}
-
 		const u32 page_addr = addr + (this->flags & stack_guarded ? 0x1000 : 0);
 		const u32 page_size = size - (this->flags & stack_guarded ? 0x2000 : 0);
 
@@ -1333,7 +1351,6 @@ namespace vm
 			ensure(!g_pages[addr / 4096].exchange(page_allocated));
 			ensure(!g_pages[addr / 4096 + size / 4096 - 1].exchange(page_allocated));
 		}
-
 		// Map "real" memory pages; provide a function to search for mirrors with private member access
 		_page_map(page_addr, flags, page_size, shm.get(), this->flags, [](vm::block_t* _this, utils::shm* shm)
 		{
@@ -1358,6 +1375,10 @@ namespace vm
 
 			return result;
 		});
+
+		// Keep the backing alive and record every allocation (including m_common
+		// areas such as vm::main so vm::dealloc can find and release them).
+		(m.*block_map)()[addr] = std::make_pair(size, std::move(shm));
 
 		// Fill stack guards with STACKGRD
 		if (this->flags & stack_guarded)
@@ -1389,9 +1410,6 @@ namespace vm
 			fill64(g_sudo_addr + enda, "UNDERFLO"_u64, 4096 / sizeof(u64));
 #endif
 		}
-
-		// Add entry
-		(m.*block_map)()[addr] = std::make_pair(size, std::move(shm));
 
 		return true;
 	}
@@ -1551,7 +1569,11 @@ namespace vm
 			return 0;
 		}
 
+		g_wasm_vm_alloc_stage.store(1, std::memory_order_relaxed);
+		g_wasm_vm_rlock_t.store(get_range_lock_bits(true).load(), std::memory_order_relaxed);
+		g_wasm_vm_rlock_f.store(get_range_lock_bits(false).load(), std::memory_order_relaxed);
 		vm::writer_lock lock;
+		g_wasm_vm_alloc_stage.store(2, std::memory_order_relaxed);
 
 		if (!is_valid())
 		{
@@ -1564,6 +1586,7 @@ namespace vm
 		{
 			if (try_alloc(addr, flags, size, std::move(shm)))
 			{
+				g_wasm_vm_alloc_stage.store(8, std::memory_order_relaxed);
 				return addr + (flags & stack_guarded ? 0x1000 : 0);
 			}
 
@@ -2076,6 +2099,7 @@ namespace vm
 			return nullptr;
 		}
 
+		g_wasm_vm_alloc_stage.store(6, std::memory_order_relaxed);
 		for (u32 i = addr / 4096; i < addr / 4096 + size / 4096; i++)
 		{
 			if (g_pages[i])

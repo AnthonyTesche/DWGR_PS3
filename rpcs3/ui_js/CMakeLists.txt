@@ -70,6 +70,8 @@ if(HAS_EMUCORE)
         "${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty/zstd/zstd/build/cmake/../../lib"
         "${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty/asmjit/asmjit/src"
         "${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty/stblib/stb"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty/zlib/zlib"
+        "${RPCS3_WASM_CORE_BUILD_DIR}/3rdparty/zlib/zlib"
     )
 
     target_link_libraries(Rpcs3 PRIVATE
@@ -84,6 +86,7 @@ if(HAS_EMUCORE)
         "${RPCS3_WASM_CORE_BUILD_DIR}/3rdparty/protobuf/protobuf/third_party/utf8_range/libutf8_validity.a"
         "${RPCS3_WASM_CORE_BUILD_DIR}/3rdparty/cubeb/cubeb/libcubeb.a"
         "${RPCS3_WASM_CORE_BUILD_DIR}/3rdparty/libpng/libpng/libpng16.a"
+        "${RPCS3_WASM_CORE_BUILD_DIR}/3rdparty/zlib/zlib/libz.a"
         "${RPCS3_WASM_CORE_BUILD_DIR}/_deps/absl-build/absl/strings/libabsl_cord.a"
         "${RPCS3_WASM_CORE_BUILD_DIR}/_deps/absl-build/absl/strings/libabsl_string_view.a"
         "${RPCS3_WASM_CORE_BUILD_DIR}/_deps/absl-build/absl/strings/libabsl_cord_internal.a"
@@ -186,7 +189,8 @@ endif()
 
 target_link_options(Rpcs3 PRIVATE "-sFORCE_FILESYSTEM")
 target_link_options(Rpcs3 PRIVATE "-sALLOW_TABLE_GROWTH")
-target_link_options(Rpcs3 PRIVATE "-sUSE_ZLIB=1")
+# Use builtin libz.a from wasm-core instead of Emscripten's network-fetched zlib port.
+# target_link_options(Rpcs3 PRIVATE "-sUSE_ZLIB=1")
 
 # Memory mode — build_wasm.sh swaps between fixed/growable per variant.
 target_link_options(Rpcs3 PRIVATE "-sALLOW_MEMORY_GROWTH=1")
