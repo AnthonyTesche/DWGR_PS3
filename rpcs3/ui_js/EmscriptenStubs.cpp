@@ -54,16 +54,52 @@ namespace pad {
 // but that's fine — boot just needs to progress past cellPadInit.
 #include "Emu/Io/pad_types.h"
 
+extern std::atomic<uint32_t> g_wasm_pad_digital1;
+extern std::atomic<uint32_t> g_wasm_pad_digital2;
+extern std::atomic<uint32_t> g_wasm_pad_lx;
+extern std::atomic<uint32_t> g_wasm_pad_ly;
+extern std::atomic<uint32_t> g_wasm_pad_rx;
+extern std::atomic<uint32_t> g_wasm_pad_ry;
+
 pad_thread::pad_thread(void* curthread, void* curwindow, std::string_view title_id)
     : m_curthread(curthread)
     , m_curwindow(curwindow)
 {
     pad::g_title_id = std::string(title_id);
-    for (auto& pad_ptr : m_pads)
+    for (usz i = 0; i < m_pads.size(); i++)
     {
-        // pad_handler::null, player_id=0, port_status=0 (disconnected),
-        // device_capability=0, device_type=0
-        pad_ptr = std::make_shared<Pad>(pad_handler::null, 0u, 0u, 0u, 0u);
+        if (i == 0)
+        {
+            auto p = std::make_shared<Pad>(
+                pad_handler::keyboard,
+                0u,
+                CELL_PAD_STATUS_CONNECTED | CELL_PAD_STATUS_ASSIGN_CHANGES,
+                CELL_PAD_CAPABILITY_PS3_CONFORMITY | CELL_PAD_CAPABILITY_PRESS_MODE | CELL_PAD_CAPABILITY_HP_ANALOG_STICK,
+                CELL_PAD_DEV_TYPE_STANDARD);
+            p->m_cable_state = 1;
+            p->m_battery_level = 5;
+            const u32 d1_codes[] = {
+                CELL_PAD_CTRL_SELECT, CELL_PAD_CTRL_L3, CELL_PAD_CTRL_R3, CELL_PAD_CTRL_START,
+                CELL_PAD_CTRL_UP, CELL_PAD_CTRL_RIGHT, CELL_PAD_CTRL_DOWN, CELL_PAD_CTRL_LEFT
+            };
+            for (u32 code : d1_codes)
+                p->m_buttons_external.emplace_back(CELL_PAD_BTN_OFFSET_DIGITAL1, code);
+            const u32 d2_codes[] = {
+                CELL_PAD_CTRL_L2, CELL_PAD_CTRL_R2, CELL_PAD_CTRL_L1, CELL_PAD_CTRL_R1,
+                CELL_PAD_CTRL_TRIANGLE, CELL_PAD_CTRL_CIRCLE, CELL_PAD_CTRL_CROSS, CELL_PAD_CTRL_SQUARE
+            };
+            for (u32 code : d2_codes)
+                p->m_buttons_external.emplace_back(CELL_PAD_BTN_OFFSET_DIGITAL2, code);
+            p->m_sticks_external[0] = AnalogStickExternal(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X);
+            p->m_sticks_external[1] = AnalogStickExternal(CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y);
+            p->m_sticks_external[2] = AnalogStickExternal(CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X);
+            p->m_sticks_external[3] = AnalogStickExternal(CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y);
+            m_pads[0] = std::move(p);
+        }
+        else
+        {
+            m_pads[i] = std::make_shared<Pad>(pad_handler::null, static_cast<u32>(i), 0u, 0u, 0u);
+        }
     }
     pad::g_pad_thread = this;
     pad::g_started = true;
@@ -77,13 +113,26 @@ pad_thread::~pad_thread()
 
 void pad_thread::operator()()
 {
-    // Stub thread body — idle until the named_thread wrapper signals abort.
-    // Real implementation polls SDL/hidapi/evdev for input events. In the
-    // browser, future input will arrive via the InputProviderEmscripten
-    // bridge (Main.cpp's keyboardCallback) writing directly to m_pads.
     while (thread_ctrl::state() != thread_state::aborting)
     {
-        thread_ctrl::wait_for(100'000); // 100 ms
+        if (auto& p = m_pads[0])
+        {
+            const uint32_t d1 = g_wasm_pad_digital1.load(std::memory_order_relaxed);
+            const uint32_t d2 = g_wasm_pad_digital2.load(std::memory_order_relaxed);
+            for (auto& btn : p->m_buttons_external)
+            {
+                const bool pressed = (btn.m_offset == CELL_PAD_BTN_OFFSET_DIGITAL1)
+                    ? ((d1 & btn.m_outKeyCode) != 0)
+                    : ((d2 & btn.m_outKeyCode) != 0);
+                btn.m_pressed = pressed;
+                btn.m_value = pressed ? 255 : 0;
+            }
+            p->m_sticks_external[0].m_value = static_cast<u16>(g_wasm_pad_lx.load(std::memory_order_relaxed));
+            p->m_sticks_external[1].m_value = static_cast<u16>(g_wasm_pad_ly.load(std::memory_order_relaxed));
+            p->m_sticks_external[2].m_value = static_cast<u16>(g_wasm_pad_rx.load(std::memory_order_relaxed));
+            p->m_sticks_external[3].m_value = static_cast<u16>(g_wasm_pad_ry.load(std::memory_order_relaxed));
+        }
+        thread_ctrl::wait_for(16'000); // ~60 Hz input poll
     }
 }
 
