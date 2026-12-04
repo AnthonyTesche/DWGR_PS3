@@ -43,6 +43,7 @@
 #include "Crypto/key_vault.h"
 #include "Crypto/unself.h"
 #include "Loader/PUP.h"
+#include "Emu/Io/Null/null_music_handler.h"
 #include "Loader/TAR.h"
 #include "JsDiscFile.h"
 #include "Emu/RSX/GSFrameBase.h"
@@ -330,7 +331,7 @@ void CRpcs3VmJs::CreateVM()
 	callbacks.close_gs_frame = []() {};
 	callbacks.get_gs_frame = []() { return std::unique_ptr<GSFrameBase>(); };
 	callbacks.get_camera_handler = []() { return std::shared_ptr<camera_handler_base>(); };
-	callbacks.get_music_handler = []() { return std::shared_ptr<music_handler_base>(); };
+	callbacks.get_music_handler = []() { return std::make_shared<null_music_handler>(); };
 	callbacks.init_gs_render = [](utils::serial* ar)
 	{
 		// wasm32 POC: spawn WebGPUGSRender as the rsx::thread fxo singleton.
