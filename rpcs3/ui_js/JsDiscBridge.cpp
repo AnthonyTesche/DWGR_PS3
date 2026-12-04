@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #ifdef __EMSCRIPTEN__
+#include <emscripten/threading.h>
 #include <unistd.h>
 #endif
 
@@ -33,11 +34,19 @@ uint64_t JsDiscBridge::ReadAt(uint64_t offset, void* dst, uint64_t size)
 	mailbox.offset_high = static_cast<uint32_t>(offset >> 32);
 	mailbox.size = requested;
 	mailbox.request.store(request, std::memory_order_release);
-	mailbox.request.notify_one();
+	// Wake JS Atomics.wait(view, 0, ...) directly on &mailbox.request via wasm
+	// memory.atomic.notify (libc++ std::atomic::notify_one uses an internal hash
+	// table and does NOT wake JS Atomics.wait on the mailbox address!).
+	emscripten_futex_wake(reinterpret_cast<volatile void*>(&mailbox.request), 1);
 
-	while (mailbox.complete.load(std::memory_order_acquire) != request)
+	for (;;)
 	{
-		usleep(100);
+		const int32_t cur = mailbox.complete.load(std::memory_order_acquire);
+		if (cur == request)
+		{
+			break;
+		}
+		emscripten_futex_wait(reinterpret_cast<volatile void*>(&mailbox.complete), cur, 10.0);
 	}
 
 	return mailbox.bytes.load(std::memory_order_acquire);

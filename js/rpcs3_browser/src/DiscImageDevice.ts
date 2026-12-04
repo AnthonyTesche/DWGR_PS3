@@ -57,8 +57,10 @@ export default class DiscImageDevice {
                 const view = new Int32Array(memory ? memory.buffer : fixedBuffer, mailbox, 7);
                 let seen = Atomics.load(view, 0);
                 let firstRead = true;
-                let remoteCacheStart = -1;
-                let remoteCache = new ArrayBuffer(0);
+                let lastReportMs = 0;
+                const chunkSize = 128 * 1024;
+                const maxCacheSlots = 256;
+                const remoteCacheMap = new Map();
                 self.postMessage({ type: 'ready' });
                 self.postMessage({ type: 'waiting' });
 
@@ -76,31 +78,42 @@ export default class DiscImageDevice {
                     const size = view[6] >>> 0;
                     const targetBuffer = memory ? memory.buffer : fixedBuffer;
                     let bytesRead = 0;
-                    self.postMessage({ type: 'read-start', offset, size });
+                    let length = 0;
                     try {
-                        const length = Math.min(size, Math.max(0, (file ? file.size : fileSize) - offset));
-                        let data;
+                        length = Math.min(size, Math.max(0, (file ? file.size : fileSize) - offset));
                         if (file) {
-                            data = new FileReaderSync().readAsArrayBuffer(file.slice(offset, offset + length));
+                            const buf = new FileReaderSync().readAsArrayBuffer(file.slice(offset, offset + length));
+                            const srcView = new Uint8Array(buf);
+                            new Uint8Array(targetBuffer, dst, srcView.byteLength).set(srcView);
+                            bytesRead = srcView.byteLength;
                         } else {
-                            const chunkSize = 4 * 1024 * 1024;
-                            if (offset < remoteCacheStart || offset + length > remoteCacheStart + remoteCache.byteLength) {
-                                remoteCacheStart = Math.floor(offset / chunkSize) * chunkSize;
-                                const end = Math.min(fileSize - 1, Math.max(remoteCacheStart + chunkSize - 1, offset + length - 1));
-                                const response = await fetch(remoteUrl, { headers: { Range: 'bytes=' + remoteCacheStart + '-' + end } });
-                                if (response.status !== 206) throw new Error('Range request returned HTTP ' + response.status);
-                                remoteCache = await response.arrayBuffer();
+                            let copied = 0;
+                            while (copied < length) {
+                                const cur = offset + copied;
+                                const blockStart = Math.floor(cur / chunkSize) * chunkSize;
+                                let block = remoteCacheMap.get(blockStart);
+                                if (block) {
+                                    remoteCacheMap.delete(blockStart);
+                                    remoteCacheMap.set(blockStart, block);
+                                } else {
+                                    const end = Math.min(fileSize - 1, blockStart + chunkSize - 1);
+                                    const response = await fetch(remoteUrl, { headers: { Range: 'bytes=' + blockStart + '-' + end } });
+                                    if (response.status !== 206) throw new Error('Range request returned HTTP ' + response.status);
+                                    block = await response.arrayBuffer();
+                                    if (remoteCacheMap.size >= maxCacheSlots) {
+                                        const oldest = remoteCacheMap.keys().next().value;
+                                        remoteCacheMap.delete(oldest);
+                                    }
+                                    remoteCacheMap.set(blockStart, block);
+                                }
+                                const inBlock = cur - blockStart;
+                                const take = Math.min(length - copied, block.byteLength - inBlock);
+                                if (take <= 0) break;
+                                new Uint8Array(targetBuffer, dst + copied, take).set(new Uint8Array(block, inBlock, take));
+                                copied += take;
                             }
-                            const cacheOffset = offset - remoteCacheStart;
-                            data = remoteCache.slice(cacheOffset, cacheOffset + length);
+                            bytesRead = copied;
                         }
-                        const heap0Before = new Uint32Array(targetBuffer, 0, 1)[0] >>> 0;
-                        new Uint8Array(targetBuffer, dst, data.byteLength).set(new Uint8Array(data));
-                        const heap0After = new Uint32Array(targetBuffer, 0, 1)[0] >>> 0;
-                        if (dst < 16 || heap0Before !== 0x63736d65 || heap0Before !== heap0After) {
-                            self.postMessage({ type: 'heap0-watch', dst, size: data.byteLength, before: heap0Before, after: heap0After, offset });
-                        }
-                        bytesRead = data.byteLength;
                     } catch (error) {
                         self.postMessage({ type: 'read-error', message: String(error), offset, size });
                     }
@@ -108,7 +121,11 @@ export default class DiscImageDevice {
                     Atomics.store(view, 2, bytesRead);
                     Atomics.store(view, 1, request);
                     Atomics.notify(view, 1);
-                    self.postMessage({ type: 'read', bytesRead, offset, size, error: bytesRead === 0 && length !== 0 });
+                    const nowMs = Date.now();
+                    if (firstRead || (bytesRead === 0 && length !== 0) || nowMs - lastReportMs >= 250) {
+                        lastReportMs = nowMs;
+                        self.postMessage({ type: 'read', bytesRead, offset, size, error: bytesRead === 0 && length !== 0 });
+                    }
                     firstRead = false;
                     seen = request;
                 }

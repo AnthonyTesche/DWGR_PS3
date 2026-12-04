@@ -987,6 +987,8 @@ static void iso_form_hierarchy(fs::file& file, iso_fs_node& node, bool use_ucs2_
 		node.children.push_back(std::make_unique<iso_fs_node>(iso_fs_node{
 			.metadata = std::move(*entry)
 		}));
+		auto* added = node.children.back().get();
+		node.children_map.emplace(added->metadata.name, added);
 	}
 
 	for (auto& child_node : node.children)
@@ -1077,74 +1079,65 @@ iso_fs_node* iso_archive::retrieve(const std::string& passed_path)
 		return nullptr;
 	}
 
-	const std::string path = std::filesystem::path(passed_path).string();
-	const std::string_view path_sv = path;
+	const std::string_view path_sv = passed_path;
 
 	usz start = 0;
-	usz end = path_sv.find_first_of(fs::delim);
+	while (start < path_sv.size() && (path_sv[start] == '/' || path_sv[start] == '\\'))
+	{
+		++start;
+	}
+	if (start >= path_sv.size())
+	{
+		return &m_root;
+	}
 
-	std::stack<iso_fs_node*> search_stack;
+	std::vector<iso_fs_node*> search_stack;
+	search_stack.reserve(16);
+	search_stack.push_back(&m_root);
 
-	search_stack.push(&m_root);
-
-	do
+	while (start < path_sv.size())
 	{
 		if (search_stack.empty())
 		{
 			return nullptr;
 		}
 
-		const auto* top_entry = search_stack.top();
-
-		if (end == umax)
+		usz end = path_sv.find_first_of(fs::delim, start);
+		if (end == std::string_view::npos)
 		{
-			end = path.size();
+			end = path_sv.size();
 		}
 
 		const std::string_view path_component = path_sv.substr(start, end - start);
 
-		bool found = false;
-
-		if (path_component == ".")
+		if (path_component.empty() || path_component == ".")
 		{
-			found = true;
+			// no-op
 		}
 		else if (path_component == "..")
 		{
-			search_stack.pop();
-
-			found = true;
+			search_stack.pop_back();
 		}
 		else
 		{
-			for (const auto& entry : top_entry->children)
+			const auto* top_entry = search_stack.back();
+			const auto it = top_entry->children_map.find(path_component);
+			if (it == top_entry->children_map.end())
 			{
-				if (entry->metadata.name == path_component)
-				{
-					search_stack.push(entry.get());
-
-					found = true;
-					break;
-				}
+				return nullptr;
 			}
-		}
-
-		if (!found)
-		{
-			return nullptr;
+			search_stack.push_back(it->second);
 		}
 
 		start = end + 1;
-		end = path_sv.find_first_of(fs::delim, start);
 	}
-	while (start < path.size());
 
 	if (search_stack.empty())
 	{
 		return nullptr;
 	}
 
-	return search_stack.top();
+	return search_stack.back();
 }
 
 bool iso_archive::exists(const std::string& path)
@@ -1510,9 +1503,27 @@ void iso_dir::rewind()
 	m_pos = 0;
 }
 
+static std::string iso_relative_path(const std::string& path, const std::string& prefix)
+{
+	const bool prefix_matches = path.size() >= prefix.size() && path.compare(0, prefix.size(), prefix) == 0;
+	const bool at_component_boundary = path.size() == prefix.size() || prefix.empty() ||
+		prefix.back() == '/' || prefix.back() == '\\' || path[prefix.size()] == '/' || path[prefix.size()] == '\\';
+	if (prefix_matches && at_component_boundary)
+	{
+		usz pos = prefix.size();
+		while (pos < path.size() && (path[pos] == '/' || path[pos] == '\\'))
+		{
+			++pos;
+		}
+		const std::string relative_path = path.substr(pos);
+		return relative_path.empty() ? "." : relative_path;
+	}
+	return std::filesystem::path(path).lexically_relative(std::filesystem::path(prefix)).string();
+}
+
 bool iso_device::stat(const std::string& path, fs::stat_t& info)
 {
-	const auto relative_path = std::filesystem::path(path).lexically_relative(std::filesystem::path(fs_prefix)).string();
+	const auto relative_path = iso_relative_path(path, fs_prefix);
 
 	const auto node = m_archive.retrieve(relative_path);
 
@@ -1539,7 +1550,7 @@ bool iso_device::stat(const std::string& path, fs::stat_t& info)
 
 bool iso_device::statfs(const std::string& path, fs::device_stat& info)
 {
-	const auto relative_path = std::filesystem::path(path).lexically_relative(std::filesystem::path(fs_prefix)).string();
+	const auto relative_path = iso_relative_path(path, fs_prefix);
 
 	const auto node = m_archive.retrieve(relative_path);
 
@@ -1564,7 +1575,7 @@ bool iso_device::statfs(const std::string& path, fs::device_stat& info)
 
 std::unique_ptr<fs::file_base> iso_device::open(const std::string& path, bs_t<fs::open_mode> mode)
 {
-	const auto relative_path = std::filesystem::path(path).lexically_relative(std::filesystem::path(fs_prefix)).string();
+	const auto relative_path = iso_relative_path(path, fs_prefix);
 
 	const auto node = m_archive.retrieve(relative_path);
 
@@ -1585,7 +1596,7 @@ std::unique_ptr<fs::file_base> iso_device::open(const std::string& path, bs_t<fs
 
 std::unique_ptr<fs::dir_base> iso_device::open_dir(const std::string& path)
 {
-	const auto relative_path = std::filesystem::path(path).lexically_relative(std::filesystem::path(fs_prefix)).string();
+	const auto relative_path = iso_relative_path(path, fs_prefix);
 
 	const auto node = m_archive.retrieve(relative_path);
 

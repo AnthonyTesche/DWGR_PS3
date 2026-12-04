@@ -96,10 +96,14 @@ struct iso_fs_metadata
 	u64 size() const;
 };
 
+#include <unordered_map>
+#include <string_view>
+
 struct iso_fs_node
 {
 	iso_fs_metadata metadata {};
 	std::vector<std::unique_ptr<iso_fs_node>> children;
+	std::unordered_map<std::string_view, iso_fs_node*> children_map;
 };
 
 class iso_file : public fs::file_base
