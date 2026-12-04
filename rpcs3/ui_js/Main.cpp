@@ -425,14 +425,14 @@ namespace
 		const bool r3_readable = r3 < 0xfffffffdu && vm::check_addr(r3, vm::page_readable) && vm::check_addr(r3 + 2, vm::page_readable);
 		const u16 r3_first = r3_readable ? reinterpret_cast<be_t<u16>*>(vm::base(r3))->value() : 0;
 		const u16 r3_wait = r3_readable ? reinterpret_cast<be_t<u16>*>(vm::base(r3 + 2))->value() : 0;
-		std::size_t used = std::snprintf(state, sizeof(state), "samples=%u scan=%u@%08x br=%u:%08x>%08x heap0=%08x first=%x:%x/%x/%x@%x stackFree=%u firstDispatch=%x:%u pc=%x last=%x ops=%x/%x r1=%x r2=%x r5=%x r7=%x vmBase=%08x CIA=0x%x op=0x%08x LR=0x%x r3=0x%x r3mem=%04x/%04x r4=0x%x r5=0x%x r11=0x%x r31=0x%x mem=%08x/%08x/%08x [",
+		std::size_t used = std::snprintf(state, sizeof(state), "samples=%u scan=%u@%08x br=%u:%08x>%08x heap0=%08x first=%x:%x/%x/%x@%x stackFree=%u firstDispatch=%x:%u pc=%x last=%x op=%x vmBase=%08x CIA=0x%x opcode=0x%08x LR=0x%x r3=0x%x r3mem=%04x/%04x r4=0x%x r5=0x%x r11=0x%x r31=0x%x mem=%08x/%08x/%08x [",
 			g_boot_main_ppu_samples.load(std::memory_order_relaxed),
 			g_boot_main_scan_count.load(std::memory_order_relaxed),
 			g_boot_main_scan_r3.load(std::memory_order_relaxed),
 			g_boot_main_branch_count.load(std::memory_order_relaxed),
 			g_boot_main_branch_site.load(std::memory_order_relaxed),
 			g_boot_main_branch_target.load(std::memory_order_relaxed),
-			getWasmHeapWordZero(), g_boot_heap0_first_pc.load(std::memory_order_relaxed), g_boot_heap0_first_addr.load(std::memory_order_relaxed), g_boot_heap0_first_tid.load(std::memory_order_relaxed), g_boot_heap0_first_value.load(std::memory_order_relaxed), g_boot_heap0_first_linear.load(std::memory_order_relaxed), g_boot_main_wasm_stack_free.load(std::memory_order_relaxed), g_boot_heap0_dispatch_cia.load(std::memory_order_relaxed), g_boot_heap0_dispatch_number.load(std::memory_order_relaxed), g_boot_heap0_dispatch_ppc.load(std::memory_order_relaxed), g_boot_heap0_dispatch_prev.load(std::memory_order_relaxed), g_boot_heap0_dispatch_block.load(std::memory_order_relaxed), g_boot_heap0_dispatch_r1.load(std::memory_order_relaxed), g_boot_heap0_dispatch_r2.load(std::memory_order_relaxed), g_boot_heap0_dispatch_r5.load(std::memory_order_relaxed), g_boot_heap0_dispatch_r7.load(std::memory_order_relaxed), static_cast<u32>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)),
+			getWasmHeapWordZero(), g_boot_heap0_first_pc.load(std::memory_order_relaxed), g_boot_heap0_first_addr.load(std::memory_order_relaxed), g_boot_heap0_first_tid.load(std::memory_order_relaxed), g_boot_heap0_first_value.load(std::memory_order_relaxed), g_boot_heap0_first_linear.load(std::memory_order_relaxed), g_boot_main_wasm_stack_free.load(std::memory_order_relaxed), g_boot_heap0_dispatch_cia.load(std::memory_order_relaxed), g_boot_heap0_dispatch_number.load(std::memory_order_relaxed), g_boot_heap0_dispatch_ppc.load(std::memory_order_relaxed), g_boot_heap0_dispatch_prev.load(std::memory_order_relaxed), g_boot_heap0_dispatch_block.load(std::memory_order_relaxed), static_cast<u32>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)),
 			cia,
 			g_boot_main_ppu_opcode.load(std::memory_order_relaxed),
 			g_boot_main_ppu_lr.load(std::memory_order_relaxed),
