@@ -68,6 +68,7 @@ extern std::atomic<u32> g_boot_main_ppu_r3;
 extern std::atomic<u32> g_boot_main_ppu_r4;
 extern std::atomic<u32> g_boot_main_ppu_r31;
 extern std::atomic<u32> g_boot_main_ppu_r11;
+extern std::atomic<u32> g_boot_main_ppu_r1;
 extern std::atomic<u32> g_boot_ppu_thread_pc[16];
 extern std::atomic<u32> g_boot_ppu_thread_started[16];
 extern std::atomic<u32> g_boot_ppu_thread_lr[16];
@@ -2566,6 +2567,7 @@ void ppu_thread::exec_task()
 			g_boot_main_ppu_r4.store(static_cast<u32>(gpr[4]), std::memory_order_relaxed);
 			g_boot_main_ppu_r31.store(static_cast<u32>(gpr[31]), std::memory_order_relaxed);
 			g_boot_main_ppu_r11.store(static_cast<u32>(gpr[11]), std::memory_order_relaxed);
+			g_boot_main_ppu_r1.store(static_cast<u32>(gpr[1]), std::memory_order_relaxed);
 			if (vm::check_addr(cia, vm::page_executable))
 				g_boot_main_ppu_opcode.store(reinterpret_cast<be_t<u32>*>(mem_ + u64{cia})->value(), std::memory_order_relaxed);
 		}
@@ -5909,6 +5911,14 @@ extern void ppu_boot_wait_store(ppu_thread& ppu, u64 address, u32 size, u32 cia)
 		return;
 
 	const u32 addr = static_cast<u32>(address);
+	const u64 linear_full = static_cast<u64>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)) + addr;
+	if (static_cast<u32>(linear_full) < 16)
+	{
+		static thread_local u32 reports = 0;
+		if (reports++ < 8)
+			printf("[WASM-VM-STORE-ALIAS] PPU-atomic tid=0x%x pc=0x%x guest=0x%x bytes=%u linear=0x%x full=0x%llx\n",
+				ppu.id, cia, addr, size, static_cast<u32>(linear_full), static_cast<unsigned long long>(linear_full));
+	}
 	const u64 write_end = u64{addr} + size;
 	const auto intersects = [addr, write_end](u32 target)
 	{

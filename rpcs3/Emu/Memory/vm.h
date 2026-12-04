@@ -36,6 +36,10 @@ namespace vm
 	extern u8* const g_stat_addr;
 	extern u8* const g_free_addr;
 	extern u8 g_reservations[65536 / 128 * 64];
+#if defined(__EMSCRIPTEN__)
+	void report_wasm_base_alias(u32 guest_addr, u32 linear_addr, u64 linear_full);
+	void report_wasm_write_alias(u32 guest_addr, u32 value, u32 size);
+#endif
 
 #if defined(__EMSCRIPTEN__)
 	// wasm32: the native 0x200000000 (8 GiB) offset wraps to 0 on a
@@ -283,7 +287,23 @@ namespace vm
 	template <typename T> requires (std::is_integral_v<decltype(+T{})>)
 	inline void* base(T addr)
 	{
-		return g_base_addr + static_cast<u32>(vm::cast(addr));
+		const u32 guest_addr = static_cast<u32>(vm::cast(addr));
+#if defined(__EMSCRIPTEN__)
+		// wasm32 pointers are 32-bit. Do address translation as explicit
+		// integer arithmetic so guest addresses near 4 GiB wrap exactly as
+		// the linear-memory address calculation does, without C++ pointer
+		// arithmetic beyond the allocated g_base_addr object (undefined
+		// behavior that can hide or miscompile alias checks).
+		const auto linear_addr = static_cast<u32>(reinterpret_cast<std::uintptr_t>(g_base_addr)) + guest_addr;
+		const u64 linear_full = static_cast<u64>(reinterpret_cast<std::uintptr_t>(g_base_addr)) + guest_addr;
+		if (linear_addr < 16 || linear_full > umax)
+		{
+			report_wasm_base_alias(guest_addr, linear_addr, linear_full);
+		}
+		return reinterpret_cast<void*>(static_cast<std::uintptr_t>(linear_addr));
+#else
+		return g_base_addr + guest_addr;
+#endif
 	}
 
 	inline const u8& read8(u32 addr)
@@ -297,6 +317,13 @@ namespace vm
 	inline void write8(u32 addr, u8 value)
 #endif
 	{
+#if defined(__EMSCRIPTEN__)
+		const auto linear_addr = static_cast<u32>(reinterpret_cast<std::uintptr_t>(g_base_addr)) + addr;
+		if (linear_addr == 0)
+		{
+			report_wasm_write_alias(addr, value, 1);
+		}
+#endif
 		g_base_addr[addr] = value;
 
 #ifdef RPCS3_HAS_MEMORY_BREAKPOINTS
@@ -330,7 +357,18 @@ namespace vm
 		template <typename T = u8>
 		inline to_be_t<T>* get_super_ptr(u32 addr)
 		{
+#if defined(__EMSCRIPTEN__)
+			const auto base_addr = static_cast<u32>(reinterpret_cast<std::uintptr_t>(g_sudo_addr));
+			const auto linear_addr = base_addr + addr;
+			const auto linear_full = static_cast<u64>(base_addr) + addr;
+			if (linear_addr < 16 || linear_full > umax)
+			{
+				report_wasm_base_alias(addr, linear_addr, linear_full);
+			}
+			return reinterpret_cast<to_be_t<T>*>(static_cast<std::uintptr_t>(linear_addr));
+#else
 			return reinterpret_cast<to_be_t<T>*>(g_sudo_addr + addr);
+#endif
 		}
 
 		inline const be_t<u16>& read16(u32 addr)

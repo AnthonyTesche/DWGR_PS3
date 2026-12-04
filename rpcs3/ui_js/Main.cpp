@@ -38,6 +38,7 @@ extern std::atomic<std::uint32_t> g_boot_main_ppu_r3;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_r4;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_r31;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_r11;
+extern std::atomic<std::uint32_t> g_boot_main_ppu_r1;
 extern std::atomic<std::uint32_t> g_boot_ppu_thread_pc[16];
 extern std::atomic<std::uint32_t> g_boot_ppu_thread_created[16];
 extern std::atomic<std::uint32_t> g_boot_ppu_thread_started[16];
@@ -241,6 +242,10 @@ EM_JS(int, canCanvasBeAccessed, (emscripten::EM_VAL canvas_val), {
 	} catch (e) { return 0; }
 });
 
+EM_JS(std::uint32_t, getWasmHeapWordZero, (), {
+	return HEAPU32[0] >>> 0;
+});
+
 extern "C" void initVmWebGPU(emscripten::val device, emscripten::val adapter, emscripten::val canvas, std::string backend)
 {
 	printf("[Main] initVmWebGPU backend='%s'\n", backend.c_str());
@@ -381,15 +386,17 @@ namespace
 	}
 	std::string getBootMainPpuState()
 	{
-		char state[1536]{};
+		char state[3072]{};
 		const std::uint32_t cia = g_boot_main_ppu_cia.load(std::memory_order_relaxed);
 		const std::uint32_t r3 = g_boot_main_ppu_r3.load(std::memory_order_relaxed);
 		const std::uint32_t lr = g_boot_main_ppu_lr.load(std::memory_order_relaxed);
 		const std::uint32_t r31 = g_boot_main_ppu_r31.load(std::memory_order_relaxed);
+		const std::uint32_t r1 = g_boot_main_ppu_r1.load(std::memory_order_relaxed);
 		const bool r3_readable = r3 < 0xfffffffdu && vm::check_addr(r3, vm::page_readable) && vm::check_addr(r3 + 2, vm::page_readable);
 		const u16 r3_first = r3_readable ? reinterpret_cast<be_t<u16>*>(vm::base(r3))->value() : 0;
 		const u16 r3_wait = r3_readable ? reinterpret_cast<be_t<u16>*>(vm::base(r3 + 2))->value() : 0;
-		std::size_t used = std::snprintf(state, sizeof(state), "CIA=0x%x op=0x%08x LR=0x%x r3=0x%x r3mem=%04x/%04x r4=0x%x r11=0x%x r31=0x%x mem=%08x/%08x/%08x [",
+		std::size_t used = std::snprintf(state, sizeof(state), "heap0=%08x vmBase=%08x CIA=0x%x op=0x%08x LR=0x%x r3=0x%x r3mem=%04x/%04x r4=0x%x r11=0x%x r31=0x%x mem=%08x/%08x/%08x [",
+			getWasmHeapWordZero(), static_cast<u32>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)),
 			cia,
 			g_boot_main_ppu_opcode.load(std::memory_order_relaxed),
 			g_boot_main_ppu_lr.load(std::memory_order_relaxed),
@@ -432,6 +439,22 @@ namespace
 			}
 		}
 		std::snprintf(state + std::min(used, sizeof(state) - 2), 2, "]");
+		used = std::min(used + 1, sizeof(state) - 1);
+		std::snprintf(state + used, sizeof(state) - used, " stack r1=0x%x", r1);
+		used = std::strlen(state);
+		u32 frame = r1;
+		for (u32 depth = 0; depth < 12 && frame; depth++)
+		{
+			const u32 address = frame;
+			if (address > 0xfffffff0u || !vm::check_addr(address, vm::page_readable) || !vm::check_addr(address + 16, vm::page_readable)) break;
+			const u32 next = reinterpret_cast<be_t<u32>*>(vm::base(address))->value();
+			const u64 saved_lr = reinterpret_cast<be_t<u64>*>(vm::base(address + 16))->value();
+			const int written = std::snprintf(state + used, sizeof(state) - used, " [0x%x:bc=0x%x,lr=0x%llx]", address, next, static_cast<unsigned long long>(saved_lr));
+			if (written < 0 || static_cast<std::size_t>(written) >= sizeof(state) - used) break;
+			used += static_cast<std::size_t>(written);
+			if (next <= address || next - address > 0x100000u) break;
+			frame = next;
+		}
 		return state;
 	}
 	std::string getBootPpuThreads()

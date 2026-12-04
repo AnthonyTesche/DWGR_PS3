@@ -71,6 +71,7 @@ std::atomic<u32> g_boot_main_ppu_r3{0};
 std::atomic<u32> g_boot_main_ppu_r4{0};
 std::atomic<u32> g_boot_main_ppu_r31{0};
 std::atomic<u32> g_boot_main_ppu_r11{0};
+std::atomic<u32> g_boot_main_ppu_r1{0};
 std::atomic<u32> g_boot_ppu_thread_pc[16]{};
 std::atomic<u32> g_boot_ppu_thread_created[16]{};
 std::atomic<u32> g_boot_ppu_thread_started[16]{};

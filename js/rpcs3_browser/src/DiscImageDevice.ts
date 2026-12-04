@@ -47,12 +47,18 @@ export default class DiscImageDevice {
                     const dst = view[3] >>> 0;
                     const offset = (view[4] >>> 0) + (view[5] >>> 0) * 4294967296;
                     const size = view[6] >>> 0;
+                    const targetBuffer = memory ? memory.buffer : fixedBuffer;
                     let bytesRead = 0;
                     if (firstRead) self.postMessage({ type: 'read-start', offset, size });
                     try {
                         const length = Math.min(size, Math.max(0, file.size - offset));
                         const data = new FileReaderSync().readAsArrayBuffer(file.slice(offset, offset + length));
-                        new Uint8Array(memory ? memory.buffer : fixedBuffer, dst, data.byteLength).set(new Uint8Array(data));
+                        const heap0Before = new Uint32Array(targetBuffer, 0, 1)[0] >>> 0;
+                        new Uint8Array(targetBuffer, dst, data.byteLength).set(new Uint8Array(data));
+                        const heap0After = new Uint32Array(targetBuffer, 0, 1)[0] >>> 0;
+                        if (dst < 16 || heap0Before !== heap0After) {
+                            self.postMessage({ type: 'heap0-watch', dst, size: data.byteLength, before: heap0Before, after: heap0After });
+                        }
                         bytesRead = data.byteLength;
                     } catch (error) {
                         self.postMessage({ type: 'read-error', message: String(error), offset, size });
@@ -90,6 +96,8 @@ export default class DiscImageDevice {
                     console.log(`[DiscImageDevice] first range read requested (${data.size} bytes at ${data.offset})`);
                 } else if (data.type === 'read-error') {
                     console.error(`[DiscImageDevice] read failed at ${data.offset}: ${data.message}`);
+                } else if (data.type === 'heap0-watch') {
+                    console.error(`[DiscImageDevice] suspicious destination dst=0x${data.dst.toString(16)} bytes=${data.size} heap0=0x${data.before.toString(16)}->0x${data.after.toString(16)}`);
                 } else if (data.type === 'read' && firstRead) {
                     firstRead = false;
                     console.log(`[DiscImageDevice] first range read complete (${data.bytesRead}/${data.size} bytes at ${data.offset})`);

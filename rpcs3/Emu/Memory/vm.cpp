@@ -29,6 +29,41 @@ extern bool is_memory_compatible_for_copy_from_executable_optimization(u32 addr,
 
 namespace vm
 {
+#ifdef __EMSCRIPTEN__
+	void report_wasm_base_alias(u32 guest_addr, u32 linear_addr, u64 linear_full)
+	{
+		static std::atomic<u32> reports{0};
+		if (reports.fetch_add(1, std::memory_order_relaxed) < 32)
+		{
+			printf("[WASM-VM-ALIAS] guest=0x%x linear=0x%x full=0x%llx base=0x%x\n", guest_addr, linear_addr,
+				static_cast<unsigned long long>(linear_full),
+				static_cast<u32>(reinterpret_cast<std::uintptr_t>(g_base_addr)));
+		}
+	}
+
+	void report_wasm_heap_zero_write(u32 guest_addr, u32 size, const char* source)
+	{
+		const auto base = static_cast<u32>(reinterpret_cast<std::uintptr_t>(g_sudo_addr));
+		const u64 full = static_cast<u64>(base) + guest_addr;
+		const auto linear = static_cast<u32>(full);
+		if (linear < size || full > umax)
+		{
+			printf("[WASM-HEAP0-WRITE] src=%s guest=0x%x size=0x%x linear=0x%x full=0x%llx\n", source, guest_addr, size, linear,
+				static_cast<unsigned long long>(full));
+		}
+	}
+
+	void report_wasm_write_alias(u32 guest_addr, u32 value, u32 size)
+	{
+		static std::atomic<u32> reports{0};
+		if (reports.fetch_add(1, std::memory_order_relaxed) < 16)
+		{
+			printf("[WASM-HEAP0-WRITE] src=vm::write guest=0x%x size=%u value=0x%x base=0x%x\n",
+				guest_addr, size, value, static_cast<u32>(reinterpret_cast<std::uintptr_t>(g_base_addr)));
+		}
+	}
+#endif
+
 	static u8* memory_reserve_4GiB(void* _addr, u64 size = 0x100000000, bool is_memory_mapping = false)
 	{
 #ifdef __EMSCRIPTEN__
@@ -86,12 +121,9 @@ namespace vm
 			static_cast<unsigned long long>(effective_size),
 			mem,
 			static_cast<void*>(static_cast<u8*>(mem) + effective_size));
-		// NOTE: skipping memset(0) on the big base region (call 0). emscripten's
-		// dlmalloc returns 0x3af0000 for 1.5 GiB which appears to overlap with
-		// the wasm heap region used by later allocs (elf.progs etc.). Writing
-		// to that range corrupts heap objects allocated *after* memory_reserve
-		// runs. The vm:: layer touches pages on-demand via page_map so the
-		// guest sees mapped-then-cleared memory anyway.
+		// All reservations come from the same Emscripten heap as C++ objects.
+		// Keep the guest address-space backing uninitialized until page_map
+		// activates pages; clearing 1.5 GiB here overwrites unrelated heap data.
 		if (call_idx != 0)
 		{
 			std::memset(mem, 0, effective_size);
@@ -939,6 +971,9 @@ namespace vm
 
 		for (u32 i = addr / 4096; i < addr / 4096 + size / 4096; i++)
 		{
+			#ifdef __EMSCRIPTEN__
+			if (i == 0) report_wasm_heap_zero_write(addr, size, "map_page");
+			#endif
 			if (g_pages[i].exchange(flags | page_allocated))
 			{
 				fmt::throw_exception("Concurrent access (addr=0x%x, size=0x%x, flags=0x%x, current_addr=0x%x)", addr, size, flags, i * 4096);
@@ -1104,11 +1139,17 @@ namespace vm
 		}
 		else if (is_noop)
 		{
+			#ifdef __EMSCRIPTEN__
+			report_wasm_heap_zero_write(addr, size, "unmap_noop");
+			#endif
 			std::memset(g_sudo_addr + addr, 0, size);
 		}
 		else if (!shm)
 		{
 			utils::memory_protect(g_base_addr + addr, size, utils::protection::no);
+			#ifdef __EMSCRIPTEN__
+			report_wasm_heap_zero_write(addr, size, "unmap_private");
+			#endif
 			std::memset(g_sudo_addr + addr, 0, size);
 		}
 		else
@@ -1311,6 +1352,9 @@ namespace vm
 		// Fill stack guards with STACKGRD
 		if (this->flags & stack_guarded)
 		{
+			#ifdef __EMSCRIPTEN__
+			report_wasm_heap_zero_write(addr, size, "stack_guards");
+			#endif
 			auto fill64 = [](u8* ptr, u64 data, usz count)
 			{
 #if defined(_M_X64) && defined(_MSC_VER)
@@ -1628,6 +1672,10 @@ namespace vm
 			// Clear stack guards
 			if (flags & stack_guarded)
 			{
+				#ifdef __EMSCRIPTEN__
+				report_wasm_heap_zero_write(addr - 4096, 4096, "unmap_guard_low");
+				report_wasm_heap_zero_write(addr + size, 4096, "unmap_guard_high");
+				#endif
 				std::memset(g_sudo_addr + addr - 4096, 0, 4096);
 				std::memset(g_sudo_addr + addr + size, 0, 4096);
 			}
@@ -2204,6 +2252,9 @@ namespace vm
 	{
 		if (vm::check_addr(addr, is_write ? page_writable : page_readable, size))
 		{
+			#ifdef __EMSCRIPTEN__
+			if (is_write) report_wasm_heap_zero_write(addr, size, "try_access");
+			#endif
 			void* src = vm::g_sudo_addr + addr;
 			void* dst = ptr;
 

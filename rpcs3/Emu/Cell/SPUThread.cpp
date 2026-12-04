@@ -50,6 +50,15 @@ extern std::atomic<u32> g_boot_wait_store_kind;
 
 static inline void spu_wait_store_watch(u32 addr, u32 size, spu_thread* spu, u32 kind)
 {
+	const u64 linear_full = static_cast<u64>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)) + addr;
+	if (static_cast<u32>(linear_full) < 16)
+	{
+		static thread_local u32 reports = 0;
+		if (reports++ < 8)
+			printf("[WASM-VM-STORE-ALIAS] SPU id=0x%x pc=0x%x guest=0x%x bytes=%u linear=0x%x full=0x%llx kind=%u\n",
+				spu ? spu->id : 0, spu ? spu->pc : 0, addr, size, static_cast<u32>(linear_full), static_cast<unsigned long long>(linear_full), kind);
+	}
+
 	const u32 flag_addr = g_boot_wait_flag_addr.load(std::memory_order_relaxed);
 	const u32 expected_addr = g_boot_wait_expected_addr.load(std::memory_order_relaxed);
 	const u64 write_begin = addr;
