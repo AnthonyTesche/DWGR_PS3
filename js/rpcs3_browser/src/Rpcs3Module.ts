@@ -127,10 +127,10 @@ const FIRMWARE_PRELOAD_PATHS = [
 // the FS. (Tried overriding g_cfg_vfs.dev_flash in CreateVM — gets
 // clobbered by Emu.Init()'s from_default + load chain.)
 const MEMFS_DEV_FLASH_HOST = '/home/web_user/.config/rpcs3/dev_flash/';
+const LOCAL_FIRMWARE_SERVER = 'http://localhost:8008';
 
 async function preloadFirmwareFiles(mod: any): Promise<void> {
     console.log('[firmware] preloading .sprx files into MEMFS...');
-    const base = `${process.env.PUBLIC_URL || ''}`;
     let totalBytes = 0;
     let loadedCount = 0;
     let missingCount = 0;
@@ -139,8 +139,8 @@ async function preloadFirmwareFiles(mod: any): Promise<void> {
         // guestPath like "/dev_flash/sys/external/liblv2.sprx".
         // Fetch URL is server-side (under public/dev_flash/...) — same
         // layout, easy. WRITE path is the host-side mount target.
-        const fetchUrl = base + guestPath;
         const relative = guestPath.replace(/^\/dev_flash\//, '');
+        const fetchUrl = `${LOCAL_FIRMWARE_SERVER}/_dev_flash/${relative}`;
         const memfsPath = MEMFS_DEV_FLASH_HOST + relative;
         try {
             const resp = await fetch(fetchUrl);

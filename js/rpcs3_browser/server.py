@@ -9,6 +9,14 @@ from urllib.parse import urlsplit
 
 class CORSRequestHandler(http.server.SimpleHTTPRequestHandler):
     firmware_path = None
+    dev_flash_path = None
+    dev_flash_allowlist = {
+        'sys/external/liblv2.sprx', 'sys/external/libsysmodule.sprx',
+        'sys/external/libsysutil.sprx', 'sys/external/libfs.sprx',
+        'sys/external/libgcm_sys.sprx', 'sys/external/libnet.sprx',
+        'sys/external/librudp.sprx', 'sys/external/libsre.sprx',
+        'sys/external/flashMP3.pic', 'sys/external/flashATRAC.pic',
+    }
     allowed_origins = {
         'http://localhost:3030',
         'http://localhost:3032',
@@ -17,24 +25,15 @@ class CORSRequestHandler(http.server.SimpleHTTPRequestHandler):
     }
 
     def do_GET(self):
-        if urlsplit(self.path).path == '/_firmware/PS3UPDAT.PUP':
-            path = self.firmware_path
-            if not path or not path.is_file():
-                return self.send_error(404, 'PS3UPDAT.PUP is not configured')
-            try:
-                with path.open('rb') as file:
-                    file.seek(0, 2)
-                    length = file.tell()
-                    file.seek(0)
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'application/octet-stream')
-                    self.send_header('Content-Length', str(length))
-                    self.send_header('Cache-Control', 'no-store')
-                    self.end_headers()
-                    self.copyfile(file, self.wfile, length)
-            except OSError:
-                return self.send_error(404, 'PS3UPDAT.PUP is unavailable')
-            return
+        request_path = urlsplit(self.path).path
+        if request_path == '/_firmware/PS3UPDAT.PUP':
+            return self.send_fixed_file(self.firmware_path, 'PS3UPDAT.PUP')
+        if request_path.startswith('/_dev_flash/'):
+            relative = request_path.removeprefix('/_dev_flash/')
+            if relative not in self.dev_flash_allowlist:
+                return self.send_error(404, 'Firmware file is not allowlisted')
+            path = self.dev_flash_path / relative if self.dev_flash_path else None
+            return self.send_fixed_file(path, relative)
 
         range_header = self.headers.get('Range')
         match = re.fullmatch(r'bytes=(\d+)-(\d*)', range_header or '')
@@ -65,6 +64,23 @@ class CORSRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header('Accept-Ranges', 'bytes')
             self.end_headers()
             self.copyfile(file, self.wfile, length)
+
+    def send_fixed_file(self, path, display_name):
+        if not path or not path.is_file():
+            return self.send_error(404, f'{display_name} is not configured')
+        try:
+            with path.open('rb') as file:
+                file.seek(0, 2)
+                length = file.tell()
+                file.seek(0)
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('Content-Length', str(length))
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                self.copyfile(file, self.wfile, length)
+        except OSError:
+            return self.send_error(404, f'{display_name} is unavailable')
 
     def copyfile(self, source, outputfile, length=None):
         if length is None:
@@ -109,12 +125,17 @@ if __name__ == '__main__':
     parser.add_argument('--firmware', type=Path,
                         default=Path(__file__).resolve().parents[3] / 'PS3UPDAT.PUP',
                         help='private local PS3UPDAT.PUP path (never copied into the web root)')
+    parser.add_argument('--dev-flash', type=Path,
+                        default=Path.home() / 'Library/Application Support/rpcs3/dev_flash',
+                        help='local RPCS3 dev_flash source; only fixed allowlist paths are served')
     args = parser.parse_args()
     CORSRequestHandler.firmware_path = args.firmware.resolve()
+    CORSRequestHandler.dev_flash_path = args.dev_flash.resolve()
     handler = partial(CORSRequestHandler, directory=str(args.directory.resolve()))
     with LocalTCPServer(("127.0.0.1", args.port), handler) as httpd:
         print(f"Serving media on 127.0.0.1 port {args.port} from {args.directory.resolve()}")
         print(f"Serving only configured firmware as /_firmware/PS3UPDAT.PUP ({args.firmware.resolve()})")
+        print(f"Serving allowlisted dev_flash files from {args.dev_flash.resolve()}")
         print("COOP/COEP and CORS headers enabled")
         httpd.serve_forever()
 
