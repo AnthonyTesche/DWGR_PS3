@@ -944,6 +944,10 @@ namespace vm
 			return true;
 		};
 
+#ifdef __EMSCRIPTEN__
+		(void)wasm_translate_addr(addr, size, "vm::_page_map");
+#endif
+
 		if (is_noop)
 		{
 		}

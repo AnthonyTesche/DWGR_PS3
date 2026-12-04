@@ -29,10 +29,12 @@ Alvo ativo: versão PS3 USA, ID `BLUS31197`. O arquivo local fornecido, `Drakeng
 - As sondas pós-store para stores normais do PPU e `DCBZ` não encontraram a transição do cookie. A captura inicial observou a palavra já corrompida no store PPU `CIA=0xe9c7e0`, `EA=0x50040b40`, que também não é um alias do endereço zero. Isso aponta para uma escrita anterior fora desses caminhos, mas ainda não identifica a origem.
 - O painel de erro agora conserva e exibe a telemetria nativa e o estado de leitura do disco. A sonda compara a palavra do heap após stores até detectar a primeira corrupção e então desliga a leitura por store; também captura a folga da pilha WebAssembly ao atingir a profundidade 999.
 - O build com sondagem extra de pré-store compilou, mas deixou o renderer do browser sem responder antes de retornar o estado do boot. A sonda de pré-store foi removida e o build leve recompilado com sucesso. Não foi possível verificar o novo contador de folga da pilha nesta última tentativa.
+- A captura `firstLinear` confirma que, quando o monitor PPU percebe o cookie alterado, o store reportado foi para o endereço guest `0x50040b40`, linear `0x53b40b40`, dentro do backing de VM `0x03b00000 + guest`. Isso localiza a observação, mas não prova que esse store causou a corrupção: outro thread ou uma escrita não coberta pode ter alterado o cookie antes.
+- Uma nova execução da build instrumentada repetiu a mesma falha `checkStackCookie` e terminou na rotina `0xe993ac`; a leitura de disco completou. A telemetria agora apresenta `firstLinear` sem erro de formatação. A sonda adicional de validação no mapeamento privado WASM compilou, mas o boot manteve o mesmo erro, logo ela não corrige a corrupção. Não foi mantida nenhuma recusa experimental a shared memory.
 
 ## Próximos passos
 
-1. Encontrar a operação que altera `HEAPU32[0]`; os stores PPU normais, `DCBZ` e o worker do disco não explicam a primeira alteração observada.
+1. Encontrar a operação que altera `HEAPU32[0]`; os stores PPU normais, `DCBZ` e o worker do disco não explicam a primeira alteração observada. Investigar escritas SPU/RSX/firmware e alocações do runtime concorrentes ao monitor PPU, ou usar um build com sanitização de memória para identificar o endereço/caller.
 2. Corrigir a corrupção do heap e remover as sondas temporárias que não forem necessárias.
 3. Repetir o boot com o loading exibindo erros wasm e usar a sonda de branches para diferenciar crash do worker de espera/loop; remover as sondas temporárias após localizar o primeiro ponto de divergência.
 4. Confirmar que o boot progride e então investigar criação de SPU, comandos RSX, apresentação WebGPU, entrada e áudio.
