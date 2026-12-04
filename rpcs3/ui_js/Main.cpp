@@ -55,6 +55,13 @@ extern std::atomic<std::uint32_t> g_boot_ppu_thread_r4[16];
 extern std::atomic<std::uint32_t> g_boot_ppu_thread_r31[16];
 extern std::atomic<std::uint32_t> g_boot_wait_flag_addr;
 extern std::atomic<std::uint32_t> g_boot_wait_expected_addr;
+extern std::atomic<std::uint32_t> g_boot_main_ppu_samples;
+extern std::atomic<std::uint32_t> g_boot_main_cmd_pushes;
+extern std::atomic<std::uint32_t> g_boot_main_cmd_lists;
+extern std::atomic<std::uint32_t> g_boot_main_cmd_reads;
+extern std::atomic<std::uint32_t> g_boot_main_cmd_waits;
+extern std::atomic<std::uint32_t> g_boot_main_cmd_last;
+extern std::atomic<std::uint32_t> g_boot_main_cmd_last_list_size;
 extern std::atomic<std::uint32_t> g_boot_wait_store_count;
 extern std::atomic<std::uint32_t> g_boot_wait_store_addr;
 extern std::atomic<std::uint32_t> g_boot_wait_store_value;
@@ -396,7 +403,8 @@ namespace
 		const bool r3_readable = r3 < 0xfffffffdu && vm::check_addr(r3, vm::page_readable) && vm::check_addr(r3 + 2, vm::page_readable);
 		const u16 r3_first = r3_readable ? reinterpret_cast<be_t<u16>*>(vm::base(r3))->value() : 0;
 		const u16 r3_wait = r3_readable ? reinterpret_cast<be_t<u16>*>(vm::base(r3 + 2))->value() : 0;
-		std::size_t used = std::snprintf(state, sizeof(state), "heap0=%08x vmBase=%08x CIA=0x%x op=0x%08x LR=0x%x r3=0x%x r3mem=%04x/%04x r4=0x%x r11=0x%x r31=0x%x mem=%08x/%08x/%08x [",
+		std::size_t used = std::snprintf(state, sizeof(state), "samples=%u heap0=%08x vmBase=%08x CIA=0x%x op=0x%08x LR=0x%x r3=0x%x r3mem=%04x/%04x r4=0x%x r11=0x%x r31=0x%x mem=%08x/%08x/%08x [",
+			g_boot_main_ppu_samples.load(std::memory_order_relaxed),
 			getWasmHeapWordZero(), static_cast<u32>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)),
 			cia,
 			g_boot_main_ppu_opcode.load(std::memory_order_relaxed),
@@ -466,6 +474,15 @@ namespace
 				main_ppu->cmd_notify.load());
 			(void)written;
 		}
+		used = std::strlen(state);
+		std::snprintf(state + used, sizeof(state) - used,
+			" commands[p=%u/l=%u/r=%u/w=%u last=%08x n=%u]",
+			g_boot_main_cmd_pushes.load(std::memory_order_relaxed),
+			g_boot_main_cmd_lists.load(std::memory_order_relaxed),
+			g_boot_main_cmd_reads.load(std::memory_order_relaxed),
+			g_boot_main_cmd_waits.load(std::memory_order_relaxed),
+			g_boot_main_cmd_last.load(std::memory_order_relaxed),
+			g_boot_main_cmd_last_list_size.load(std::memory_order_relaxed));
 		return state;
 	}
 	std::string getBootPpuThreads()
@@ -477,7 +494,7 @@ namespace
 			? reinterpret_cast<be_t<u32>*>(vm::base(flag_addr))->value() : 0;
 		const u32 expected_value = vm::check_addr(expected_addr, vm::page_readable)
 			? reinterpret_cast<be_t<u32>*>(vm::base(expected_addr))->value() : 0;
-		std::size_t used = std::snprintf(state, sizeof(state), "wait 0x%x=%x/0x%x=%x writes=%u last[k%u tid%x pc%x 0x%x=%x]", flag_addr, flag_value, expected_addr, expected_value,
+		std::size_t used = std::snprintf(state, sizeof(state), "probe 0x%x=%x/0x%x=%x writes=%u last[k%u tid%x pc%x 0x%x=%x]", flag_addr, flag_value, expected_addr, expected_value,
 			g_boot_wait_store_count.load(std::memory_order_relaxed),
 			g_boot_wait_store_kind.load(std::memory_order_relaxed),
 			g_boot_wait_store_thread.load(std::memory_order_relaxed),

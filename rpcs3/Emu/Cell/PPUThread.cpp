@@ -69,6 +69,13 @@ extern std::atomic<u32> g_boot_main_ppu_r4;
 extern std::atomic<u32> g_boot_main_ppu_r31;
 extern std::atomic<u32> g_boot_main_ppu_r11;
 extern std::atomic<u32> g_boot_main_ppu_r1;
+extern std::atomic<u32> g_boot_main_ppu_samples;
+extern std::atomic<u32> g_boot_main_cmd_pushes;
+extern std::atomic<u32> g_boot_main_cmd_lists;
+extern std::atomic<u32> g_boot_main_cmd_reads;
+extern std::atomic<u32> g_boot_main_cmd_waits;
+extern std::atomic<u32> g_boot_main_cmd_last;
+extern std::atomic<u32> g_boot_main_cmd_last_list_size;
 extern std::atomic<u32> g_boot_main_worker_stage;
 extern std::atomic<u32> g_boot_ppu_thread_pc[16];
 extern std::atomic<u32> g_boot_ppu_thread_started[16];
@@ -2547,25 +2554,9 @@ void ppu_thread::exec_task()
 	}
 	if (this->id == 0x1000000u)
 	{
-		if (s_boot_main_sample == 0)
+		if (++s_boot_main_sample == 1u || (s_boot_main_sample & 0x3ffu) == 0u)
 		{
-			g_boot_main_ppu_cia.store(cia, std::memory_order_relaxed);
-			if (cia == 0xe993acu)
-			{
-				g_boot_wait_flag_addr.store(static_cast<u32>(gpr[3]), std::memory_order_relaxed);
-				g_boot_wait_expected_addr.store(0, std::memory_order_relaxed);
-			}
-			if (cia == 0x369a58u || cia == 0x369a70u)
-			{
-				const u32 flag_addr = static_cast<u32>(gpr[31]);
-				g_boot_wait_flag_addr.store(flag_addr, std::memory_order_relaxed);
-				g_boot_wait_expected_addr.store(flag_addr + 0x78u, std::memory_order_relaxed);
-			}
-			int expected = 84;
-			g_boot_progress.compare_exchange_strong(expected, 85, std::memory_order_relaxed);
-		}
-		if ((++s_boot_main_sample & 0x3fffu) == 0u)
-		{
+			g_boot_main_ppu_samples.fetch_add(1, std::memory_order_relaxed);
 			g_boot_main_ppu_cia.store(cia, std::memory_order_relaxed);
 			if (cia == 0xe993acu)
 			{
@@ -2584,6 +2575,8 @@ void ppu_thread::exec_task()
 			g_boot_main_ppu_r31.store(static_cast<u32>(gpr[31]), std::memory_order_relaxed);
 			g_boot_main_ppu_r11.store(static_cast<u32>(gpr[11]), std::memory_order_relaxed);
 			g_boot_main_ppu_r1.store(static_cast<u32>(gpr[1]), std::memory_order_relaxed);
+			int expected = 84;
+			g_boot_progress.compare_exchange_strong(expected, 85, std::memory_order_relaxed);
 			if (vm::check_addr(cia, vm::page_executable))
 				g_boot_main_ppu_opcode.store(reinterpret_cast<be_t<u32>*>(mem_ + u64{cia})->value(), std::memory_order_relaxed);
 		}
@@ -5231,6 +5224,13 @@ void ppu_thread::cmd_push(cmd64 cmd)
 
 	// Write single command
 	cmd_queue[pos] = cmd;
+#ifdef __EMSCRIPTEN__
+	if (id == 0x01000000u)
+	{
+		g_boot_main_cmd_pushes.fetch_add(1, std::memory_order_relaxed);
+		g_boot_main_cmd_last.store(static_cast<u32>(cmd.m_data), std::memory_order_relaxed);
+	}
+#endif
 }
 
 void ppu_thread::cmd_list(std::initializer_list<cmd64> list)
@@ -5246,6 +5246,14 @@ void ppu_thread::cmd_list(std::initializer_list<cmd64> list)
 
 	// Write command head after all
 	cmd_queue[pos] = *list.begin();
+#ifdef __EMSCRIPTEN__
+	if (id == 0x01000000u)
+	{
+		g_boot_main_cmd_lists.fetch_add(1, std::memory_order_relaxed);
+		g_boot_main_cmd_last_list_size.store(static_cast<u32>(list.size()), std::memory_order_relaxed);
+		g_boot_main_cmd_last.store(static_cast<u32>(list.begin()->m_data), std::memory_order_relaxed);
+	}
+#endif
 }
 
 void ppu_thread::cmd_pop(u32 count)
@@ -5269,6 +5277,13 @@ cmd64 ppu_thread::cmd_wait()
 	{
 		if (cmd64 result = cmd_queue[cmd_queue.peek()].exchange(cmd64{}))
 		{
+#ifdef __EMSCRIPTEN__
+			if (id == 0x01000000u)
+			{
+				g_boot_main_cmd_reads.fetch_add(1, std::memory_order_relaxed);
+				g_boot_main_cmd_last.store(static_cast<u32>(result.m_data), std::memory_order_relaxed);
+			}
+#endif
 			return result;
 		}
 
@@ -5277,8 +5292,18 @@ cmd64 ppu_thread::cmd_wait()
 			return {};
 		}
 
+#ifdef __EMSCRIPTEN__
+		if (id == 0x01000000u)
+		{
+			g_boot_main_cmd_waits.fetch_add(1, std::memory_order_relaxed);
+			g_boot_main_worker_stage.store(18, std::memory_order_relaxed);
+		}
+#endif
 		thread_ctrl::wait_on(cmd_notify, 0);
 		cmd_notify = 0;
+#ifdef __EMSCRIPTEN__
+		if (id == 0x01000000u) g_boot_main_worker_stage.store(19, std::memory_order_relaxed);
+#endif
 	}
 }
 
