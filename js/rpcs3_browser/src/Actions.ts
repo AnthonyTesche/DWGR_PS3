@@ -81,6 +81,16 @@ export const bootFile = createAsyncThunk<void, File>('bootFile',
     }
 );
 
+export type RemoteDisc = { url: string; name: string; size: number };
+export const bootRemoteDisc = createAsyncThunk<void, RemoteDisc>('bootRemoteDisc',
+    async ({ url, name, size }) => {
+        await Rpcs3Module.discImageDevice.setRemoteFile(url, size);
+        Rpcs3Module.setDiscImageSize(size >>> 0, Math.floor(size / 4294967296) >>> 0);
+        Rpcs3Module.bootDiscImage(name);
+        await waitForBoot();
+    }
+);
+
 export const installFirmware = createAsyncThunk<void, File>('installFirmware',
     async (file, thunkAPI) => {
         if (!file.name.toLowerCase().endsWith('.pup')) {
@@ -143,6 +153,18 @@ const reducer = createReducer(initialState, (builder) => (
             return state;
         })
         .addCase(bootFile.rejected, (state, action) => {
+            state.value = `loading failed: ${action.error.message}`;
+            return state;
+        })
+        .addCase(bootRemoteDisc.pending, (state) => {
+            state.value = 'loading disc';
+            return state;
+        })
+        .addCase(bootRemoteDisc.fulfilled, (state) => {
+            state.value = 'loaded';
+            return state;
+        })
+        .addCase(bootRemoteDisc.rejected, (state, action) => {
             state.value = `loading failed: ${action.error.message}`;
             return state;
         })

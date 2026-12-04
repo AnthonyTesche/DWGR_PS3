@@ -32,6 +32,7 @@ export const GAMES: Record<string, GameDef> = {
   lbp: { name: 'LittleBigPlanet', ref: 'HUDref_lbp.png', rom: 'lbp.iso', state: 'lbp_state.bin' },
   mgs4: { name: 'Metal Gear Solid 4', ref: 'HUDref_mgs4.png', rom: 'mgs4.iso', state: 'mgs4_state.bin' },
   god_of_war_3: { name: 'God of War III', ref: 'HUDref_gow3.png', rom: 'gow3.iso', state: 'gow3_state.bin' },
+  drakengard3: { name: 'Drakengard 3', ref: 'HUDref_xmb.png', rom: 'drakengard3.iso' },
   the_last_of_us: { name: 'The Last of Us', ref: 'HUDref_tlou.png', rom: 'tlou.iso', state: 'tlou_state.bin' },
   ps3_xmb: { name: 'PS3 XMB (Boot)', ref: 'HUDref_xmb.png' },
 };

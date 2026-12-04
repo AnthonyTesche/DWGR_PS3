@@ -1,7 +1,7 @@
 import './App.css';
 import { ChangeEvent, useState, useEffect, useRef } from 'react';
 import { Rpcs3Module } from './Rpcs3Module';
-import { useAppDispatch, useAppSelector, bootFile, installFirmware, init } from "./Actions";
+import { useAppDispatch, useAppSelector, bootFile, bootRemoteDisc, installFirmware, init } from "./Actions";
 import { getRunnableGame } from './Games';
 
 // Fixed-ROM fileserver — matches Play!'s `loadFixedRomAndState=true` flow
@@ -237,9 +237,11 @@ function LoadingGauge() {
           const ppuCia = Rpcs3Module.getBootMainPpuCia?.() || 0;
           const ppuState = Rpcs3Module.getBootMainPpuState?.() || '';
           const ppuThreads = Rpcs3Module.getBootPpuThreads?.() || '';
-          setNativeDetail(ppuCia || next >= 84
+          const discStatus = Rpcs3Module.discImageDevice?.getStatus?.() || '';
+          const progressDetail = ppuCia || next >= 84
             ? `PPU principal ${ppuState} · threads ${ppuThreads}`
-            : detail);
+            : detail;
+          setNativeDetail(discStatus ? `${progressDetail} · disco ${discStatus}` : progressDetail);
           if (next !== lastProgressRef.current) {
             lastProgressRef.current = next;
             setLastProgressAt(Date.now());
@@ -416,21 +418,17 @@ function App() {
       const url = `${FIXED_ROM_BASE}/${game.rom}`;
       console.log(`[App] loadFixedRom — fetching ${url}`);
       try {
-        const response = await fetch(url);
+        const response = await fetch(url, { method: 'HEAD' });
         if (!response.ok) {
           console.error(`[App] loadFixedRom failed: HTTP ${response.status} for ${url}`);
           return;
         }
-        // ISOs are large but we don't stream the network fetch here — the
-        // browser holds the whole response in memory, then we wrap it in a
-        // File so DiscImageDevice can slice() it the same way as a
-        // user-picked file. If this becomes a memory problem for retail
-        // BD-ROMs (25 GB+), switch to a Range-request-backed File-like
-        // shim instead of a real File.
-        const blob = await response.blob();
-        const file = new File([blob], game.rom, { type: 'application/octet-stream' });
-        console.log(`[App] loadFixedRom — fetched ${file.size} bytes, dispatching bootFile`);
-        dispatch(bootFile(file));
+        const size = Number(response.headers.get('content-length'));
+        if (!Number.isSafeInteger(size) || size <= 0 || response.headers.get('accept-ranges') !== 'bytes') {
+          throw new Error('O servidor local precisa informar Content-Length e suportar HTTP Range.');
+        }
+        console.log(`[App] loadFixedRom — streaming ${game.rom} (${size} bytes)`);
+        dispatch(bootRemoteDisc({ url, name: game.rom, size }));
         setBootHidden(true);
       } catch (e) {
         console.error('[App] loadFixedRom fetch threw:', e);

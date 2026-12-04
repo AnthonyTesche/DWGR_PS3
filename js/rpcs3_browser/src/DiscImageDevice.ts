@@ -4,36 +4,59 @@
 export default class DiscImageDevice {
     module: any;
     file: File | null;
+    fileSize: number;
     readCount: number;
     worker: Worker | null;
+    status: string;
 
     constructor(module: any) {
         this.module = module;
         this.file = null;
+        this.fileSize = 0;
         this.readCount = 0;
         this.worker = null;
+        this.status = 'idle';
     }
 
     getFileSize() {
-        if (!this.file) throw new Error("No file set.");
-        return this.file.size;
+        if (!this.file && !this.fileSize) throw new Error("No file set.");
+        return this.fileSize;
     }
+
+    getStatus() { return this.status; }
 
     setFile(file: File): Promise<void> {
         this.worker?.terminate();
         this.file = file;
+        this.fileSize = file.size;
+        return this.startReader(file, null);
+    }
 
+    setRemoteFile(url: string, size: number): Promise<void> {
+        this.worker?.terminate();
+        this.file = null;
+        this.fileSize = size;
+        return this.startReader(null, url);
+    }
+
+    private startReader(file: File | null, remoteUrl: string | null): Promise<void> {
+        this.status = 'starting reader';
         const source = `
-            self.onmessage = ({data}) => {
+            self.onmessage = async ({data}) => {
                 if (data.type !== 'init') return;
                 const file = data.file;
+                const remoteUrl = data.remoteUrl;
+                const fileSize = data.fileSize;
                 const memory = data.memory;
                 const fixedBuffer = data.buffer;
                 const mailbox = data.mailbox >>> 0;
                 const view = new Int32Array(memory ? memory.buffer : fixedBuffer, mailbox, 7);
                 let seen = Atomics.load(view, 0);
                 let firstRead = true;
+                let remoteCacheStart = -1;
+                let remoteCache = new ArrayBuffer(0);
                 self.postMessage({ type: 'ready' });
+                self.postMessage({ type: 'waiting' });
 
                 for (;;) {
                     let request = Atomics.load(view, 0);
@@ -51,8 +74,22 @@ export default class DiscImageDevice {
                     let bytesRead = 0;
                     if (firstRead) self.postMessage({ type: 'read-start', offset, size });
                     try {
-                        const length = Math.min(size, Math.max(0, file.size - offset));
-                        const data = new FileReaderSync().readAsArrayBuffer(file.slice(offset, offset + length));
+                        const length = Math.min(size, Math.max(0, (file ? file.size : fileSize) - offset));
+                        let data;
+                        if (file) {
+                            data = new FileReaderSync().readAsArrayBuffer(file.slice(offset, offset + length));
+                        } else {
+                            const chunkSize = 4 * 1024 * 1024;
+                            if (offset < remoteCacheStart || offset + length > remoteCacheStart + remoteCache.byteLength) {
+                                remoteCacheStart = Math.floor(offset / chunkSize) * chunkSize;
+                                const end = Math.min(fileSize - 1, Math.max(remoteCacheStart + chunkSize - 1, offset + length - 1));
+                                const response = await fetch(remoteUrl, { headers: { Range: 'bytes=' + remoteCacheStart + '-' + end } });
+                                if (response.status !== 206) throw new Error('Range request returned HTTP ' + response.status);
+                                remoteCache = await response.arrayBuffer();
+                            }
+                            const cacheOffset = offset - remoteCacheStart;
+                            data = remoteCache.slice(cacheOffset, cacheOffset + length);
+                        }
                         const heap0Before = new Uint32Array(targetBuffer, 0, 1)[0] >>> 0;
                         new Uint8Array(targetBuffer, dst, data.byteLength).set(new Uint8Array(data));
                         const heap0After = new Uint32Array(targetBuffer, 0, 1)[0] >>> 0;
@@ -91,14 +128,20 @@ export default class DiscImageDevice {
                     window.clearTimeout(readyTimeout);
                     URL.revokeObjectURL(url);
                     console.log('[DiscImageDevice] reader worker ready');
+                    this.status = 'worker ready';
                     resolve();
+                } else if (data.type === 'waiting') {
+                    this.status = 'waiting for disc read';
                 } else if (data.type === 'read-start' && firstRead) {
+                    this.status = `reading ${data.size} B at 0x${data.offset.toString(16)}`;
                     console.log(`[DiscImageDevice] first range read requested (${data.size} bytes at ${data.offset})`);
                 } else if (data.type === 'read-error') {
+                    this.status = `read error at 0x${data.offset.toString(16)}: ${data.message}`;
                     console.error(`[DiscImageDevice] read failed at ${data.offset}: ${data.message}`);
                 } else if (data.type === 'heap0-watch') {
                     console.error(`[DiscImageDevice] suspicious destination dst=0x${data.dst.toString(16)} bytes=${data.size} heap0=0x${data.before.toString(16)}->0x${data.after.toString(16)}`);
                 } else if (data.type === 'read' && firstRead) {
+                    this.status = `read ${data.bytesRead}/${data.size} B at 0x${data.offset.toString(16)}`;
                     firstRead = false;
                     console.log(`[DiscImageDevice] first range read complete (${data.bytesRead}/${data.size} bytes at ${data.offset})`);
                 }
@@ -111,6 +154,8 @@ export default class DiscImageDevice {
             worker.postMessage({
                 type: 'init',
                 file,
+                remoteUrl,
+                fileSize: this.fileSize,
                 memory,
                 buffer: this.module.HEAPU8.buffer,
                 mailbox: this.module.getDiscReadMailboxAddress(),
