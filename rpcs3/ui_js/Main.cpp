@@ -39,6 +39,7 @@ extern std::atomic<std::uint32_t> g_boot_main_ppu_r4;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_r31;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_r11;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_r1;
+extern std::atomic<std::uint32_t> g_boot_main_worker_stage;
 extern std::atomic<std::uint32_t> g_boot_ppu_thread_pc[16];
 extern std::atomic<std::uint32_t> g_boot_ppu_thread_created[16];
 extern std::atomic<std::uint32_t> g_boot_ppu_thread_started[16];
@@ -454,6 +455,16 @@ namespace
 			used += static_cast<std::size_t>(written);
 			if (next <= address || next - address > 0x100000u) break;
 			frame = next;
+		}
+		if (auto main_ppu = idm::get<named_thread<ppu_thread>>(0x01000000u, [](auto&) {}))
+		{
+			const int written = std::snprintf(state + std::min(std::strlen(state), sizeof(state) - 1),
+				sizeof(state) - std::min(std::strlen(state), sizeof(state) - 1),
+				" mainThread[id=%x pc=%x state=%x entry=%x worker=%x q=%u notify=%u]", main_ppu->id, main_ppu->get_pc(),
+				static_cast<u32>(+main_ppu->state.load()), static_cast<u32>(+main_ppu->entry_func.addr),
+				g_boot_main_worker_stage.load(std::memory_order_relaxed), main_ppu->cmd_queue.size(),
+				main_ppu->cmd_notify.load());
+			(void)written;
 		}
 		return state;
 	}

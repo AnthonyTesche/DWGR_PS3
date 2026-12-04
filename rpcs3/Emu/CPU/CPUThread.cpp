@@ -31,6 +31,10 @@ DECLARE(cpu_thread::g_suspend_counter){0};
 LOG_CHANNEL(profiler);
 LOG_CHANNEL(sys_log, "SYS");
 
+#ifdef __EMSCRIPTEN__
+extern std::atomic<u32> g_boot_main_worker_stage;
+#endif
+
 static thread_local u32 s_tls_thread_slot = -1;
 
 // Suspend counter stamp
@@ -651,6 +655,10 @@ namespace cpu_counter
 
 void cpu_thread::operator()()
 {
+#ifdef __EMSCRIPTEN__
+	const bool wasm_main_ppu = id == 0x01000000u;
+	if (wasm_main_ppu) g_boot_main_worker_stage.store(1, std::memory_order_relaxed);
+#endif
 	const auto old_prefix = g_tls_log_prefix;
 
 	g_tls_this_thread = this;
@@ -751,6 +759,9 @@ void cpu_thread::operator()()
 	{
 		// Check stop status
 		const auto state0 = +state;
+#ifdef __EMSCRIPTEN__
+		if (wasm_main_ppu) g_boot_main_worker_stage.store(2 | (static_cast<u32>(static_cast<bs_t<cpu_flag>::under>(state0)) << 8), std::memory_order_relaxed);
+#endif
 
 		if (is_stopped(state0 - cpu_flag::stop))
 		{
@@ -759,7 +770,13 @@ void cpu_thread::operator()()
 
 		if (!(state0 & cpu_flag::stop))
 		{
+#ifdef __EMSCRIPTEN__
+			if (wasm_main_ppu) g_boot_main_worker_stage.store(3, std::memory_order_relaxed);
+#endif
 			cpu_task();
+#ifdef __EMSCRIPTEN__
+			if (wasm_main_ppu) g_boot_main_worker_stage.store(4, std::memory_order_relaxed);
+#endif
 			state += cpu_flag::wait;
 
 			if (state & cpu_flag::ret && state.test_and_reset(cpu_flag::ret))
@@ -770,7 +787,13 @@ void cpu_thread::operator()()
 			continue;
 		}
 
+		#ifdef __EMSCRIPTEN__
+		if (wasm_main_ppu) g_boot_main_worker_stage.store(5, std::memory_order_relaxed);
+		#endif
 		state.wait(state0);
+#ifdef __EMSCRIPTEN__
+	if (wasm_main_ppu) g_boot_main_worker_stage.store(6 | (static_cast<u32>(static_cast<bs_t<cpu_flag>::under>(+state)) << 8), std::memory_order_relaxed);
+#endif
 
 		if (state & cpu_flag::ret && state.test_and_reset(cpu_flag::ret))
 		{

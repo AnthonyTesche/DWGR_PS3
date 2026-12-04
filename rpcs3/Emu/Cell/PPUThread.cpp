@@ -69,6 +69,7 @@ extern std::atomic<u32> g_boot_main_ppu_r4;
 extern std::atomic<u32> g_boot_main_ppu_r31;
 extern std::atomic<u32> g_boot_main_ppu_r11;
 extern std::atomic<u32> g_boot_main_ppu_r1;
+extern std::atomic<u32> g_boot_main_worker_stage;
 extern std::atomic<u32> g_boot_ppu_thread_pc[16];
 extern std::atomic<u32> g_boot_ppu_thread_started[16];
 extern std::atomic<u32> g_boot_ppu_thread_lr[16];
@@ -77,6 +78,8 @@ extern std::atomic<u32> g_boot_ppu_thread_r4[16];
 extern std::atomic<u32> g_boot_ppu_thread_r31[16];
 extern std::atomic<u32> g_boot_wait_flag_addr;
 extern std::atomic<u32> g_boot_wait_expected_addr;
+extern "C" u32 getWasmHeapWordZero();
+extern "C" void ppu_wasm_dump_store_history();
 #endif
 
 #include "util/asm.hpp"
@@ -2195,6 +2198,10 @@ extern thread_local std::string(*g_tls_log_prefix)();
 
 void ppu_thread::cpu_task()
 {
+#ifdef __EMSCRIPTEN__
+	const bool wasm_main_ppu = id == 0x01000000u;
+	if (wasm_main_ppu) g_boot_main_worker_stage.store(7, std::memory_order_relaxed);
+#endif
 	std::fesetround(FE_TONEAREST);
 
 	if (g_cfg.core.set_daz_and_ftz)
@@ -2209,6 +2216,9 @@ void ppu_thread::cpu_task()
 	// Execute cmd_queue
 	while (cmd64 cmd = cmd_wait())
 	{
+#ifdef __EMSCRIPTEN__
+		if (wasm_main_ppu) g_boot_main_worker_stage.store(8 | (static_cast<u32>(cmd.arg1<ppu_cmd>()) << 8), std::memory_order_relaxed);
+#endif
 		const u32 arg = cmd.arg2<u32>(); // 32-bit arg extracted
 
 // dispatch logging removed for perf — see exec_task heartbeat instead
@@ -2265,7 +2275,12 @@ void ppu_thread::cpu_task()
 		}
 		case ppu_cmd::hle_call:
 		{
-			cmd_pop(), ::at32(ppu_function_manager::get(), arg)(*this, {arg}, vm::_ptr<u32>(cia - 4), &ppu_ret);
+			// A freshly created PPU thread can enter its first HLE call before
+			// a guest instruction address has been set. In that case there is
+			// no opcode pointer to pass; subtracting four from CIA zero wraps
+			// to 0xfffffffc and is not a valid VM address.
+			be_t<u32>* const this_op = cia >= 4 ? vm::_ptr<u32>(cia - 4) : nullptr;
+			cmd_pop(), ::at32(ppu_function_manager::get(), arg)(*this, {arg}, this_op, &ppu_ret);
 			break;
 		}
 		case ppu_cmd::opd_call:
@@ -4819,6 +4834,27 @@ if (cia == 0x1a57acu) [[unlikely]]
 		}
 #endif
 		fn->fn(*this, {*op}, op, state ? &ppu_ret : fn + 1);
+#if defined(__EMSCRIPTEN__)
+		// Identify the first PPU dispatch after the Emscripten address-zero
+		// cookie is overwritten. This is temporary boot instrumentation; sample
+		// densely during startup and sparsely once the game is running.
+		static thread_local u32 s_heap0_probe = 0;
+		static thread_local bool s_heap0_reported = false;
+		const u32 probe = ++s_heap0_probe;
+		if (!s_heap0_reported && (probe <= 4096 || (probe & 0xffu) == 0))
+		{
+			const u32 heap0 = getWasmHeapWordZero();
+			if (heap0 != 0x63736d65u)
+			{
+				s_heap0_reported = true;
+				const u32 prev_op = cia >= 4 ? reinterpret_cast<be_t<u32>*>(mem_ + cia - 4)->value() : 0;
+				printf("[WASM-HEAP0-CHANGE] tid=0x%x dispatch=%u cia=0x%x prev=0x%08x block=0x%08x lr=0x%llx r1=0x%x r2=0x%x r5=0x%llx r7=0x%llx heap0=0x%08x\n",
+					id, probe, cia, prev_op, op->value(), static_cast<unsigned long long>(lr), static_cast<u32>(gpr[1]), static_cast<u32>(gpr[2]),
+					static_cast<unsigned long long>(gpr[5]), static_cast<unsigned long long>(gpr[7]), heap0);
+				ppu_wasm_dump_store_history();
+			}
+		}
+#endif
 	}
 }
 

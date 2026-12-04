@@ -30,8 +30,33 @@ extern std::atomic<u32> g_boot_wait_store_cia;
 extern std::atomic<u32> g_boot_wait_store_thread;
 extern std::atomic<u32> g_boot_wait_store_kind;
 
+struct wasm_store_history_entry
+{
+	u32 cia;
+	u32 addr;
+	u32 size;
+	u32 tid;
+};
+static thread_local std::array<wasm_store_history_entry, 64> g_wasm_store_history{};
+static thread_local u32 g_wasm_store_history_count = 0;
+
+extern "C" void ppu_wasm_dump_store_history()
+{
+	const u32 count = std::min<u32>(g_wasm_store_history_count, static_cast<u32>(g_wasm_store_history.size()));
+	for (u32 i = 0; i < count; i++)
+	{
+		const auto& entry = g_wasm_store_history[(g_wasm_store_history_count - count + i) % g_wasm_store_history.size()];
+		const u64 full = static_cast<u64>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)) + entry.addr;
+		printf("[WASM-STORE-HIST] tid=0x%x cia=0x%x ea=0x%x size=%u linear=0x%x full=0x%llx\n",
+			entry.tid, entry.cia, entry.addr, entry.size, static_cast<u32>(full), static_cast<unsigned long long>(full));
+	}
+}
+
 static inline void ppu_wait_store_watch(ppu_thread& ppu, u32 addr, u32 size)
 {
+	g_wasm_store_history[g_wasm_store_history_count % g_wasm_store_history.size()] = {
+		static_cast<u32>(ppu.cia), addr, size, static_cast<u32>(ppu.id)};
+	++g_wasm_store_history_count;
 	const u64 linear_full = static_cast<u64>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)) + addr;
 	if (static_cast<u32>(linear_full) < 16)
 	{

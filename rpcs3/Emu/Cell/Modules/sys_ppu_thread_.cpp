@@ -6,6 +6,10 @@
 #include "Emu/Cell/lv2/sys_mutex.h"
 #include "sysPrxForUser.h"
 
+#ifdef __EMSCRIPTEN__
+extern std::atomic<u32> g_boot_main_worker_stage;
+#endif
+
 LOG_CHANNEL(sysPrxForUser);
 
 vm::gvar<sys_lwmutex_t> g_ppu_atexit_lwm;
@@ -69,10 +73,20 @@ static void ppu_free_tls(u32 addr)
 
 void sys_initialize_tls(ppu_thread& ppu, u64 main_thread_id, u32 tls_seg_addr, u32 tls_seg_size, u32 tls_mem_size)
 {
+#ifdef __EMSCRIPTEN__
+	const bool wasm_main_ppu = ppu.id == 0x01000000u;
+	if (wasm_main_ppu) g_boot_main_worker_stage.store(10, std::memory_order_relaxed);
+#endif
 	sysPrxForUser.notice("sys_initialize_tls(thread_id=0x%llx, addr=*0x%x, size=0x%x, mem_size=0x%x)", main_thread_id, tls_seg_addr, tls_seg_size, tls_mem_size);
 
 	// Uninitialized TLS expected.
-	if (ppu.gpr[13] != 0) return;
+	if (ppu.gpr[13] != 0)
+	{
+#ifdef __EMSCRIPTEN__
+		if (wasm_main_ppu) g_boot_main_worker_stage.store(11, std::memory_order_relaxed);
+#endif
+		return;
+	}
 
 	// Initialize TLS memory
 	s_tls_addr = tls_seg_addr;
@@ -80,11 +94,17 @@ void sys_initialize_tls(ppu_thread& ppu, u64 main_thread_id, u32 tls_seg_addr, u
 	s_tls_zero = tls_mem_size - tls_seg_size;
 	s_tls_size = tls_mem_size + 0x30; // 0x30 is system area size
 	s_tls_area = vm::alloc(0x40000, vm::main) + 0x30;
+#ifdef __EMSCRIPTEN__
+	if (wasm_main_ppu) g_boot_main_worker_stage.store(12, std::memory_order_relaxed);
+#endif
 	s_tls_max  = (0x40000 - 0x30) / s_tls_size;
 	s_tls_map  = std::make_unique<atomic_t<bool>[]>(s_tls_max);
 
 	// Allocate TLS for main thread
 	ppu.gpr[13] = ppu_alloc_tls() + 0x7000 + 0x30;
+#ifdef __EMSCRIPTEN__
+	if (wasm_main_ppu) g_boot_main_worker_stage.store(13, std::memory_order_relaxed);
+#endif
 
 	sysPrxForUser.notice("TLS initialized (addr=0x%x, size=0x%x, max=0x%x)", s_tls_area - 0x30, s_tls_size, s_tls_max);
 
@@ -99,6 +119,9 @@ void sys_initialize_tls(ppu_thread& ppu, u64 main_thread_id, u32 tls_seg_addr, u
 	lwa->recursive  = SYS_SYNC_RECURSIVE;
 	lwa->name_u64   = "atexit!\0"_u64;
 	sys_lwmutex_create(ppu, g_ppu_atexit_lwm, lwa);
+#ifdef __EMSCRIPTEN__
+	if (wasm_main_ppu) g_boot_main_worker_stage.store(14, std::memory_order_relaxed);
+#endif
 
 	vm::var<sys_mutex_attribute_t> attr;
 	attr->protocol  = SYS_SYNC_PRIORITY;
@@ -109,15 +132,24 @@ void sys_initialize_tls(ppu_thread& ppu, u64 main_thread_id, u32 tls_seg_addr, u
 	attr->flags     = 0;
 	attr->name_u64  = "_lv2ppu\0"_u64;
 	sys_mutex_create(ppu, g_ppu_once_mutex, attr);
+#ifdef __EMSCRIPTEN__
+	if (wasm_main_ppu) g_boot_main_worker_stage.store(15, std::memory_order_relaxed);
+#endif
 
 	attr->recursive = SYS_SYNC_RECURSIVE;
 	attr->name_u64  = "_lv2tls\0"_u64;
 	sys_mutex_create(ppu, g_ppu_exit_mutex, attr);
+#ifdef __EMSCRIPTEN__
+	if (wasm_main_ppu) g_boot_main_worker_stage.store(16, std::memory_order_relaxed);
+#endif
 
 	lwa->protocol   = SYS_SYNC_PRIORITY;
 	lwa->recursive  = SYS_SYNC_RECURSIVE;
 	lwa->name_u64   = "_lv2prx\0"_u64;
 	sys_lwmutex_create(ppu, g_ppu_prx_lwm, lwa);
+#ifdef __EMSCRIPTEN__
+	if (wasm_main_ppu) g_boot_main_worker_stage.store(17, std::memory_order_relaxed);
+#endif
 	// TODO: missing prx initialization
 }
 
