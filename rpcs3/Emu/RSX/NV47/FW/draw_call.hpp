@@ -221,6 +221,7 @@ namespace rsx
 		// what get_elements_count() returns and the source of the misleading verts=0).
 		u32 debug_total_elements() const { u32 t = 0; for (const auto& r : draw_command_ranges) t += r.count; return t; }
 		u32 debug_range_count() const { return static_cast<u32>(draw_command_ranges.size()); }
+		const rsx::simple_array<draw_range_t>& get_ranges() const { return draw_command_ranges; }
 
 		u32 pass_count() const
 		{

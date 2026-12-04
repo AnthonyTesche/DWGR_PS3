@@ -1,60 +1,327 @@
 #include "stdafx.h"
 #include "WebGPUGSRender.h"
+#include "WebGPUCmdStream.h"
 #include "Emu/Memory/vm.h"
 #include "Emu/RSX/gcm_enums.h"
 #include "Emu/RSX/rsx_methods.h"
-#include "Emu/RSX/rsx_utils.h"   // get_vertex_offset_from_base (CUT-1 rasterizer vertex address resolution)
+#include "Emu/RSX/rsx_utils.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
-#include <vector>
 #include <cstring>
+#include <unordered_set>
+#include <vector>
 
-// Cross-thread flip counter — bumped on the RSX worker, read on the
-// browser main thread inside GSH_WebGPUJs::Render and mainLoopTick.
-// std::atomic<u64> is wait-free for load/store on every wasm32 backend
-// we target, so the read path adds no contention.
 std::atomic<u64> g_webgpu_flip_count{0};
-
-// Count of VARIED (real menu/game content) frames the compositor has presented —
-// bumped only when color-stddev clears the worldFrame threshold (GSH_WebGPUJs.cpp),
-// so it stays 0 through the all-black/navy boot and goes non-zero only once real
-// content is on screen. Exposed to JS (getContentFrames) so the loading gauge hides
-// when the game is actually VISIBLE, not merely when the first (black) flip happens.
+std::atomic<u64> g_webgpu_draw_count{0};
+std::atomic<u64> g_webgpu_clear_count{0};
+std::atomic<u32> g_webgpu_last_prim{0};
+std::atomic<u32> g_webgpu_last_cmd{0};
+std::atomic<u32> g_webgpu_last_verts{0};
+std::atomic<u32> g_webgpu_last_surf_w{0};
+std::atomic<u32> g_webgpu_last_surf_h{0};
 std::atomic<u32> g_webgpu_content_frames{0};
 
-// Front display-buffer descriptor published by flip() (RSX worker) and read
-// by GSH_WebGPUJs::Render (browser main thread). wasm32 pthreads share one
-// linear memory, so the main thread can read the framebuffer pixels directly
-// from vm::base(g_webgpu_fb_addr). These are plain scalars guarded by the
-// monotonic g_webgpu_flip_count: Render only re-reads VRAM when the count
-// changes, so a torn descriptor is at worst one stale frame (harmless).
 std::atomic<u32> g_webgpu_fb_addr{0};
 std::atomic<u32> g_webgpu_fb_width{0};
 std::atomic<u32> g_webgpu_fb_height{0};
 std::atomic<u32> g_webgpu_fb_pitch{0};
-// Host pointer (vm::base(addr)) of the front buffer, resolved here on the RSX
-// worker so GSH_WebGPUJs.cpp can read the pixels without pulling in the rpcs3
-// vm/types headers. Valid on the browser main thread too — wasm pthreads
-// share one address space. 0 == no frame yet.
 std::atomic<u64> g_webgpu_fb_host{0};
-// M1a (record/replay): latest RSX clear color (A8R8G8B8), published by clear_surface on the RSX
-// worker, consumed by GSH::Render on the main thread for a real render-pass clear.
 std::atomic<u32> g_webgpu_clear_color{0xFF000000u};
-// M2a (record/replay): bound texture of the frame's last textured draw, published at flip() so
-// GSH samples the GAME's real texture via the GPU pipeline (not the software P2-DRAW VRAM copy).
 std::atomic<u64> g_webgpu_tex_host{0};
 std::atomic<u32> g_webgpu_tex_w{0};
 std::atomic<u32> g_webgpu_tex_h{0};
 std::atomic<u32> g_webgpu_tex_pitch{0};
-std::atomic<u64> g_webgpu_tex_flip{0}; // flip count this texture is valid for (0 = none)
-static u64 s_frame_tex_host = 0; static u32 s_frame_tex_w = 0, s_frame_tex_h = 0, s_frame_tex_pitch = 0;
-static bool s_frame_has_tex = false; // worker-only: set in end(), published in flip()
-// Double-buffered snapshot of the FINISHED frame (see flip()): the worker memcpys the complete surf=0x0
-// here at flip time; the main thread reads this stable copy instead of the live (being-redrawn) surface.
-// Ping-pong by flip parity so the worker writes one buffer while the main reads the other.
-static std::vector<u8> s_frame_snapshot[2];
-static int s_frame_snap_idx = 0;
+std::atomic<u64> g_webgpu_tex_flip{0};
+
+namespace
+{
+	inline float read_be_f32(const u8* p)
+	{
+		return reinterpret_cast<const be_t<f32>*>(p)->value();
+	}
+
+	inline u16 read_be_u16(const u8* p)
+	{
+		return (static_cast<u16>(p[0]) << 8) | static_cast<u16>(p[1]);
+	}
+
+	inline s16 read_be_s16(const u8* p)
+	{
+		return static_cast<s16>(read_be_u16(p));
+	}
+
+	inline u32 read_be_u32(const u8* p)
+	{
+		return (static_cast<u32>(p[0]) << 24) | (static_cast<u32>(p[1]) << 16) |
+		       (static_cast<u32>(p[2]) << 8) | static_cast<u32>(p[3]);
+	}
+
+	inline float half_to_float(u16 h)
+	{
+		const u32 sign = (h >> 15) & 1u;
+		const u32 exp  = (h >> 10) & 0x1Fu;
+		const u32 mant = h & 0x3FFu;
+		u32 f = 0;
+		if (exp == 0)
+		{
+			if (mant == 0)
+			{
+				f = sign << 31;
+			}
+			else
+			{
+				float v = std::ldexp(static_cast<float>(mant), -24);
+				return sign ? -v : v;
+			}
+		}
+		else if (exp == 31)
+		{
+			f = (sign << 31) | 0x7F800000u | (mant << 13);
+		}
+		else
+		{
+			f = (sign << 31) | ((exp + 112u) << 23) | (mant << 13);
+		}
+		float out;
+		std::memcpy(&out, &f, sizeof(out));
+		return out;
+	}
+
+	void read_vertex_attr(const u8* ptr, rsx::vertex_base_type type, u8 count, float out[4],
+	                      float def0, float def1, float def2, float def3)
+	{
+		out[0] = def0; out[1] = def1; out[2] = def2; out[3] = def3;
+		if (!ptr || count == 0) return;
+		const u8 n = std::min<u8>(count, 4);
+		switch (type)
+		{
+		case rsx::vertex_base_type::f:
+			for (u8 i = 0; i < n; ++i) out[i] = read_be_f32(ptr + i * 4);
+			break;
+		case rsx::vertex_base_type::sf:
+			for (u8 i = 0; i < n; ++i) out[i] = half_to_float(read_be_u16(ptr + i * 2));
+			break;
+		case rsx::vertex_base_type::s1:
+			for (u8 i = 0; i < n; ++i) out[i] = std::max(-1.0f, static_cast<float>(read_be_s16(ptr + i * 2)) / 32767.0f);
+			break;
+		case rsx::vertex_base_type::s32k:
+			for (u8 i = 0; i < n; ++i) out[i] = static_cast<float>(read_be_s16(ptr + i * 2));
+			break;
+		case rsx::vertex_base_type::ub:
+			for (u8 i = 0; i < n; ++i) out[i] = static_cast<float>(ptr[i]) / 255.0f;
+			break;
+		case rsx::vertex_base_type::ub256:
+			for (u8 i = 0; i < n; ++i) out[i] = static_cast<float>(ptr[i]);
+			break;
+		case rsx::vertex_base_type::cmp:
+		{
+			const u32 v = read_be_u32(ptr);
+			auto sext = [](u32 val, int bits) -> float {
+				const u32 mask = 1u << (bits - 1);
+				const s32 s = static_cast<s32>((val ^ mask) - mask);
+				return static_cast<float>(s) / static_cast<float>((1u << (bits - 1)) - 1u);
+			};
+			out[0] = sext(v & 0x7FFu, 11);
+			out[1] = sext((v >> 11) & 0x7FFu, 11);
+			out[2] = sext((v >> 22) & 0x3FFu, 10);
+			out[3] = 1.0f;
+			break;
+		}
+		}
+	}
+
+	u32 morton_offset(u32 x, u32 y, u32 w, u32 h)
+	{
+		u32 off = 0, shift = 0, mx = w - 1u, my = h - 1u;
+		while (mx || my)
+		{
+			if (mx) { off |= (x & 1u) << shift; x >>= 1; ++shift; mx >>= 1; }
+			if (my) { off |= (y & 1u) << shift; y >>= 1; ++shift; my >>= 1; }
+		}
+		return off;
+	}
+
+	void decode_dxt_color_block(const u8* blk, u8 rgb[16][4], bool allow_transparent)
+	{
+		const u32 c0 = (u32(blk[0]) << 8) | blk[1];
+		const u32 c1 = (u32(blk[2]) << 8) | blk[3];
+		const u32 bits = u32(blk[4]) | (u32(blk[5]) << 8) | (u32(blk[6]) << 16) | (u32(blk[7]) << 24);
+		u8 pal[4][4];
+		pal[0][0] = static_cast<u8>(((c0 >> 11) & 0x1Fu) << 3);
+		pal[0][1] = static_cast<u8>(((c0 >> 5)  & 0x3Fu) << 2);
+		pal[0][2] = static_cast<u8>((c0 & 0x1Fu) << 3);
+		pal[0][3] = 255;
+		pal[1][0] = static_cast<u8>(((c1 >> 11) & 0x1Fu) << 3);
+		pal[1][1] = static_cast<u8>(((c1 >> 5)  & 0x3Fu) << 2);
+		pal[1][2] = static_cast<u8>((c1 & 0x1Fu) << 3);
+		pal[1][3] = 255;
+		if (c0 > c1 || !allow_transparent)
+		{
+			for (int c = 0; c < 3; ++c)
+			{
+				pal[2][c] = static_cast<u8>((2u * pal[0][c] + pal[1][c]) / 3u);
+				pal[3][c] = static_cast<u8>((pal[0][c] + 2u * pal[1][c]) / 3u);
+			}
+			pal[2][3] = 255;
+			pal[3][3] = 255;
+		}
+		else
+		{
+			for (int c = 0; c < 3; ++c) pal[2][c] = static_cast<u8>((pal[0][c] + pal[1][c]) / 2u);
+			pal[2][3] = 255;
+			pal[3][0] = pal[3][1] = pal[3][2] = pal[3][3] = 0;
+		}
+		for (int i = 0; i < 16; ++i)
+		{
+			const u32 sel = (bits >> (2 * i)) & 3u;
+			std::memcpy(rgb[i], pal[sel], 4);
+		}
+	}
+
+	// Decode bound fragment_textures[0] into an RGBA8 WgpuTextureData if supported.
+	// Returns the texture cache key (0 if untextured or unsupported).
+	uint64_t capture_bound_texture(WgpuFrameCommands& frame, std::unordered_set<uint64_t>& sent_keys)
+	{
+		const auto& tex = rsx::method_registers.fragment_textures[0];
+		if (!tex.enabled()) return 0;
+		const u32 tw = tex.width();
+		const u32 th = tex.height();
+		if (!tw || !th || tw > 4096u || th > 4096u || !tex.offset()) return 0;
+
+		const u32 taddr = rsx::get_address(tex.offset(), tex.location());
+		if (!taddr) return 0;
+		const u8* const tbase = static_cast<const u8*>(vm::base(taddr));
+		if (!tbase) return 0;
+
+		const u32 tfmt = tex.format();
+		const u32 tbf  = tfmt & ~0x60u;
+		const bool tlin = (tfmt & 0x20u) != 0u;
+		const bool is_pow2 = (tw & (tw - 1u)) == 0u && (th & (th - 1u)) == 0u;
+		const bool supported =
+			(tbf == 0x85u || tbf == 0x82u || tbf == 0x83u || tbf == 0x81u || tbf == 0x86u || tbf == 0x87u || tbf == 0x88u) &&
+			(tlin || is_pow2 || tbf == 0x86u || tbf == 0x87u || tbf == 0x88u);
+		if (!supported) return 0;
+
+		// Fast content fingerprint (addr + dims + fmt + 4 sampled words)
+		uint64_t key = (static_cast<uint64_t>(taddr) << 32) ^ (static_cast<uint64_t>(tw) << 16) ^
+		               static_cast<uint64_t>(th) ^ (static_cast<uint64_t>(tfmt) << 24);
+		key ^= static_cast<uint64_t>(read_be_u32(tbase)) * 0x9E3779B97F4A7C15ull;
+		if (key == 0) key = 1;
+
+		if (sent_keys.count(key)) return key;
+		if (sent_keys.size() > 512) sent_keys.clear();
+		sent_keys.insert(key);
+
+		WgpuTextureData td;
+		td.key = key;
+		td.width = tw;
+		td.height = th;
+		td.rgba.resize(static_cast<size_t>(tw) * th * 4u);
+
+		const u32 raw_pitch = tex.pitch();
+		if (tbf == 0x86u || tbf == 0x87u || tbf == 0x88u) // DXT1 / DXT3 / DXT5
+		{
+			const u32 blk_bytes = (tbf == 0x86u) ? 8u : 16u;
+			const u32 bx_count = std::max(1u, (tw + 3u) >> 2);
+			const u32 by_count = std::max(1u, (th + 3u) >> 2);
+			const u32 tpitch = raw_pitch ? raw_pitch : bx_count * blk_bytes;
+			for (u32 by = 0; by < by_count; ++by)
+			{
+				for (u32 bx = 0; bx < bx_count; ++bx)
+				{
+					const u8* blk = tbase + static_cast<u64>(by) * tpitch + static_cast<u64>(bx) * blk_bytes;
+					u8 pix[16][4];
+					if (tbf == 0x86u)
+					{
+						decode_dxt_color_block(blk, pix, true);
+					}
+					else if (tbf == 0x87u) // DXT3
+					{
+						decode_dxt_color_block(blk + 8, pix, false);
+						for (int i = 0; i < 16; ++i)
+						{
+							const u8 a4 = (blk[i >> 1] >> ((i & 1) * 4)) & 0xFu;
+							pix[i][3] = static_cast<u8>(a4 * 17u);
+						}
+					}
+					else // DXT5
+					{
+						decode_dxt_color_block(blk + 8, pix, false);
+						const u8 a0 = blk[0], a1 = blk[1];
+						u8 apal[8];
+						apal[0] = a0; apal[1] = a1;
+						if (a0 > a1)
+						{
+							for (int k = 1; k <= 6; ++k) apal[k + 1] = static_cast<u8>(((7 - k) * a0 + k * a1) / 7);
+						}
+						else
+						{
+							for (int k = 1; k <= 4; ++k) apal[k + 1] = static_cast<u8>(((5 - k) * a0 + k * a1) / 5);
+							apal[6] = 0; apal[7] = 255;
+						}
+						u64 abits = 0;
+						for (int b = 0; b < 6; ++b) abits |= static_cast<u64>(blk[2 + b]) << (b * 8);
+						for (int i = 0; i < 16; ++i) pix[i][3] = apal[(abits >> (3 * i)) & 7u];
+					}
+					for (u32 py = 0; py < 4u && (by * 4u + py) < th; ++py)
+					{
+						for (u32 px = 0; px < 4u && (bx * 4u + px) < tw; ++px)
+						{
+							u8* dst = td.rgba.data() + (static_cast<size_t>(by * 4u + py) * tw + (bx * 4u + px)) * 4u;
+							std::memcpy(dst, pix[py * 4u + px], 4);
+						}
+					}
+				}
+			}
+		}
+		else
+		{
+			const u32 bpp = (tbf == 0x85u) ? 4u : (tbf == 0x81u ? 1u : 2u);
+			const u32 tpitch = raw_pitch ? raw_pitch : tw * bpp;
+			for (u32 y = 0; y < th; ++y)
+			{
+				u8* dst_row = td.rgba.data() + static_cast<size_t>(y) * tw * 4u;
+				for (u32 x = 0; x < tw; ++x)
+				{
+					const u8* p = tlin
+						? (tbase + static_cast<u64>(y) * tpitch + static_cast<u64>(x) * bpp)
+						: (tbase + static_cast<u64>(morton_offset(x, y, tw, th)) * bpp);
+					u8* dst = dst_row + static_cast<size_t>(x) * 4u;
+					if (tbf == 0x85u) // A8R8G8B8 BE -> RGBA8
+					{
+						dst[0] = p[1]; dst[1] = p[2]; dst[2] = p[3]; dst[3] = p[0];
+					}
+					else if (tbf == 0x81u) // B8
+					{
+						dst[0] = dst[1] = dst[2] = p[0]; dst[3] = 255;
+					}
+					else if (tbf == 0x82u) // A1R5G5B5 BE
+					{
+						const u32 w16 = read_be_u16(p);
+						dst[0] = static_cast<u8>(((w16 >> 10) & 0x1Fu) << 3);
+						dst[1] = static_cast<u8>(((w16 >> 5)  & 0x1Fu) << 3);
+						dst[2] = static_cast<u8>((w16 & 0x1Fu) << 3);
+						dst[3] = (w16 & 0x8000u) ? 255 : 0;
+					}
+					else // 0x83 A4R4G4B4 BE
+					{
+						const u32 w16 = read_be_u16(p);
+						dst[0] = static_cast<u8>(((w16 >> 8) & 0xFu) * 17u);
+						dst[1] = static_cast<u8>(((w16 >> 4) & 0xFu) * 17u);
+						dst[2] = static_cast<u8>((w16 & 0xFu) * 17u);
+						dst[3] = static_cast<u8>(((w16 >> 12) & 0xFu) * 17u);
+					}
+				}
+			}
+		}
+
+		frame.textures.push_back(std::move(td));
+		return key;
+	}
+} // namespace
 
 u64 WebGPUGSRender::get_cycles()
 {
@@ -69,386 +336,306 @@ WebGPUGSRender::WebGPUGSRender(utils::serial* ar) noexcept : GSRender(ar)
 void WebGPUGSRender::end()
 {
 #ifdef __EMSCRIPTEN__
-	// Wall-B diagnostic (2026-06-02): is the game actually issuing scene draws?
-	// If end() fires with real vertex counts, the scene (incl. the 505 splash) IS being
-	// submitted to RSX and only this nop-draw backend is dropping it — i.e. a real
-	// RSX→WebGPU translator would surface it, and the boot deadlock (Wall A) is NOT what
-	// gates the first frame's pixels. If end() rarely/never fires, the game isn't drawing
-	// yet (gated by the deadlock). Log first draws + periodic, with the surface the draw
-	// targets (color offset A) so we know whether draws hit the displayed buffer.
+	static thread_local std::unordered_set<uint64_t> s_sent_tex_keys;
+	const auto& dc = rsx::method_registers.current_draw_clause;
+	const u32 total_elems = dc.empty() ? 0u : dc.debug_total_elements();
+	const u32 sw = rsx::method_registers.surface_clip_width();
+	const u32 sh = rsx::method_registers.surface_clip_height();
+
+	g_webgpu_draw_count.fetch_add(1, std::memory_order_relaxed);
+	g_webgpu_last_prim.store(static_cast<u32>(dc.primitive), std::memory_order_relaxed);
+	g_webgpu_last_cmd.store(static_cast<u32>(dc.command), std::memory_order_relaxed);
+	g_webgpu_last_verts.store(total_elems, std::memory_order_relaxed);
+	g_webgpu_last_surf_w.store(sw, std::memory_order_relaxed);
+	g_webgpu_last_surf_h.store(sh, std::memory_order_relaxed);
+
+	if (!dc.empty() && total_elems > 0 && sw > 0 && sh > 0 &&
+	    (dc.command == rsx::draw_command::array || dc.command == rsx::draw_command::indexed))
 	{
-		static thread_local u64 s_draws = 0;
-		const u64 n = ++s_draws;
-		const auto& dc = rsx::method_registers.current_draw_clause;
-		// crash-safe: get_elements_count() asserts when draw_command_ranges is empty and the
-		// command isn't an inlined array — guard with empty().
-		const u32 verts = dc.empty() ? 0u : dc.get_elements_count();
-		// Log EVERY non-empty draw (real geometry — the scene/splash!) + a few empties + periodic.
-		if (verts > 0 || n <= 8 || (n % 2000) == 0)
+		auto& frame = GetWebGPUCmdStream().Recording();
+		// Cap per-frame vertex budget so a huge scene doesn't exhaust WASM heap.
+		constexpr size_t kMaxFrameVerts = 200000;
+		if (frame.vertices.size() < kMaxFrameVerts)
 		{
-			printf("[WGPU-DRAW] #%llu prim=%u verts=%u empty=%d surfA_off=0x%x surf=%ux%u\n",
-				static_cast<unsigned long long>(n),
-				static_cast<unsigned>(dc.primitive),
-				static_cast<unsigned>(verts),
-				dc.empty() ? 1 : 0,
-				static_cast<unsigned>(rsx::method_registers.surface_offset(0)),
-				static_cast<unsigned>(rsx::method_registers.surface_clip_width()),
-				static_cast<unsigned>(rsx::method_registers.surface_clip_height()));
-		}
-	}
-	// DRAWDBG (2026-06-04): INLDUMP never fired across 157K draws ⇒ command != inlined_array. The menu draws
-	// are command=array/indexed and verts=0 is the dangling-barrier artifact: get_elements_count() returns the
-	// CURRENT range (a trailing count-0 barrier), while the REAL geometry is the sum over ALL ranges. Log
-	// UNCONDITIONALLY (first 8 + periodic): command, range totals, is_immediate (push-buffer vs DMA arrays),
-	// and the per-attribute layout (type/size/offset/stride) so we can locate the real vertex data next.
-	{
-		const auto& dcd = rsx::method_registers.current_draw_clause;
-		static thread_local u64 s_id = 0;
-		const u64 m = ++s_id;
-		if (m <= 8 || (m % 50000u) == 0u)
-		{
-			printf("[DRAWDBG] #%llu cmd=%u prim=%u empty=%d immediate=%d nranges=%u TOTAL=%u curcount=%u curfirst=%u\n",
-				static_cast<unsigned long long>(m), static_cast<unsigned>(dcd.command),
-				static_cast<unsigned>(dcd.primitive), dcd.empty() ? 1 : 0,
-				dcd.is_immediate_draw ? 1 : 0,
-				static_cast<unsigned>(dcd.debug_range_count()),
-				static_cast<unsigned>(dcd.debug_total_elements()),
-				dcd.empty() ? 0u : static_cast<unsigned>(dcd.get_elements_count()),
-				dcd.empty() ? 0u : static_cast<unsigned>(dcd.get_range().first));
-			char buf[640]; int bp = 0;
-			bp += snprintf(buf + bp, sizeof(buf) - bp, "[ATTRDBG] #%llu arrays:", static_cast<unsigned long long>(m));
-			for (u8 i = 0; i < rsx::limits::vertex_count; i++)
+			if (frame.surf_w == 0) { frame.surf_w = sw; frame.surf_h = sh; }
+
+			const auto& a0 = rsx::method_registers.vertex_arrays_info[0];
+			const auto& a3 = rsx::method_registers.vertex_arrays_info[3];
+			// Find first valid texcoord attribute (prefer 8, then 9, 1, 2)
+			const int uv_candidates[4] = {8, 9, 1, 2};
+			int uv_slot = -1;
+			for (int c : uv_candidates)
 			{
-				const auto& vi = rsx::method_registers.vertex_arrays_info[i];
-				if (vi.size() > 0)
-					bp += snprintf(buf + bp, sizeof(buf) - bp, " a%u(t=%u s=%u off=0x%x str=%u)",
-						static_cast<unsigned>(i), static_cast<unsigned>(vi.type()),
-						static_cast<unsigned>(vi.size()), static_cast<unsigned>(vi.offset()),
-						static_cast<unsigned>(vi.stride()));
-			}
-			for (u8 i = 0; i < rsx::limits::vertex_count; i++)
-			{
-				const auto& ri = rsx::method_registers.register_vertex_info[i];
-				if (ri.size > 0)
-					bp += snprintf(buf + bp, sizeof(buf) - bp, " R%u(t=%u s=%u)",
-						static_cast<unsigned>(i), static_cast<unsigned>(ri.type), static_cast<unsigned>(ri.size));
-			}
-			printf("%s\n", buf);
-			if (m == 1)
-			{
-				for (int r = 0; r < 4; r++)
+				if (rsx::method_registers.vertex_arrays_info[c].size() >= 2)
 				{
-					union { u32 u; float f; } a, b, c, d;
-					a.u = rsx::method_registers.transform_constants[r][0];
-					b.u = rsx::method_registers.transform_constants[r][1];
-					c.u = rsx::method_registers.transform_constants[r][2];
-					d.u = rsx::method_registers.transform_constants[r][3];
-					printf("[VPCONST] c%d: %.4f %.4f %.4f %.4f\n", r, a.f, b.f, c.f, d.f);
+					uv_slot = c;
+					break;
 				}
 			}
-		}
-	}
-	// P2 REAL-DRAW PATH (2026-06-03): when the game issues a real textured-quad draw (the splash IS one),
-	// decode the bound texture (fragment_textures[0]) and rasterize it into the color surface, which flip()
-	// presents. This is the GAME-DRIVEN splash renderer — paired with the synthetic dev-test in
-	// clear_surface that validated the rasterize→VRAM→flip→canvas path. The game currently emits only
-	// degenerate draws (P1 gates the real ones); this is READY for the moment P1 lands. Handles
-	// A8R8G8B8 (the logo's format); scales the texture across the surface (full-screen quad).
-	// CUT-1 RASTERIZER (2026-06-04): the menu draws are REAL textured QUADS (cmd=array, prim=quads, DMA vertex
-	// arrays): a0=pos(2 float, SCREEN-space 0..960/0..540 per the ortho VPCONST), a3=color(4 unorm8), a8=uv(2
-	// float), stride 20. Decode the real geometry and fill each quad's screen AABB into the A8R8G8B8 color
-	// surface with its REAL vertex color, then point M2a at that surface so flip() blits it 1:1 (clean
-	// 960x540 — no green-noise format mismatch). Validates address-resolution + vertex-decode + rasterize +
-	// present. CUT-2 swaps the solid fill for per-pixel texture sampling (the real art).
-	{
-		const auto& dc = rsx::method_registers.current_draw_clause;
-		if (!dc.empty() && dc.command == rsx::draw_command::array && dc.primitive == rsx::primitive_type::quads)
-		{
-			const u32 saddr  = rsx::get_address(rsx::method_registers.surface_offset(0), CELL_GCM_LOCATION_LOCAL);
-			const u32 sw     = rsx::method_registers.surface_clip_width();
-			const u32 sh     = rsx::method_registers.surface_clip_height();
-			const u32 spitch = rsx::method_registers.surface_pitch(0);
-			const auto& a0 = rsx::method_registers.vertex_arrays_info[0]; // position (2x float)
-			const auto& a3 = rsx::method_registers.vertex_arrays_info[3]; // color (4x unorm8)
-			const auto& a8 = rsx::method_registers.vertex_arrays_info[8]; // texcoord (2x float)
-			const u32 stride = a0.stride();
-			if (saddr && sw && sh && spitch && stride >= 20u && a0.size() >= 2u)
+
+			const u32 vbase = rsx::method_registers.vertex_data_base_offset();
+			const auto resolve_va = [&](u32 rawoff) -> const u8* {
+				const u32 a = rsx::get_address(rsx::get_vertex_offset_from_base(vbase, rawoff & 0x7FFFFFFFu), rawoff >> 31);
+				return a ? static_cast<const u8*>(vm::base(a)) : nullptr;
+			};
+
+			const u8* const pbase = (a0.size() > 0) ? resolve_va(a0.offset()) : nullptr;
+			const u8* const cbase = (a3.size() > 0) ? resolve_va(a3.offset()) : nullptr;
+			const u8* const ubase = (uv_slot >= 0) ? resolve_va(rsx::method_registers.vertex_arrays_info[uv_slot].offset()) : nullptr;
+
+			if (pbase)
 			{
-				u8* const sbase = static_cast<u8*>(vm::base(saddr));
-				// World-persist model (2026-06-04): we DON'T clear surf=0x0 every flip anymore. The game redraws the
-				// full-screen world background only ~every 28s but the small UI quads EVERY frame, relying on the world
-				// persisting between redraws. A per-flip clear wiped the world on UI frames, so the menu FROZE (only the
-				// rare full-world frame had content). Instead we clear only when the real full-screen background is
-				// redrawn (see the PERSIST-THE-WORLD clear in the per-quad loop), so each frame's UI overlays the standing
-				// world and the menu animates per frame.
-				const u32 vbase = rsx::method_registers.vertex_data_base_offset();
-				const auto resolve = [&](u32 rawoff) -> const u8* {
-					const u32 a = rsx::get_address(rsx::get_vertex_offset_from_base(vbase, rawoff & 0x7fffffffu), rawoff >> 31);
-					return a ? static_cast<const u8*>(vm::base(a)) : nullptr;
-				};
-				const u8* const pbase = resolve(a0.offset());
-				const u8* const cbase = (a3.size() >= 4u) ? resolve(a3.offset()) : nullptr;
-				const u8* const ubase = (a8.size() >= 2u) ? resolve(a8.offset()) : nullptr;
-				u32 nverts = dc.debug_total_elements();
-				if (nverts > 65536u) nverts = 65536u; // runaway guard
-				const auto rdf = [](const u8* p) -> float { return reinterpret_cast<const be_t<f32>*>(p)->value(); };
-				// CUT-2: per-pixel sampling of the bound texture (fragment_textures[0]). Handle the LINEAR
-				// (CELL_GCM_TEXTURE_LN, bit 0x20) formats the menu uses: A8R8G8B8(0x85), A1R5G5B5(0x82),
-				// A4R4G4B4(0x83). Swizzled/unhandled → flat vertex color (graceful fallback). The 1x1-white
-				// solid-fill quads are swizzled 0x85 → fall back to their vertex tint (the gray/fade fills).
-				const auto& tex = rsx::method_registers.fragment_textures[0];
-				const u32 tfmt = tex.format();
-				const u32 tbf = tfmt & ~0x60u;             // strip LN(0x20)/UN(0x40)
-				const bool tlin = (tfmt & 0x20u) != 0u;    // linear (row-major) vs swizzled
-				const u32 tw = tex.width(), th = tex.height();
-				const u32 tpitch = tex.pitch() ? tex.pitch() : tw * 4u;
-				const u32 taddr = (tex.offset() && tw && th) ? rsx::get_address(tex.offset(), tex.location()) : 0u;
-				const u8* const tbase = taddr ? static_cast<const u8*>(vm::base(taddr)) : nullptr;
-				const bool isPow2 = tw && th && (tw & (tw - 1u)) == 0u && (th & (th - 1u)) == 0u;
-				const bool texOK = tbase && tw && th && (
-					(tlin && (tbf == 0x85u || tbf == 0x82u || tbf == 0x83u || tbf == 0x86u)) ||  // linear formats
-					(!tlin && isPow2 && (tbf == 0x85u || tbf == 0x82u || tbf == 0x83u)));         // swizzled pow2 (Morton)
-				const auto sampleTex = [&](float u, float v) -> u32 { // returns ARGB (real alpha)
-					int tx = static_cast<int>(u * static_cast<float>(tw)); int ty = static_cast<int>(v * static_cast<float>(th));
-					tx = tx < 0 ? 0 : (tx >= static_cast<int>(tw) ? static_cast<int>(tw) - 1 : tx);
-					ty = ty < 0 ? 0 : (ty >= static_cast<int>(th) ? static_cast<int>(th) - 1 : ty);
-					if (tbf == 0x86u) // DXT1 (CELL_GCM_TEXTURE_COMPRESSED_DXT1): 4x4 blocks, 8 bytes; tpitch = block-row stride
+				// Check transform_constants[0..3] for a valid 4x4 MVP / ortho matrix.
+				float mat[4][4];
+				bool has_mat = false;
+				for (int r = 0; r < 4; ++r)
+				{
+					for (int c = 0; c < 4; ++c)
 					{
-						const u8* blk = tbase + static_cast<u64>(ty >> 2) * tpitch + static_cast<u64>(tx >> 2) * 8u;
-						const u32 c0 = (u32(blk[0])<<8)|blk[1], c1 = (u32(blk[2])<<8)|blk[3];      // RGB565 (BE)
-						const u32 bits = u32(blk[4])|(u32(blk[5])<<8)|(u32(blk[6])<<16)|(u32(blk[7])<<24);
-						const u32 sel = (bits >> (2u*((static_cast<u32>(ty)&3u)*4u + (static_cast<u32>(tx)&3u)))) & 3u;
-						const u32 r0=((c0>>11)&0x1fu)<<3,g0=((c0>>5)&0x3fu)<<2,b0=(c0&0x1fu)<<3;
-						const u32 r1=((c1>>11)&0x1fu)<<3,g1=((c1>>5)&0x3fu)<<2,b1=(c1&0x1fu)<<3;
-						u32 R,G,B,A=255u;
-						if (sel==0u){R=r0;G=g0;B=b0;} else if (sel==1u){R=r1;G=g1;B=b1;}
-						else if (c0>c1){ if(sel==2u){R=(2u*r0+r1)/3u;G=(2u*g0+g1)/3u;B=(2u*b0+b1)/3u;} else {R=(r0+2u*r1)/3u;G=(g0+2u*g1)/3u;B=(b0+2u*b1)/3u;} }
-						else { if(sel==2u){R=(r0+r1)/2u;G=(g0+g1)/2u;B=(b0+b1)/2u;} else {R=0u;G=0u;B=0u;A=0u;} } // sel==3 → transparent
-						return (A<<24)|(R<<16)|(G<<8)|B;
+						union { u32 u; float f; } cv;
+						cv.u = rsx::method_registers.transform_constants[r][c];
+						mat[r][c] = std::isfinite(cv.f) ? cv.f : 0.f;
+						if (mat[r][c] != 0.f) has_mat = true;
 					}
-					// Non-DXT texel byte pointer: linear row-major, or swizzled Morton (interleave x,y bits —
-					// handles non-square pow2). 1x1 textures fall out naturally (tx=ty=0 → tbase).
-					const u32 bpp = (tbf == 0x85u) ? 4u : 2u;
-					const u8* p;
-					if (tlin) { p = tbase + static_cast<u64>(ty) * tpitch + static_cast<u64>(tx) * bpp; }
+				}
+				const bool mat_valid = has_mat &&
+					(std::fabs(mat[0][0]) + std::fabs(mat[0][1]) + std::fabs(mat[0][2]) > 1e-7f) &&
+					(std::fabs(mat[1][0]) + std::fabs(mat[1][1]) + std::fabs(mat[1][2]) > 1e-7f);
+
+				const u32 base_index = rsx::method_registers.vertex_data_base_index();
+				const bool is_indexed = (dc.command == rsx::draw_command::indexed);
+				const bool idx_u16 = (rsx::method_registers.index_type() == rsx::index_array_type::u16);
+				const u32 idx_addr = is_indexed ? rsx::get_address(rsx::method_registers.index_array_address(), rsx::method_registers.index_array_location()) : 0u;
+				const u8* const ibase = idx_addr ? static_cast<const u8*>(vm::base(idx_addr)) : nullptr;
+				const bool restart_en = is_indexed && rsx::method_registers.restart_index_enabled();
+				const u32 restart_idx = rsx::method_registers.restart_index();
+
+				auto fetch_vertex = [&](u32 vidx) -> WgpuVertex {
+					WgpuVertex v{};
+					float p[4], col[4], uv[4];
+					read_vertex_attr(pbase + static_cast<u64>(vidx) * a0.stride(), a0.type(), a0.size(), p, 0.f, 0.f, 0.f, 1.f);
+					if (cbase)
+						read_vertex_attr(cbase + static_cast<u64>(vidx) * a3.stride(), a3.type(), a3.size(), col, 1.f, 1.f, 1.f, 1.f);
+					else
+						col[0] = col[1] = col[2] = col[3] = 1.f;
+					if (ubase && uv_slot >= 0)
+					{
+						const auto& au = rsx::method_registers.vertex_arrays_info[uv_slot];
+						read_vertex_attr(ubase + static_cast<u64>(vidx) * au.stride(), au.type(), au.size(), uv, 0.f, 0.f, 0.f, 0.f);
+					}
 					else
 					{
-						u32 sx = static_cast<u32>(tx), sy = static_cast<u32>(ty), off = 0u, shift = 0u, mx = tw - 1u, my = th - 1u;
-						while (mx || my) { if (mx){ off |= (sx&1u)<<shift; sx>>=1; ++shift; mx>>=1; } if (my){ off |= (sy&1u)<<shift; sy>>=1; ++shift; my>>=1; } }
-						p = tbase + static_cast<u64>(off) * bpp;
+						uv[0] = uv[1] = 0.f;
 					}
-					if (tbf == 0x85u) { return (u32(p[0])<<24)|(u32(p[1])<<16)|(u32(p[2])<<8)|u32(p[3]); }
-					const u32 w16 = (u32(p[0])<<8) | p[1];
-					if (tbf == 0x82u) { const u32 A=(w16&0x8000u)?255u:0u,R=((w16>>10)&0x1fu)<<3,G=((w16>>5)&0x1fu)<<3,B=(w16&0x1fu)<<3; return (A<<24)|(R<<16)|(G<<8)|B; }
-					const u32 A=((w16>>12)&0xfu)*17u,R=((w16>>8)&0xfu)*17u,G=((w16>>4)&0xfu)*17u,B=(w16&0xfu)*17u; return (A<<24)|(R<<16)|(G<<8)|B; // 0x83
+
+					if (mat_valid)
+					{
+						float out[4];
+						for (int r = 0; r < 4; ++r)
+							out[r] = mat[r][0] * p[0] + mat[r][1] * p[1] + mat[r][2] * p[2] + mat[r][3] * p[3];
+						if (std::fabs(out[3]) > 1e-6f)
+						{
+							// Map GL/RSX Z [-w, w] into WebGPU Z [0, w] if negative.
+							if (out[2] < 0.f) out[2] = 0.5f * (out[2] + out[3]);
+							v.pos[0] = out[0]; v.pos[1] = out[1]; v.pos[2] = out[2]; v.pos[3] = out[3];
+						}
+						else
+						{
+							v.pos[0] = p[0]; v.pos[1] = p[1]; v.pos[2] = 0.5f; v.pos[3] = 1.f;
+						}
+					}
+					else if (std::fabs(p[0]) > 2.0f || std::fabs(p[1]) > 2.0f)
+					{
+						// Screen-space coordinates -> NDC
+						v.pos[0] = (p[0] / static_cast<float>(sw)) * 2.0f - 1.0f;
+						v.pos[1] = 1.0f - (p[1] / static_cast<float>(sh)) * 2.0f;
+						v.pos[2] = std::clamp(p[2], 0.0f, 1.0f);
+						v.pos[3] = 1.0f;
+					}
+					else
+					{
+						v.pos[0] = p[0]; v.pos[1] = p[1];
+						v.pos[2] = std::clamp(p[2] * 0.5f + 0.5f, 0.0f, 1.0f);
+						v.pos[3] = (std::fabs(p[3]) > 1e-6f) ? p[3] : 1.0f;
+					}
+					v.uv[0] = uv[0]; v.uv[1] = uv[1];
+					v.col[0] = col[0]; v.col[1] = col[1]; v.col[2] = col[2]; v.col[3] = col[3];
+					return v;
 				};
-				static thread_local u64 s_rq = 0;
-				if (pbase)
-				for (u32 q = 0; q + 4u <= nverts; q += 4u)
+
+				const u32 first_out = static_cast<u32>(frame.vertices.size());
+				const u32 cap_elems = std::min<u32>(total_elems, 65536u);
+				std::vector<u32> seq;
+				seq.reserve(std::min<u32>(cap_elems, 4096u));
+
+				auto flush_seq = [&]() {
+					const size_t n = seq.size();
+					if (n < 3) { seq.clear(); return; }
+					switch (dc.primitive)
+					{
+					case rsx::primitive_type::triangles:
+						for (size_t i = 0; i + 2 < n && frame.vertices.size() + 3 <= kMaxFrameVerts; i += 3)
+						{
+							frame.vertices.push_back(fetch_vertex(seq[i]));
+							frame.vertices.push_back(fetch_vertex(seq[i + 1]));
+							frame.vertices.push_back(fetch_vertex(seq[i + 2]));
+						}
+						break;
+					case rsx::primitive_type::triangle_strip:
+						for (size_t i = 0; i + 2 < n && frame.vertices.size() + 3 <= kMaxFrameVerts; ++i)
+						{
+							const u32 i0 = seq[i], i1 = seq[i + 1], i2 = seq[i + 2];
+							if (i0 == i1 || i1 == i2 || i0 == i2) continue;
+							if (i & 1)
+							{
+								frame.vertices.push_back(fetch_vertex(i0));
+								frame.vertices.push_back(fetch_vertex(i2));
+								frame.vertices.push_back(fetch_vertex(i1));
+							}
+							else
+							{
+								frame.vertices.push_back(fetch_vertex(i0));
+								frame.vertices.push_back(fetch_vertex(i1));
+								frame.vertices.push_back(fetch_vertex(i2));
+							}
+						}
+						break;
+					case rsx::primitive_type::triangle_fan:
+					case rsx::primitive_type::polygon:
+						for (size_t i = 1; i + 1 < n && frame.vertices.size() + 3 <= kMaxFrameVerts; ++i)
+						{
+							frame.vertices.push_back(fetch_vertex(seq[0]));
+							frame.vertices.push_back(fetch_vertex(seq[i]));
+							frame.vertices.push_back(fetch_vertex(seq[i + 1]));
+						}
+						break;
+					case rsx::primitive_type::quads:
+						for (size_t i = 0; i + 3 < n && frame.vertices.size() + 6 <= kMaxFrameVerts; i += 4)
+						{
+							const WgpuVertex v0 = fetch_vertex(seq[i]);
+							const WgpuVertex v1 = fetch_vertex(seq[i + 1]);
+							const WgpuVertex v2 = fetch_vertex(seq[i + 2]);
+							const WgpuVertex v3 = fetch_vertex(seq[i + 3]);
+							frame.vertices.push_back(v0); frame.vertices.push_back(v1); frame.vertices.push_back(v2);
+							frame.vertices.push_back(v0); frame.vertices.push_back(v2); frame.vertices.push_back(v3);
+						}
+						break;
+					case rsx::primitive_type::quad_strip:
+						for (size_t i = 0; i + 3 < n && frame.vertices.size() + 6 <= kMaxFrameVerts; i += 2)
+						{
+							const WgpuVertex v0 = fetch_vertex(seq[i]);
+							const WgpuVertex v1 = fetch_vertex(seq[i + 1]);
+							const WgpuVertex v2 = fetch_vertex(seq[i + 2]);
+							const WgpuVertex v3 = fetch_vertex(seq[i + 3]);
+							frame.vertices.push_back(v0); frame.vertices.push_back(v1); frame.vertices.push_back(v3);
+							frame.vertices.push_back(v0); frame.vertices.push_back(v3); frame.vertices.push_back(v2);
+						}
+						break;
+					default:
+						break;
+					}
+					seq.clear();
+				};
+
+				u32 consumed = 0;
+				for (const auto& range : dc.get_ranges())
 				{
-					float px[4], py[4], pu[4], pv[4];
-					for (int k = 0; k < 4; k++)
+					if (range.count == 0) continue;
+					for (u32 k = 0; k < range.count && consumed < cap_elems; ++k, ++consumed)
 					{
-						const u8* pp = pbase + static_cast<u64>(q + k) * stride;
-						px[k] = rdf(pp); py[k] = rdf(pp + 4);
-						if (ubase) { const u8* up = ubase + static_cast<u64>(q + k) * stride; pu[k] = rdf(up); pv[k] = rdf(up + 4); }
-						else { pu[k] = pv[k] = 0.0f; }
-					}
-					float minx=px[0],maxx=px[0],miny=py[0],maxy=py[0],minu=pu[0],maxu=pu[0],minv=pv[0],maxv=pv[0];
-					for (int k = 1; k < 4; k++)
-					{
-						minx=px[k]<minx?px[k]:minx; maxx=px[k]>maxx?px[k]:maxx; miny=py[k]<miny?py[k]:miny; maxy=py[k]>maxy?py[k]:maxy;
-						minu=pu[k]<minu?pu[k]:minu; maxu=pu[k]>maxu?pu[k]:maxu; minv=pv[k]<minv?pv[k]:minv; maxv=pv[k]>maxv?pv[k]:maxv;
-					}
-					const int x0 = minx<0.0f?0:static_cast<int>(minx);
-					const int y0 = miny<0.0f?0:static_cast<int>(miny);
-					const int x1 = maxx>static_cast<float>(sw)?static_cast<int>(sw):static_cast<int>(maxx+0.5f);
-					const int y1 = maxy>static_cast<float>(sh)?static_cast<int>(sh):static_cast<int>(maxy+0.5f);
-					u32 vR=255,vG=255,vB=255,vA=255; // vertex color (a3, vertex 0) modulator
-					if (cbase) { const u8* cp = cbase + static_cast<u64>(q)*stride; vR=cp[0];vG=cp[1];vB=cp[2];vA=cp[3]; }
-					const float wdt=(maxx>minx)?(maxx-minx):1.0f, hgt=(maxy>miny)?(maxy-miny):1.0f;
-					// Skip full-screen OPAQUE-BLACK layers (empty render-to-texture composites that would black
-					// out the menu). Classify by sampling 5 points; skip only if ALL are opaque (~black).
-					const bool fullscreen = (maxx-minx) > static_cast<float>(sw)*0.9f && (maxy-miny) > static_cast<float>(sh)*0.9f;
-					bool blackRTT = false;
-					if (fullscreen && texOK)
-					{
-						blackRTT = true;
-						static const float sp[5][2] = {{0.5f,0.5f},{0.1f,0.1f},{0.9f,0.1f},{0.1f,0.9f},{0.9f,0.9f}};
-						for (int sgi = 0; sgi < 5; sgi++)
+						if (is_indexed)
 						{
-							const u32 tc = sampleTex(minu+(maxu-minu)*sp[sgi][0], minv+(maxv-minv)*sp[sgi][1]);
-							if (((tc>>24)&0xffu) < 0xc0u || (tc & 0x00ffffffu) != 0u) { blackRTT = false; break; }
-						}
-					}
-					// Skip a quad sampling the ENTIRE large atlas (uv≈0..1 of a >1024² texture) — an artifact that
-					// dumps the raw atlas sheet over the menu (no real sprite samples a whole 3900² atlas).
-					const bool fullAtlasDump = texOK && tw > 1024u && th > 1024u && minu < 0.02f && maxu > 0.98f && minv < 0.02f && maxv > 0.98f;
-					// PERSIST-THE-WORLD clear: clear surf=0x0 ONLY when the real full-screen background (textured, NOT the
-					// skipped opaque-black RTT) is redrawn -- once per flip, before it fills the screen. Between these
-					// redraws the buffer persists, so each frame's small UI quads overlay the standing world (animation).
-					if (fullscreen && texOK && !blackRTT)
-					{
-						static thread_local u64 s_lastWorldClear = ~0ull;
-						const u64 cfw = g_webgpu_flip_count.load(std::memory_order_relaxed);
-						if (cfw != s_lastWorldClear)
-						{
-							s_lastWorldClear = cfw;
-							for (u32 yy = 0; yy < sh; yy++)
+							if (!ibase) break;
+							const u32 elem = range.first + k;
+							const u32 idx = idx_u16
+								? static_cast<u32>(read_be_u16(ibase + static_cast<u64>(elem) * 2u))
+								: read_be_u32(ibase + static_cast<u64>(elem) * 4u);
+							if (restart_en && idx == restart_idx)
 							{
-								be_t<u32>* crow = reinterpret_cast<be_t<u32>*>(sbase + static_cast<u64>(yy) * spitch);
-								for (u32 xx = 0; xx < sw; xx++) crow[xx] = 0xff000000u;
+								flush_seq();
+								continue;
 							}
+							seq.push_back(idx + base_index);
 						}
-					}
-					if (!blackRTT && !fullAtlasDump)
-					for (int y = y0; y < y1; y++)
-					{
-						be_t<u32>* row = reinterpret_cast<be_t<u32>*>(sbase + static_cast<u64>(y)*spitch);
-						const float vv = minv + ((static_cast<float>(y)+0.5f - miny)/hgt)*(maxv-minv);
-						for (int x = x0; x < x1; x++)
+						else
 						{
-							u32 fR,fG,fB,fA;
-							if (texOK)
-							{
-								const float uu = minu + ((static_cast<float>(x)+0.5f - minx)/wdt)*(maxu-minu);
-								const u32 t = sampleTex(uu, vv);
-								fA=(((t>>24)&0xffu)*vA)/255u; fR=(((t>>16)&0xffu)*vR)/255u; fG=(((t>>8)&0xffu)*vG)/255u; fB=((t&0xffu)*vB)/255u;
-							}
-							else { fA=vA; fR=vR; fG=vG; fB=vB; } // flat vertex color (swizzled/unhandled tex, e.g. DXT1 text)
-							if (fA == 0u) continue;                                                     // fully transparent → skip
-							if (fA >= 250u) { row[x] = 0xff000000u | (fR<<16)|(fG<<8)|fB; continue; }   // opaque → overwrite
-							const u32 d = row[x];                                                       // else src-over blend onto surface
-							const u32 dR=(d>>16)&0xffu, dG=(d>>8)&0xffu, dB=d&0xffu, ia=255u-fA;
-							row[x] = 0xff000000u | (((fR*fA+dR*ia)/255u)<<16) | (((fG*fA+dG*ia)/255u)<<8) | ((fB*fA+dB*ia)/255u);
+							seq.push_back(range.first + k + base_index);
 						}
 					}
-					// Diagnostics with surface/texture offsets to map the multi-pass (RTT) flow.
-					static thread_local u64 s_rq2 = 0;
-					const bool small = (maxx - minx) < static_cast<float>(sw) * 0.8f;
-					const u32 centerTexel = texOK ? sampleTex((minu + maxu) * 0.5f, (minv + maxv) * 0.5f) : 0u;
-					const u32 surfoff = rsx::method_registers.surface_offset(0);
-					const u32 texoff = tex.offset();
-					if (s_rq < 6u)
-					{
-						s_rq++;
-						printf("[RAST] q#%llu pos(%.0f,%.0f)-(%.0f,%.0f) surf=0x%x tex=0x%x tfmt=0x%x texOK=%d blackRTT=%d %ux%u ctex=%08x vcol=%02x%02x%02x%02x\n",
-							static_cast<unsigned long long>(s_rq), minx, miny, maxx, maxy, surfoff, texoff, tfmt, texOK?1:0, blackRTT?1:0, tw, th, centerTexel, vR,vG,vB,vA);
-					}
-					if (small && s_rq2 < 12u)
-					{
-						s_rq2++;
-						printf("[RASTSP] s#%llu pos(%.0f,%.0f)-(%.0f,%.0f) surf=0x%x tex=0x%x uv(%.2f,%.2f)-(%.2f,%.2f) tfmt=0x%x texOK=%d %ux%u ctex=%08x vcol=%02x%02x%02x%02x\n",
-							static_cast<unsigned long long>(s_rq2), minx, miny, maxx, maxy, surfoff, texoff, minu,minv,maxu,maxv, tfmt, texOK?1:0, tw, th, centerTexel, vR,vG,vB,vA);
-					}
+					flush_seq();
 				}
-				// Present the rasterized surface via M2a: clean A8R8G8B8 sw×sh → flip blits it 1:1.
-				s_frame_tex_host = reinterpret_cast<uintptr_t>(sbase);
-				s_frame_tex_w = sw; s_frame_tex_h = sh; s_frame_tex_pitch = spitch; s_frame_has_tex = true;
+
+				const u32 emitted = static_cast<u32>(frame.vertices.size()) - first_out;
+				if (emitted >= 3)
+				{
+					WgpuDrawCmd cmd{};
+					cmd.first_vertex = first_out;
+					cmd.vertex_count = emitted;
+					cmd.tex_key = capture_bound_texture(frame, s_sent_tex_keys);
+					cmd.vp_x = rsx::method_registers.viewport_origin_x();
+					cmd.vp_y = rsx::method_registers.viewport_origin_y();
+					cmd.vp_w = rsx::method_registers.viewport_width();
+					cmd.vp_h = rsx::method_registers.viewport_height();
+					cmd.blend_enabled = rsx::method_registers.blend_enabled();
+					cmd.depth_test = rsx::method_registers.depth_test_enabled();
+					cmd.depth_write = rsx::method_registers.depth_write_enabled();
+					frame.draws.push_back(cmd);
+				}
 			}
 		}
 	}
 #endif
-	// Same body as NullGSRender — no actual draw. Phase 7+ will replace
-	// this with WGSL pipeline dispatch translated from RSX FP/VP.
 	execute_nop_draw();
 	rsx::thread::end();
 }
 
-// Renderer step 1: honor color clears by writing the clear color straight into the guest VRAM
-// color surface, so the existing flip→blit presents it. The 3D draw path is still nop, but this
-// surfaces the game's real per-frame background/clear color instead of a permanent black frame —
-// and proves the RSX-state → VRAM → blit → canvas pipeline end-to-end.
 void WebGPUGSRender::clear_surface(u32 arg)
 {
 #ifdef __EMSCRIPTEN__
-	if ((arg & RSX_GCM_CLEAR_COLOR_RGBA_MASK) == 0)
-		return;
+	const bool clear_col = (arg & RSX_GCM_CLEAR_COLOR_RGBA_MASK) != 0;
+	const bool clear_z   = (arg & RSX_GCM_CLEAR_DEPTH_BIT) != 0;
+	if (!clear_col && !clear_z) return;
 
 	const u32 r = rsx::method_registers.clear_color_r();
 	const u32 g = rsx::method_registers.clear_color_g();
 	const u32 b = rsx::method_registers.clear_color_b();
 	const u32 a = rsx::method_registers.clear_color_a();
-	const u32 argb = (a << 24) | (r << 16) | (g << 8) | b; // A8R8G8B8, stored big-endian below
-	g_webgpu_clear_color.store(argb, std::memory_order_release); // M1a: publish to main-thread renderer
-
-	const u32 off   = rsx::method_registers.surface_offset(0);
-	const u32 pitch = rsx::method_registers.surface_pitch(0);
-	const u32 w     = rsx::method_registers.surface_clip_width();
-	const u32 h     = rsx::method_registers.surface_clip_height();
-	const u32 addr  = rsx::get_address(off, CELL_GCM_LOCATION_LOCAL);
-	if (!addr || !w || !h || !pitch)
-		return;
-
-	u8* const basep = static_cast<u8*>(vm::base(addr));
-	// CUT-1+: force OPAQUE so undrawn areas present as the clear color (not the transparent canvas showing
-	// white through). The game clears the menu backbuffer to 0x00000000 (its animated world bg lives in a
-	// separate RTT we don't populate); making it opaque black gives the menu UI a clean dark backdrop.
-	const u32 fillv = argb | 0xff000000u;
-	for (u32 y = 0; y < h; y++)
+	const u32 argb = (a << 24) | (r << 16) | (g << 8) | b;
+	if (clear_col)
 	{
-		be_t<u32>* row = reinterpret_cast<be_t<u32>*>(basep + static_cast<u64>(y) * pitch);
-		for (u32 x = 0; x < w; x++)
-			row[x] = fillv;
+		g_webgpu_clear_color.store(argb, std::memory_order_release);
 	}
 
-	// === P2 DEV-TEST (2026-06-03): software textured-quad rasterizer — PIPELINE VALIDATION ===
-	// Proves the draw→VRAM-surface→flip→WebGPU-blit→canvas path renders REAL per-pixel geometry
-	// (a textured quad), not just a flat clear. A full-screen splash IS an axis-aligned textured
-	// quad, so this axis-aligned textured-quad rasterizer is the actual reusable splash renderer —
-	// here fed a synthetic UV-gradient+grid texture (clearly a dev pattern, NOT the splash) to
-	// validate it. When P1 lands (game emits the real splash draw), this gets fed the real GTF
-	// texture + the draw's quad coords instead of the synthetic test inputs. Toggle with s_p2test.
+	auto& frame = GetWebGPUCmdStream().Recording();
+	const u32 w = rsx::method_registers.surface_clip_width();
+	const u32 h = rsx::method_registers.surface_clip_height();
+	if (w > 0 && h > 0 && frame.surf_w == 0)
 	{
-		static const bool s_p2test = false; // dev-test OFF: the real-draw path in end() is now the renderer;
-		                                    // surface reflects the honest (P1-gated, black) game state.
-		if (s_p2test)
-		{
-			// synthetic 64x64-ish procedural texture sampler: red(x)/green(y) gradient + white grid.
-			const auto texsample = [](float u, float v) -> u32 {
-				int tx = static_cast<int>(u * 64.0f) & 63;
-				int ty = static_cast<int>(v * 64.0f) & 63;
-				u32 r = static_cast<u32>(tx * 4), g = static_cast<u32>(ty * 4), b = 64u;
-				if ((tx & 7) == 0 || (ty & 7) == 0) { r = g = b = 255u; } // grid lines
-				return 0xff000000u | (r << 16) | (g << 8) | b;            // ARGB
-			};
-			// centered axis-aligned quad over the middle half of the surface, with linear UVs.
-			const float qx0 = w * 0.25f, qy0 = h * 0.25f, qx1 = w * 0.75f, qy1 = h * 0.75f;
-			const int minx = static_cast<int>(qx0), maxx = static_cast<int>(qx1);
-			const int miny = static_cast<int>(qy0), maxy = static_cast<int>(qy1);
-			for (int y = miny; y < maxy && y < static_cast<int>(h); y++)
-			{
-				be_t<u32>* row = reinterpret_cast<be_t<u32>*>(basep + static_cast<u64>(y) * pitch);
-				const float vv = (static_cast<float>(y) - qy0) / (qy1 - qy0);
-				for (int x = minx; x < maxx && x < static_cast<int>(w); x++)
-				{
-					const float uu = (static_cast<float>(x) - qx0) / (qx1 - qx0);
-					row[x] = texsample(uu, vv);
-				}
-			}
-			static thread_local u32 s_pt = 0;
-			if (s_pt++ < 3u)
-				printf("[P2-DEVTEST] rasterized synthetic textured quad into surface %ux%u @0x%x (pipeline validation, NOT the splash)\n", w, h, addr);
-		}
+		frame.surf_w = w;
+		frame.surf_h = h;
+	}
+	if (clear_col && frame.draws.empty())
+	{
+		frame.has_clear = true;
+		frame.clear_rgba[0] = static_cast<float>(r) / 255.0f;
+		frame.clear_rgba[1] = static_cast<float>(g) / 255.0f;
+		frame.clear_rgba[2] = static_cast<float>(b) / 255.0f;
+		frame.clear_rgba[3] = 1.0f;
+	}
+	if (clear_z)
+	{
+		frame.clear_depth = true;
 	}
 
-	static thread_local u32 s_clr = 0;
-	if ((s_clr++ & 0x3Fu) == 0)
-		printf("[WGPU-CLEAR] argb=0x%08x %ux%u off=0x%x pitch=%u addr=0x%x\n", argb, w, h, off, pitch, addr);
+	g_webgpu_clear_count.fetch_add(1, std::memory_order_relaxed);
 #endif
 }
 
 void WebGPUGSRender::flip(const rsx::display_flip_info_t& info)
 {
-	// Publish the front display-buffer descriptor BEFORE bumping the flip
-	// count, so a Render() that observes the new count always sees a matching
-	// (addr,w,h,pitch). The store order + the count fence give the main thread
-	// a consistent view without a lock.
 	if (info.buffer < display_buffers_count)
 	{
 		const auto& db = display_buffers[info.buffer];
-		// Extract the be_t<u32> fields to plain u32 first (a direct ternary on
-		// be_t<> is ambiguous), then publish.
 		const u32 off       = db.offset;
 		const u32 w         = db.width;
 		const u32 h         = db.height;
@@ -461,82 +648,16 @@ void WebGPUGSRender::flip(const rsx::display_flip_info_t& info)
 		g_webgpu_fb_height.store(h, std::memory_order_relaxed);
 		g_webgpu_fb_host.store(host, std::memory_order_relaxed);
 		g_webgpu_fb_addr.store(addr, std::memory_order_release);
-	}
 
-	// M2a: pair this frame's captured texture with the new flip count (or clear it on a clear-only frame).
-	{
-		const u64 next = g_webgpu_flip_count.load(std::memory_order_relaxed) + 1;
-		if (s_frame_has_tex)
+		auto& frame = GetWebGPUCmdStream().Recording();
+		if (w > 0 && h > 0)
 		{
-			// Snapshot the FINISHED surface into a stable double-buffer, and publish THAT (not the live surf pointer).
-			// Pointing g_webgpu_tex_host at the live surf raced with the worker clearing/redrawing the next frame,
-			// so the main thread usually read a half-drawn low-detail surface and the stability gate froze on the
-			// rare complete read. Snapshotting the finished frame makes every main read a complete frame -> the menu
-			// animates smoothly (and the gate still blocks genuinely empty flips).
-			const u64 snap_bytes = static_cast<u64>(s_frame_tex_h) * s_frame_tex_pitch;
-			s_frame_snap_idx ^= 1;
-			std::vector<u8>& snap = s_frame_snapshot[s_frame_snap_idx];
-			if (snap.size() < snap_bytes) snap.resize(snap_bytes);
-			if (s_frame_tex_host && snap_bytes) std::memcpy(snap.data(), reinterpret_cast<const void*>(static_cast<uintptr_t>(s_frame_tex_host)), snap_bytes);
-			g_webgpu_tex_host.store(static_cast<u64>(reinterpret_cast<uintptr_t>(snap.data())), std::memory_order_relaxed);
-			g_webgpu_tex_w.store(s_frame_tex_w, std::memory_order_relaxed);
-			g_webgpu_tex_h.store(s_frame_tex_h, std::memory_order_relaxed);
-			g_webgpu_tex_pitch.store(s_frame_tex_pitch, std::memory_order_relaxed);
-			g_webgpu_tex_flip.store(next, std::memory_order_release);
-		}
-		else { g_webgpu_tex_flip.store(0, std::memory_order_release); }
-		s_frame_has_tex = false;
-	}
-	const u64 n = g_webgpu_flip_count.fetch_add(1, std::memory_order_release) + 1;
-
-	// PHASE-7 PROBE: does the display buffer in guest memory actually hold
-	// pixels? Our draw path is execute_nop_draw, so the GPU never writes a
-	// surface. If these bytes are real image data, the game (or RSX 2D
-	// blit engine) populated them on the CPU side and we can blit them to
-	// the swapchain cheaply. If they're zero/uniform, we need a real
-	// RSX→WebGPU draw translator. Log the first few flips + periodically.
-	if (n <= 4 || (n % 300) == 1)
-	{
-		printf("[WebGPUGSRender] flip n=%llu buf=%u count=%u\n",
-			static_cast<unsigned long long>(n), info.buffer, display_buffers_count);
-
-		if (info.buffer < display_buffers_count)
-		{
-			const auto& db = display_buffers[info.buffer];
-			const u32 off       = db.offset;
-			const u32 w         = db.width;
-			const u32 h         = db.height;
-			const u32 raw_pitch = db.pitch;
-			const u32 pitch = raw_pitch ? raw_pitch : w * 4;
-			const u32 addr  = rsx::get_address(off, CELL_GCM_LOCATION_LOCAL);
-			printf("[WebGPUGSRender]   db[%u] off=0x%x %ux%u pitch=%u vm_addr=0x%x\n",
-				info.buffer, off, w, h, pitch, addr);
-
-			if (addr && w && h)
-			{
-				const u8* base = static_cast<const u8*>(vm::base(addr));
-				// Sample the center row: count non-black and distinct pixels.
-				const u32 cy = h / 2;
-				const u8* row = base + static_cast<u64>(cy) * pitch;
-				u32 nonblack = 0, distinct = 0, prev = 0xdeadbeef;
-				for (u32 i = 0; i < w && i < 256; i++)
-				{
-					const u32 px = *reinterpret_cast<const u32*>(row + static_cast<u64>(i) * 4);
-					if (px & 0x00ffffffu) nonblack++;
-					if (px != prev) { distinct++; prev = px; }
-				}
-				printf("[WebGPUGSRender]   centerRow nonblack=%u distinct=%u px[0..3]=[%08x %08x %08x %08x]\n",
-					nonblack, distinct,
-					*reinterpret_cast<const u32*>(row + 0),
-					*reinterpret_cast<const u32*>(row + 4),
-					*reinterpret_cast<const u32*>(row + 8),
-					*reinterpret_cast<const u32*>(row + 12));
-			}
+			frame.surf_w = w;
+			frame.surf_h = h;
 		}
 	}
 
-	// No buffer present yet — that's Phase 7+ work: read the framebuffer
-	// from guest VRAM (info.buffer or info.skip_frame guards), upload it
-	// via wgpu::Queue::WriteTexture to a GSH_WebGPUJs-owned texture, and
-	// have Render() sample that texture as the fullscreen quad.
+	const u64 next_flip = g_webgpu_flip_count.load(std::memory_order_relaxed) + 1;
+	GetWebGPUCmdStream().Publish(next_flip);
+	g_webgpu_flip_count.store(next_flip, std::memory_order_release);
 }

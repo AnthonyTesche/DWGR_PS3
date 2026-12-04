@@ -197,8 +197,272 @@ bool CGSH_WebGPUJs::Render()
 	wgpu::CommandEncoder encoder = m_device.CreateCommandEncoder(&encDesc);
 	if (!encoder) return false;
 
+	// Lazy-init real RSX->WebGPU replay pipelines + 1x1 white fallback texture.
+	if (!m_rsxPipelines[0])
+	{
+		static const char* kRsxWGSL = R"WGSL(
+struct VSIn {
+  @location(0) pos : vec4<f32>,
+  @location(1) uv  : vec2<f32>,
+  @location(2) col : vec4<f32>,
+};
+struct VSOut {
+  @builtin(position) pos : vec4<f32>,
+  @location(0) uv  : vec2<f32>,
+  @location(1) col : vec4<f32>,
+};
+@vertex fn vs_main(i : VSIn) -> VSOut {
+  var o : VSOut;
+  o.pos = i.pos;
+  o.uv  = i.uv;
+  o.col = i.col;
+  return o;
+}
+@group(0) @binding(0) var samp : sampler;
+@group(0) @binding(1) var tex  : texture_2d<f32>;
+@fragment fn fs_main(v : VSOut) -> @location(0) vec4<f32> {
+  let t = textureSample(tex, samp, v.uv);
+  return t * v.col;
+}
+		)WGSL";
+		wgpu::ShaderSourceWGSL wgsl = {}; wgsl.code = kRsxWGSL;
+		wgpu::ShaderModuleDescriptor smd = {}; smd.nextInChain = &wgsl;
+		wgpu::ShaderModule mod = m_device.CreateShaderModule(&smd);
+
+		wgpu::BindGroupLayoutEntry bgle[2] = {};
+		bgle[0].binding = 0; bgle[0].visibility = wgpu::ShaderStage::Fragment; bgle[0].sampler.type = wgpu::SamplerBindingType::Filtering;
+		bgle[1].binding = 1; bgle[1].visibility = wgpu::ShaderStage::Fragment; bgle[1].texture.sampleType = wgpu::TextureSampleType::Float; bgle[1].texture.viewDimension = wgpu::TextureViewDimension::e2D;
+		wgpu::BindGroupLayoutDescriptor bgld = {}; bgld.entryCount = 2; bgld.entries = bgle;
+		m_rsxTexBGL = m_device.CreateBindGroupLayout(&bgld);
+
+		wgpu::PipelineLayoutDescriptor pld = {}; pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &m_rsxTexBGL;
+		wgpu::PipelineLayout pl = m_device.CreatePipelineLayout(&pld);
+
+		wgpu::VertexAttribute attrs[3] = {};
+		attrs[0].format = wgpu::VertexFormat::Float32x4; attrs[0].offset = 0;  attrs[0].shaderLocation = 0;
+		attrs[1].format = wgpu::VertexFormat::Float32x2; attrs[1].offset = 16; attrs[1].shaderLocation = 1;
+		attrs[2].format = wgpu::VertexFormat::Float32x4; attrs[2].offset = 24; attrs[2].shaderLocation = 2;
+		wgpu::VertexBufferLayout vbl = {}; vbl.arrayStride = sizeof(WgpuVertex); vbl.attributeCount = 3; vbl.attributes = attrs;
+
+		wgpu::BlendState blend = {};
+		blend.color.srcFactor = wgpu::BlendFactor::SrcAlpha; blend.color.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha; blend.color.operation = wgpu::BlendOperation::Add;
+		blend.alpha.srcFactor = wgpu::BlendFactor::One;      blend.alpha.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha; blend.alpha.operation = wgpu::BlendOperation::Add;
+
+		for (int variant = 0; variant < 4; ++variant)
+		{
+			const bool useDepth = (variant & 1) != 0;
+			const bool useBlend = (variant & 2) != 0;
+			wgpu::ColorTargetState cts = {};
+			cts.format = wgpu::TextureFormat::BGRA8Unorm;
+			cts.writeMask = wgpu::ColorWriteMask::All;
+			if (useBlend) cts.blend = &blend;
+			wgpu::FragmentState fs = {}; fs.module = mod; fs.entryPoint = "fs_main"; fs.targetCount = 1; fs.targets = &cts;
+
+			wgpu::DepthStencilState ds = {};
+			ds.format = wgpu::TextureFormat::Depth24Plus;
+			ds.depthWriteEnabled = useDepth ? wgpu::OptionalBool::True : wgpu::OptionalBool::False;
+			ds.depthCompare = useDepth ? wgpu::CompareFunction::LessEqual : wgpu::CompareFunction::Always;
+
+			wgpu::RenderPipelineDescriptor rpd = {};
+			rpd.layout = pl;
+			rpd.vertex.module = mod; rpd.vertex.entryPoint = "vs_main";
+			rpd.vertex.bufferCount = 1; rpd.vertex.buffers = &vbl;
+			rpd.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
+			rpd.primitive.cullMode = wgpu::CullMode::None;
+			rpd.depthStencil = &ds;
+			rpd.multisample.count = 1; rpd.multisample.mask = 0xFFFFFFFFu;
+			rpd.fragment = &fs;
+			m_rsxPipelines[variant] = m_device.CreateRenderPipeline(&rpd);
+		}
+
+		wgpu::SamplerDescriptor sd = {};
+		sd.magFilter = wgpu::FilterMode::Linear; sd.minFilter = wgpu::FilterMode::Linear;
+		sd.addressModeU = wgpu::AddressMode::Repeat; sd.addressModeV = wgpu::AddressMode::Repeat;
+		m_rsxSampler = m_device.CreateSampler(&sd);
+
+		wgpu::TextureDescriptor wtd = {};
+		wtd.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
+		wtd.dimension = wgpu::TextureDimension::e2D;
+		wtd.size = {1, 1, 1};
+		wtd.format = wgpu::TextureFormat::RGBA8Unorm;
+		wtd.mipLevelCount = 1; wtd.sampleCount = 1;
+		m_whiteTex = m_device.CreateTexture(&wtd);
+		const uint32_t whitePx = 0xFFFFFFFFu;
+		wgpu::TexelCopyTextureInfo dst = {}; dst.texture = m_whiteTex; dst.aspect = wgpu::TextureAspect::All;
+		wgpu::TexelCopyBufferLayout lay = {}; lay.bytesPerRow = 4; lay.rowsPerImage = 1;
+		wgpu::Extent3D ext = {1, 1, 1};
+		m_queue.WriteTexture(&dst, &whitePx, 4, &lay, &ext);
+
+		wgpu::BindGroupEntry bge[2] = {};
+		bge[0].binding = 0; bge[0].sampler = m_rsxSampler;
+		bge[1].binding = 1; bge[1].textureView = m_whiteTex.CreateView();
+		wgpu::BindGroupDescriptor bgd = {}; bgd.layout = m_rsxTexBGL; bgd.entryCount = 2; bgd.entries = bge;
+		m_whiteBG = m_device.CreateBindGroup(&bgd);
+		printf("[GSH_WebGPUJs] Real RSX->WebGPU pipelines created (p0=%d p3=%d)\n", m_rsxPipelines[0]?1:0, m_rsxPipelines[3]?1:0);
+	}
+
+	// Consume and replay recorded RSX draws onto m_rsxColorTarget + m_rsxDepthTarget.
+	if (GetWebGPUCmdStream().Consume(m_activeFrame, m_lastConsumedFlip))
+	{
+		m_lastConsumedFlip = m_activeFrame.flip_id;
+		if (!m_activeFrame.draws.empty() && !m_activeFrame.vertices.empty())
+		{
+			const uint32_t tw = m_activeFrame.surf_w ? m_activeFrame.surf_w : surfW;
+			const uint32_t th = m_activeFrame.surf_h ? m_activeFrame.surf_h : surfH;
+			if (!m_rsxColorTarget || m_rsxTargetW != tw || m_rsxTargetH != th)
+			{
+				wgpu::TextureDescriptor ctd = {};
+				ctd.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
+				ctd.dimension = wgpu::TextureDimension::e2D;
+				ctd.size = {tw, th, 1};
+				ctd.format = wgpu::TextureFormat::BGRA8Unorm;
+				ctd.mipLevelCount = 1; ctd.sampleCount = 1;
+				m_rsxColorTarget = m_device.CreateTexture(&ctd);
+
+				wgpu::TextureDescriptor dtd = {};
+				dtd.usage = wgpu::TextureUsage::RenderAttachment;
+				dtd.dimension = wgpu::TextureDimension::e2D;
+				dtd.size = {tw, th, 1};
+				dtd.format = wgpu::TextureFormat::Depth24Plus;
+				dtd.mipLevelCount = 1; dtd.sampleCount = 1;
+				m_rsxDepthTarget = m_device.CreateTexture(&dtd);
+				m_rsxTargetW = tw; m_rsxTargetH = th;
+			}
+
+			// Upload any newly decoded textures into GPU texture cache.
+			if (m_texCache.size() > 512) m_texCache.clear();
+			for (const auto& tdata : m_activeFrame.textures)
+			{
+				if (!tdata.width || !tdata.height || tdata.rgba.empty()) continue;
+				wgpu::TextureDescriptor td = {};
+				td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
+				td.dimension = wgpu::TextureDimension::e2D;
+				td.size = {tdata.width, tdata.height, 1};
+				td.format = wgpu::TextureFormat::RGBA8Unorm;
+				td.mipLevelCount = 1; td.sampleCount = 1;
+				wgpu::Texture tex = m_device.CreateTexture(&td);
+				wgpu::TexelCopyTextureInfo dst = {}; dst.texture = tex; dst.aspect = wgpu::TextureAspect::All;
+				wgpu::TexelCopyBufferLayout lay = {}; lay.bytesPerRow = tdata.width * 4; lay.rowsPerImage = tdata.height;
+				wgpu::Extent3D ext = {tdata.width, tdata.height, 1};
+				m_queue.WriteTexture(&dst, tdata.rgba.data(), tdata.rgba.size(), &lay, &ext);
+
+				wgpu::BindGroupEntry bge[2] = {};
+				bge[0].binding = 0; bge[0].sampler = m_rsxSampler;
+				bge[1].binding = 1; bge[1].textureView = tex.CreateView();
+				wgpu::BindGroupDescriptor bgd = {}; bgd.layout = m_rsxTexBGL; bgd.entryCount = 2; bgd.entries = bge;
+				m_texCache[tdata.key] = m_device.CreateBindGroup(&bgd);
+			}
+
+			// Upload frame vertex buffer.
+			const size_t vbytes = m_activeFrame.vertices.size() * sizeof(WgpuVertex);
+			if (!m_rsxVbuf || m_rsxVbufCap < vbytes)
+			{
+				m_rsxVbufCap = std::max(vbytes, size_t(256 * 1024));
+				wgpu::BufferDescriptor bd = {};
+				bd.usage = wgpu::BufferUsage::Vertex | wgpu::BufferUsage::CopyDst;
+				bd.size = m_rsxVbufCap;
+				m_rsxVbuf = m_device.CreateBuffer(&bd);
+			}
+			m_queue.WriteBuffer(m_rsxVbuf, 0, m_activeFrame.vertices.data(), vbytes);
+
+			wgpu::RenderPassColorAttachment ca = {};
+			ca.view = m_rsxColorTarget.CreateView();
+			ca.loadOp = m_activeFrame.has_clear ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
+			ca.storeOp = wgpu::StoreOp::Store;
+			ca.clearValue = {m_activeFrame.clear_rgba[0], m_activeFrame.clear_rgba[1], m_activeFrame.clear_rgba[2], 1.0};
+			ca.depthSlice = wgpu::kDepthSliceUndefined;
+
+			wgpu::RenderPassDepthStencilAttachment da = {};
+			da.view = m_rsxDepthTarget.CreateView();
+			da.depthLoadOp = wgpu::LoadOp::Clear;
+			da.depthStoreOp = wgpu::StoreOp::Store;
+			da.depthClearValue = 1.0f;
+
+			wgpu::RenderPassDescriptor rpd = {};
+			rpd.colorAttachmentCount = 1; rpd.colorAttachments = &ca;
+			rpd.depthStencilAttachment = &da;
+
+			wgpu::RenderPassEncoder pass = encoder.BeginRenderPass(&rpd);
+			pass.SetVertexBuffer(0, m_rsxVbuf);
+			for (const auto& cmd : m_activeFrame.draws)
+			{
+				const int variant = (cmd.blend_enabled ? 2 : 0) | (cmd.depth_test ? 1 : 0);
+				if (!m_rsxPipelines[variant]) continue;
+				pass.SetPipeline(m_rsxPipelines[variant]);
+				if (cmd.vp_w > 0 && cmd.vp_h > 0 && cmd.vp_x + cmd.vp_w <= tw && cmd.vp_y + cmd.vp_h <= th)
+				{
+					pass.SetViewport(static_cast<float>(cmd.vp_x), static_cast<float>(cmd.vp_y),
+					                 static_cast<float>(cmd.vp_w), static_cast<float>(cmd.vp_h), 0.0f, 1.0f);
+				}
+				auto it = (cmd.tex_key != 0) ? m_texCache.find(cmd.tex_key) : m_texCache.end();
+				pass.SetBindGroup(0, (it != m_texCache.end()) ? it->second : m_whiteBG);
+				pass.Draw(cmd.vertex_count, 1, cmd.first_vertex, 0);
+			}
+			pass.End();
+			m_hasGpuFrame = true;
+			g_webgpu_content_frames.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+
 	bool blitted = false;
-	if (haveFrame)
+	if (m_hasGpuFrame && m_rsxColorTarget)
+	{
+		if (!m_blitPipeline)
+		{
+			static const char* kBlitWGSL = R"WGSL(
+@group(0) @binding(0) var samp : sampler;
+@group(0) @binding(1) var tex  : texture_2d<f32>;
+struct VSOut { @builtin(position) pos : vec4<f32>, @location(0) uv : vec2<f32>, };
+@vertex fn vs_main(@builtin(vertex_index) vid : u32) -> VSOut {
+  var c = array<vec2<f32>,3>(vec2<f32>(-1.0,-1.0), vec2<f32>(3.0,-1.0), vec2<f32>(-1.0,3.0));
+  let xy = c[vid]; var o : VSOut; o.pos = vec4<f32>(xy,0.0,1.0);
+  o.uv = vec2<f32>((xy.x+1.0)*0.5, (1.0-xy.y)*0.5); return o;
+}
+@fragment fn fs_main(v : VSOut) -> @location(0) vec4<f32> {
+  return textureSample(tex, samp, v.uv);
+}
+			)WGSL";
+			wgpu::ShaderSourceWGSL wgsl = {}; wgsl.code = kBlitWGSL;
+			wgpu::ShaderModuleDescriptor smDesc = {}; smDesc.nextInChain = &wgsl;
+			wgpu::ShaderModule mod = m_device.CreateShaderModule(&smDesc);
+			wgpu::BindGroupLayoutEntry bgle[2] = {};
+			bgle[0].binding = 0; bgle[0].visibility = wgpu::ShaderStage::Fragment; bgle[0].sampler.type = wgpu::SamplerBindingType::Filtering;
+			bgle[1].binding = 1; bgle[1].visibility = wgpu::ShaderStage::Fragment;
+			bgle[1].texture.sampleType = wgpu::TextureSampleType::Float; bgle[1].texture.viewDimension = wgpu::TextureViewDimension::e2D;
+			wgpu::BindGroupLayoutDescriptor bgld = {}; bgld.entryCount = 2; bgld.entries = bgle;
+			m_blitBGL = m_device.CreateBindGroupLayout(&bgld);
+			wgpu::PipelineLayoutDescriptor pld = {}; pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &m_blitBGL;
+			wgpu::PipelineLayout pl = m_device.CreatePipelineLayout(&pld);
+			wgpu::ColorTargetState cts = {}; cts.format = wgpu::TextureFormat::BGRA8Unorm; cts.writeMask = wgpu::ColorWriteMask::All;
+			wgpu::FragmentState fs = {}; fs.module = mod; fs.entryPoint = "fs_main"; fs.targetCount = 1; fs.targets = &cts;
+			wgpu::RenderPipelineDescriptor rpd = {}; rpd.layout = pl;
+			rpd.vertex.module = mod; rpd.vertex.entryPoint = "vs_main";
+			rpd.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
+			rpd.multisample.count = 1; rpd.multisample.mask = 0xFFFFFFFFu;
+			rpd.fragment = &fs;
+			m_blitPipeline = m_device.CreateRenderPipeline(&rpd);
+			wgpu::SamplerDescriptor sd = {}; sd.magFilter = wgpu::FilterMode::Linear; sd.minFilter = wgpu::FilterMode::Linear;
+			sd.addressModeU = wgpu::AddressMode::ClampToEdge; sd.addressModeV = wgpu::AddressMode::ClampToEdge;
+			m_blitSampler = m_device.CreateSampler(&sd);
+		}
+		if (m_blitPipeline && m_blitSampler && m_blitBGL)
+		{
+			wgpu::BindGroupEntry bge[2] = {};
+			bge[0].binding = 0; bge[0].sampler = m_blitSampler;
+			bge[1].binding = 1; bge[1].textureView = m_rsxColorTarget.CreateView();
+			wgpu::BindGroupDescriptor bgd = {}; bgd.layout = m_blitBGL; bgd.entryCount = 2; bgd.entries = bge;
+			wgpu::BindGroup bg = m_device.CreateBindGroup(&bgd);
+			wgpu::RenderPassColorAttachment ca = {}; ca.view = surfaceTex.texture.CreateView();
+			ca.loadOp = wgpu::LoadOp::Clear; ca.storeOp = wgpu::StoreOp::Store;
+			ca.clearValue = {0.0, 0.0, 0.0, 1.0}; ca.depthSlice = wgpu::kDepthSliceUndefined;
+			wgpu::RenderPassDescriptor pd = {}; pd.colorAttachmentCount = 1; pd.colorAttachments = &ca;
+			wgpu::RenderPassEncoder pass = encoder.BeginRenderPass(&pd);
+			pass.SetPipeline(m_blitPipeline); pass.SetBindGroup(0, bg); pass.Draw(3); pass.End();
+			blitted = true;
+		}
+	}
+
+	if (!blitted && haveFrame)
 	{
 		if (!m_fbTexture || m_fbTexW != fb_w || m_fbTexH != fb_h)
 		{

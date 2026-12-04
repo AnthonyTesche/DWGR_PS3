@@ -1,11 +1,13 @@
 #pragma once
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <cstdint>
 
 #ifdef HAS_WEBGPU
 #include <webgpu/webgpu_cpp.h>
+#include "WebGPUCmdStream.h"
 #endif
 
 // WebGPU-backed RSX (PS3 GPU) graphics handler for the browser build.
@@ -83,6 +85,22 @@ private:
 	// geometry exists until the game-logic gate lands — see PLAN §M2c reality check).
 	wgpu::RenderPipeline  m_geomPipeline;
 	wgpu::Buffer          m_geomVbuf;
+	// Real RSX record/replay WebGPU pipelines (index: (blend ? 2 : 0) | (depth ? 1 : 0))
+	wgpu::RenderPipeline  m_rsxPipelines[4];
+	wgpu::BindGroupLayout m_rsxTexBGL;
+	wgpu::Sampler         m_rsxSampler;
+	wgpu::Texture         m_rsxColorTarget;
+	wgpu::Texture         m_rsxDepthTarget;
+	uint32_t              m_rsxTargetW = 0;
+	uint32_t              m_rsxTargetH = 0;
+	wgpu::Buffer          m_rsxVbuf;
+	size_t                m_rsxVbufCap = 0;
+	wgpu::Texture         m_whiteTex;
+	wgpu::BindGroup       m_whiteBG;
+	std::unordered_map<uint64_t, wgpu::BindGroup> m_texCache;
+	WgpuFrameCommands     m_activeFrame;
+	uint64_t              m_lastConsumedFlip = 0;
+	bool                  m_hasGpuFrame = false;
 	// M3 PoC: compile-validate the WGSL shader-interpreter pattern (the port's one real risk).
 	wgpu::RenderPipeline  m_interpPipeline;
 	wgpu::BindGroupLayout m_interpBGL;
