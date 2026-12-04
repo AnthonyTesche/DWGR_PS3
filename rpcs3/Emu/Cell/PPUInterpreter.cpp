@@ -75,16 +75,19 @@ static inline void ppu_wait_store_watch(ppu_thread& ppu, u32 addr, u32 size)
 	g_wasm_store_history[g_wasm_store_history_count % g_wasm_store_history.size()] = {
 		g_wasm_last_guest_pc, addr, size, static_cast<u32>(ppu.id)};
 	++g_wasm_store_history_count;
-	const u32 heap0 = getWasmHeapWordZero();
-	if (!g_boot_heap0_first_pc.load(std::memory_order_relaxed) && heap0 != 0x63736d65u)
+	if (!g_boot_heap0_first_pc.load(std::memory_order_relaxed))
 	{
-		u32 expected = 0;
-		if (g_boot_heap0_first_pc.compare_exchange_strong(expected, static_cast<u32>(ppu.cia), std::memory_order_relaxed))
+		const u32 heap0 = getWasmHeapWordZero();
+		if (heap0 != 0x63736d65u)
 		{
-			g_boot_heap0_first_addr.store(addr, std::memory_order_relaxed);
-			g_boot_heap0_first_tid.store(static_cast<u32>(ppu.id), std::memory_order_relaxed);
-			g_boot_heap0_first_value.store(heap0, std::memory_order_relaxed);
-			printf("[WASM-HEAP0-PPU-TRANSITION] tid=0x%x cia=0x%x guest=0x%x size=%u value=0x%x\n", static_cast<u32>(ppu.id), static_cast<u32>(ppu.cia), addr, size, heap0);
+			u32 expected = 0;
+			if (g_boot_heap0_first_pc.compare_exchange_strong(expected, static_cast<u32>(ppu.cia), std::memory_order_relaxed))
+			{
+				g_boot_heap0_first_addr.store(addr, std::memory_order_relaxed);
+				g_boot_heap0_first_tid.store(static_cast<u32>(ppu.id), std::memory_order_relaxed);
+				g_boot_heap0_first_value.store(heap0, std::memory_order_relaxed);
+				printf("[WASM-HEAP0-PPU-OBSERVED] tid=0x%x cia=0x%x guest=0x%x size=%u value=0x%x\n", static_cast<u32>(ppu.id), static_cast<u32>(ppu.cia), addr, size, heap0);
+			}
 		}
 	}
 	const u64 linear_full = static_cast<u64>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)) + addr;
