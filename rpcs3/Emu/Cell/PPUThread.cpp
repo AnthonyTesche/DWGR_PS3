@@ -4842,12 +4842,11 @@ if (cia == 0x1a57acu) [[unlikely]]
 		fn->fn(*this, {*op}, op, state ? &ppu_ret : fn + 1);
 #if defined(__EMSCRIPTEN__)
 		// Identify the first PPU dispatch after the Emscripten address-zero
-		// cookie is overwritten. This is temporary boot instrumentation; sample
-		// densely during startup and sparsely once the game is running.
+		// cookie is overwritten. This is temporary boot instrumentation.
 		static thread_local u32 s_heap0_probe = 0;
 		static thread_local bool s_heap0_reported = false;
 		const u32 probe = ++s_heap0_probe;
-		if (!s_heap0_reported && (probe <= 4096 || (probe & 0xffu) == 0))
+		if (!s_heap0_reported && (probe <= 4096 || (probe & 0xfffu) == 0))
 		{
 			const u32 heap0 = getWasmHeapWordZero();
 			if (heap0 != 0x63736d65u)
