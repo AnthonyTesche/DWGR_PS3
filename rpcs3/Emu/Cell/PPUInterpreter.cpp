@@ -39,6 +39,7 @@ extern std::atomic<u32> g_boot_heap0_first_pc;
 extern std::atomic<u32> g_boot_heap0_first_addr;
 extern std::atomic<u32> g_boot_heap0_first_tid;
 extern std::atomic<u32> g_boot_heap0_first_value;
+extern std::atomic<u32> g_boot_heap0_first_linear;
 extern std::atomic<u32> g_boot_main_wasm_stack_free;
 extern "C" u32 getWasmHeapWordZero();
 
@@ -86,7 +87,9 @@ static inline void ppu_wait_store_watch(ppu_thread& ppu, u32 addr, u32 size)
 				g_boot_heap0_first_addr.store(addr, std::memory_order_relaxed);
 				g_boot_heap0_first_tid.store(static_cast<u32>(ppu.id), std::memory_order_relaxed);
 				g_boot_heap0_first_value.store(heap0, std::memory_order_relaxed);
-				printf("[WASM-HEAP0-PPU-OBSERVED] tid=0x%x cia=0x%x guest=0x%x size=%u value=0x%x\n", static_cast<u32>(ppu.id), static_cast<u32>(ppu.cia), addr, size, heap0);
+				const u32 linear = static_cast<u32>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)) + addr;
+				g_boot_heap0_first_linear.store(linear, std::memory_order_relaxed);
+				printf("[WASM-HEAP0-PPU-OBSERVED] tid=0x%x cia=0x%x guest=0x%x size=%u linear=0x%x value=0x%x\n", static_cast<u32>(ppu.id), static_cast<u32>(ppu.cia), addr, size, linear, heap0);
 			}
 		}
 	}

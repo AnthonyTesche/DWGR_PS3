@@ -1,5 +1,11 @@
 # Estado do port: Drakengard 3
 
+## Referência: Skate 3 no navegador
+
+- A página `skate.aaddpp.lol` se identifica como um jogo de fãs; as fontes consultadas descrevem uma reimplementação Rust/WebGPU que carrega dados preparados do Skate 3. Não é uma execução de RPCS3, não é um port do binário de PS3 e não encontrei um repositório público verificável do código específico do site aaddpp.
+- O projeto público relacionado `SK8-ENGINE/skate-3-rust-engine` é uma reimplementação Rust/Bevy baseada em pesquisa sobre a versão Xbox 360. É GPL-3.0-only, enquanto esta base RPCS3 é GPL-2.0-only; não importar nem vincular seu código nesta árvore. Seu trabalho de engenharia reversa e seus dados são específicos ao Skate 3 e não resolvem a falha de boot do Drakengard 3.
+- Aplicação ao port atual: manter o caminho de emulação RPCS3 para executar o jogo PS3 real. A referência demonstra uma estratégia alternativa de reimplementar um jogo em outro engine, mas não fornece uma correção compatível para a corrupção do heap observada aqui.
+
 Alvo ativo: versão PS3 USA, ID `BLUS31197`. O arquivo local fornecido, `Drakengard 3 (USA) (En,Fr).7z`, é um dump de diretório PS3, não uma imagem de disco. O firmware e os arquivos do jogo permanecem fora do repositório.
 
 ## Estado atual

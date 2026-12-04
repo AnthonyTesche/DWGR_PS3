@@ -2424,8 +2424,7 @@ namespace vm
 			//
 			// Trade-off: any PS3 game that hardcodes guest pointers into
 			// the 0xC0000000+ range (eg. RSX MMIO at 0xC0000000) will
-			// break — but Terraria as a 2D game doesn't do that. Native
-			// rpcs3 keeps the original layout (#else branch below).
+			// break. Native RPCS3 keeps the original layout (#else branch).
 			g_locations.clear();
 			g_locations.reserve(7);
 			#ifdef __EMSCRIPTEN__

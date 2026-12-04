@@ -86,6 +86,16 @@ extern std::atomic<u32> g_boot_ppu_thread_r4[16];
 extern std::atomic<u32> g_boot_ppu_thread_r31[16];
 extern std::atomic<u32> g_boot_wait_flag_addr;
 extern std::atomic<u32> g_boot_wait_expected_addr;
+extern std::atomic<u32> g_boot_heap0_dispatch_cia;
+extern std::atomic<u32> g_boot_heap0_dispatch_ppc;
+extern std::atomic<u32> g_boot_heap0_dispatch_prev;
+extern std::atomic<u32> g_boot_heap0_dispatch_block;
+extern std::atomic<u32> g_boot_heap0_dispatch_tid;
+extern std::atomic<u32> g_boot_heap0_dispatch_number;
+extern std::atomic<u32> g_boot_heap0_dispatch_r1;
+extern std::atomic<u32> g_boot_heap0_dispatch_r2;
+extern std::atomic<u32> g_boot_heap0_dispatch_r5;
+extern std::atomic<u32> g_boot_heap0_dispatch_r7;
 extern "C" u32 getWasmHeapWordZero();
 extern "C" void ppu_wasm_dump_store_history();
 extern "C" u32 ppu_wasm_last_guest_pc();
@@ -4844,6 +4854,19 @@ if (cia == 0x1a57acu) [[unlikely]]
 			{
 				s_heap0_reported = true;
 				const u32 prev_op = cia >= 4 ? reinterpret_cast<be_t<u32>*>(mem_ + cia - 4)->value() : 0;
+				u32 expected = 0;
+				if (g_boot_heap0_dispatch_cia.compare_exchange_strong(expected, cia, std::memory_order_relaxed))
+				{
+					g_boot_heap0_dispatch_ppc.store(ppu_wasm_last_guest_pc(), std::memory_order_relaxed);
+					g_boot_heap0_dispatch_prev.store(prev_op, std::memory_order_relaxed);
+					g_boot_heap0_dispatch_block.store(op->value(), std::memory_order_relaxed);
+					g_boot_heap0_dispatch_tid.store(id, std::memory_order_relaxed);
+					g_boot_heap0_dispatch_number.store(probe, std::memory_order_relaxed);
+					g_boot_heap0_dispatch_r1.store(static_cast<u32>(gpr[1]), std::memory_order_relaxed);
+					g_boot_heap0_dispatch_r2.store(static_cast<u32>(gpr[2]), std::memory_order_relaxed);
+					g_boot_heap0_dispatch_r5.store(static_cast<u32>(gpr[5]), std::memory_order_relaxed);
+					g_boot_heap0_dispatch_r7.store(static_cast<u32>(gpr[7]), std::memory_order_relaxed);
+				}
 				printf("[WASM-HEAP0-CHANGE] tid=0x%x dispatch=%u cia=0x%x last_ppc=0x%x prev=0x%08x block=0x%08x lr=0x%llx r1=0x%x r2=0x%x r5=0x%llx r7=0x%llx heap0=0x%08x\n",
 					id, probe, cia, ppu_wasm_last_guest_pc(), prev_op, op->value(), static_cast<unsigned long long>(lr), static_cast<u32>(gpr[1]), static_cast<u32>(gpr[2]),
 					static_cast<unsigned long long>(gpr[5]), static_cast<unsigned long long>(gpr[7]), heap0);
