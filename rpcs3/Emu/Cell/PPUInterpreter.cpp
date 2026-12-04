@@ -21,6 +21,7 @@
 #include "Utilities/JIT.h"
 
 #ifdef __EMSCRIPTEN__
+#include <emscripten/stack.h>
 extern std::atomic<u32> g_boot_wait_flag_addr;
 extern std::atomic<u32> g_boot_wait_expected_addr;
 extern std::atomic<u32> g_boot_wait_store_count;
@@ -39,6 +40,12 @@ struct wasm_store_history_entry
 };
 static thread_local std::array<wasm_store_history_entry, 64> g_wasm_store_history{};
 static thread_local u32 g_wasm_store_history_count = 0;
+static thread_local u32 g_wasm_last_guest_pc = 0;
+
+extern "C" u32 ppu_wasm_last_guest_pc()
+{
+	return g_wasm_last_guest_pc;
+}
 
 extern "C" void ppu_wasm_dump_store_history()
 {
@@ -55,7 +62,7 @@ extern "C" void ppu_wasm_dump_store_history()
 static inline void ppu_wait_store_watch(ppu_thread& ppu, u32 addr, u32 size)
 {
 	g_wasm_store_history[g_wasm_store_history_count % g_wasm_store_history.size()] = {
-		static_cast<u32>(ppu.cia), addr, size, static_cast<u32>(ppu.id)};
+		g_wasm_last_guest_pc, addr, size, static_cast<u32>(ppu.id)};
 	++g_wasm_store_history_count;
 	const u64 linear_full = static_cast<u64>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)) + addr;
 	if (static_cast<u32>(linear_full) < 16)
@@ -245,7 +252,15 @@ struct ppu_exec_select
 // conservative (bounds a little early) after a non-guard return (e.g. ppu_ret), never unsafe. N=1000 keeps total
 // JS frames far under the engine's ~10k limit even with a few helper frames per instruction.
 thread_local u32 g_ppu_intrp_depth = 0;
-#define WASM_INTRP_DEPTH_GUARD(next_op_) if (++g_ppu_intrp_depth >= 1000u) [[unlikely]] { g_ppu_intrp_depth = 0; ppu.cia = vm::get_addr(next_op_); return; }
+thread_local bool g_wasm_ppu_stack_reported = false;
+#define WASM_INTRP_DEPTH_GUARD(next_op_) \
+	if (++g_ppu_intrp_depth == 999u && !g_wasm_ppu_stack_reported) [[unlikely]] { \
+		g_wasm_ppu_stack_reported = true; \
+		printf("[WASM-PPU-STACK] id=0x%x pc=0x%x current=0x%lx base=0x%lx end=0x%lx free=%zu\\n", ppu.id, vm::get_addr(this_op), \
+			static_cast<unsigned long>(emscripten_stack_get_current()), static_cast<unsigned long>(emscripten_stack_get_base()), \
+			static_cast<unsigned long>(emscripten_stack_get_end()), emscripten_stack_get_free()); \
+	} \
+	if (g_ppu_intrp_depth >= 1000u) [[unlikely]] { g_ppu_intrp_depth = 0; ppu.cia = vm::get_addr(next_op_); return; }
 #else
 #define WASM_INTRP_DEPTH_GUARD(next_op_)
 #endif
@@ -254,6 +269,7 @@ thread_local u32 g_ppu_intrp_depth = 0;
 	if constexpr (Build == 0) { \
 		static_cast<void>(exec); \
 		if (is_debugger_present() || g_cfg.core.ppu_debug) return +[](ppu_thread& ppu, ppu_opcode_t op, be_t<u32>* this_op, ppu_intrp_func* next_fn) { \
+			g_wasm_last_guest_pc = vm::get_addr(this_op); \
 			exec(__VA_ARGS__); \
 			const auto next_op = this_op + 1; \
 			const auto fn = atomic_storage<ppu_intrp_func_t>::load(next_fn->fn); \
@@ -261,6 +277,7 @@ thread_local u32 g_ppu_intrp_depth = 0;
 			WASM_INTRP_DEPTH_GUARD(next_op) return fn(ppu, {*next_op}, next_op, next_fn + 1); \
 		}; \
 		return +[](ppu_thread& ppu, ppu_opcode_t op, be_t<u32>* this_op, ppu_intrp_func* next_fn) { \
+			g_wasm_last_guest_pc = vm::get_addr(this_op); \
 			exec(__VA_ARGS__); \
 			const auto next_op = this_op + 1; \
 			const auto fn = atomic_storage<ppu_intrp_func_t>::observe(next_fn->fn); \

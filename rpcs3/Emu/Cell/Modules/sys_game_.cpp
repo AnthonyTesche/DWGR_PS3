@@ -110,7 +110,8 @@ static void exitspawn(ppu_thread& ppu, vm::cptr<char> path, vm::cpptr<char> argv
 
 	if (data_size)
 	{
-		std::memcpy(vm::base(alloc_addr + alloc_size - 0x1000), vm::base(data), std::min<u32>(data_size, 0x1000));
+		const u32 copy_size = std::min<u32>(data_size, 0x1000);
+		std::memcpy(vm::base(alloc_addr + alloc_size - 0x1000, copy_size, "sys_game::copy"), vm::base(data, copy_size, "sys_game::source"), copy_size);
 	}
 
 	vm::ptr<sys_exit2_param> arg = vm::cast(alloc_addr);

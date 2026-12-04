@@ -80,6 +80,7 @@ extern std::atomic<u32> g_boot_wait_flag_addr;
 extern std::atomic<u32> g_boot_wait_expected_addr;
 extern "C" u32 getWasmHeapWordZero();
 extern "C" void ppu_wasm_dump_store_history();
+extern "C" u32 ppu_wasm_last_guest_pc();
 #endif
 
 #include "util/asm.hpp"
@@ -4848,8 +4849,8 @@ if (cia == 0x1a57acu) [[unlikely]]
 			{
 				s_heap0_reported = true;
 				const u32 prev_op = cia >= 4 ? reinterpret_cast<be_t<u32>*>(mem_ + cia - 4)->value() : 0;
-				printf("[WASM-HEAP0-CHANGE] tid=0x%x dispatch=%u cia=0x%x prev=0x%08x block=0x%08x lr=0x%llx r1=0x%x r2=0x%x r5=0x%llx r7=0x%llx heap0=0x%08x\n",
-					id, probe, cia, prev_op, op->value(), static_cast<unsigned long long>(lr), static_cast<u32>(gpr[1]), static_cast<u32>(gpr[2]),
+				printf("[WASM-HEAP0-CHANGE] tid=0x%x dispatch=%u cia=0x%x last_ppc=0x%x prev=0x%08x block=0x%08x lr=0x%llx r1=0x%x r2=0x%x r5=0x%llx r7=0x%llx heap0=0x%08x\n",
+					id, probe, cia, ppu_wasm_last_guest_pc(), prev_op, op->value(), static_cast<unsigned long long>(lr), static_cast<u32>(gpr[1]), static_cast<u32>(gpr[2]),
 					static_cast<unsigned long long>(gpr[5]), static_cast<unsigned long long>(gpr[7]), heap0);
 				ppu_wasm_dump_store_history();
 			}
@@ -5419,7 +5420,7 @@ std::pair<vm::addr_t, u32> ppu_thread::stack_push(u32 size, u32 align_v)
 		else
 		{
 			const u32 addr = static_cast<u32>(context.gpr[1]);
-			std::memset(vm::base(addr), 0, size);
+			std::memset(vm::base(addr, size, "ppu_thread::stack_push"), 0, size);
 			return {vm::cast(addr), old_pos - addr};
 		}
 	}

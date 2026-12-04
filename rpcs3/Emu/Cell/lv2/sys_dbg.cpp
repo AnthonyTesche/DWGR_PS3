@@ -87,7 +87,7 @@ error_code sys_dbg_write_process_memory(s32 pid, u32 address, u32 size, vm::cptr
 	if ((address >> 28) == 0xDu)
 	{
 		// Stack pages (4k pages is the exception here)
-		std::memmove(vm::base(address), data_ptr, size);
+		std::memmove(vm::base(address, size, "sys_dbg::memory_copy"), data_ptr, size);
 		return CELL_OK;
 	}
 
@@ -122,7 +122,7 @@ error_code sys_dbg_write_process_memory(s32 pid, u32 address, u32 size, vm::cptr
 
 		if (!is_exec)
 		{
-			std::memmove(vm::base(i), data_ptr + (i - address), op_size);
+			std::memmove(vm::base(i, op_size, "sys_dbg::memory_copy_chunk"), data_ptr + (i - address), op_size);
 			i += op_size;
 		}
 	}

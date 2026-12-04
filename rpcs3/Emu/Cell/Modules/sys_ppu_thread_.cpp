@@ -46,9 +46,9 @@ static u32 ppu_alloc_tls()
 		addr = vm::alloc(s_tls_size, vm::main);
 	}
 
-	std::memset(vm::base(addr), 0, 0x30); // Clear system area (TODO)
-	std::memcpy(vm::base(addr + 0x30), vm::base(s_tls_addr), s_tls_file); // Copy TLS image
-	std::memset(vm::base(addr + 0x30 + s_tls_file), 0, s_tls_zero); // Clear the rest
+	std::memset(vm::base(addr, 0x30, "sys_initialize_tls::system_area"), 0, 0x30); // Clear system area (TODO)
+	std::memcpy(vm::base(addr + 0x30, s_tls_file, "sys_initialize_tls::image"), vm::base(s_tls_addr, s_tls_file, "sys_initialize_tls::source"), s_tls_file); // Copy TLS image
+	std::memset(vm::base(addr + 0x30 + s_tls_file, s_tls_zero, "sys_initialize_tls::zero"), 0, s_tls_zero); // Clear the rest
 	return addr;
 }
 

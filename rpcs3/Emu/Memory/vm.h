@@ -299,6 +299,17 @@ namespace vm
 #endif
 	}
 
+	template <typename T> requires (std::is_integral_v<decltype(+T{})>)
+	inline void* base(T addr, u32 size, const char* source)
+	{
+		const u32 guest_addr = static_cast<u32>(vm::cast(addr));
+#if defined(__EMSCRIPTEN__)
+		return wasm_translate_addr(guest_addr, size, source);
+#else
+		return g_base_addr + guest_addr;
+#endif
+	}
+
 	inline const u8& read8(u32 addr)
 	{
 #if defined(__EMSCRIPTEN__)

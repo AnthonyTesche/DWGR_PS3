@@ -1160,7 +1160,7 @@ error_code _cellSyncLFQueuePushBody(ppu_thread& ppu, vm::ptr<CellSyncLFQueue> qu
 	const s32 size = queue->m_size;
 	const s32 pos = *position;
 	const u32 addr = vm::cast<u64>((queue->m_buffer.addr() & ~1ull) + size * (pos >= depth ? pos - depth : pos));
-	std::memcpy(vm::base(addr), buffer.get_ptr(), size);
+		std::memcpy(vm::base(addr, size, "cellSync::copy"), buffer.get_ptr(), size);
 
 	if (queue->m_direction != CELL_SYNC_QUEUE_ANY2ANY)
 	{

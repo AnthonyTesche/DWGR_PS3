@@ -2943,7 +2943,7 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 	// Write initial data (exitspawn)
 	if (!Emu.data.empty())
 	{
-		std::memcpy(vm::base(ppu->stack_addr + ppu->stack_size - ::size32(Emu.data)), Emu.data.data(), Emu.data.size());
+		std::memcpy(vm::base(ppu->stack_addr + ppu->stack_size - ::size32(Emu.data), ::size32(Emu.data), "ppu::stack_data"), Emu.data.data(), Emu.data.size());
 		ppu->gpr[1] -= utils::align<u32>(::size32(Emu.data), 0x10);
 	}
 
@@ -3463,7 +3463,7 @@ bool ppu_load_rel_exec(const ppu_rel_object& elf)
 			_sec.addr = addr;
 			relm.secs.emplace_back(_sec);
 
-			std::memcpy(vm::base(addr), s.get_bin().data(), size);
+			std::memcpy(vm::base(addr, size, "ppu::module_binary"), s.get_bin().data(), size);
 			addr = utils::align<u32>(addr + size, 128);
 		}
 	}
