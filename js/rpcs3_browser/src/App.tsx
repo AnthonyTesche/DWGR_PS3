@@ -391,6 +391,7 @@ function App() {
   // default in Games.ts (TERRARIA). The ROM filename comes from the game's
   // `rom` field, so ?game=terraria fetches FIXED_ROM_BASE + '/terraria.iso'.
   const loadFixedRom = urlParams.get('loadFixedRom') === 'true';
+  const waitForFirmware = urlParams.get('waitFirmware') === 'true';
   const fixedGameKey = urlParams.get('game');
 
   const [bootHidden, setBootHidden] = useState(false);
@@ -413,7 +414,7 @@ function App() {
   // edge into 'initialized'.
   useEffect(() => {
     if (!loadFixedRom) return;
-    if (state.value !== 'initialized') return;
+    if (waitForFirmware ? state.value !== 'firmware installed' : state.value !== 'initialized') return;
     if (fixedRomTriggered) return;
     setFixedRomTriggered(true);
 
@@ -438,7 +439,7 @@ function App() {
         console.error('[App] loadFixedRom fetch threw:', e);
       }
     })();
-  }, [state.value, loadFixedRom, fixedRomTriggered, fixedGameKey, dispatch]);
+  }, [state.value, loadFixedRom, waitForFirmware, fixedRomTriggered, fixedGameKey, dispatch]);
 
   const onPickFile = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -502,6 +503,7 @@ function App() {
             URL params: ?ram=512|1024|2048|dyna · ?webgpu=false · ?hd=false
             · ?renderRes=N · ?showFPS=false · ?mute=true
             · ?loadFixedRom=true&amp;game=&lt;key&gt; (fetches from {FIXED_ROM_BASE})
+            · ?waitFirmware=true (install firmware before auto-boot)
           </div>
         </div>
       )}

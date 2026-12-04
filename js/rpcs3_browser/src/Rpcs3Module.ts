@@ -149,7 +149,19 @@ async function preloadFirmwareFiles(mod: any): Promise<void> {
                 missingCount++;
                 continue;
             }
+            const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+            if (contentType.includes('text/html')) {
+                console.warn(`[firmware] rejected ${guestPath}: server returned HTML (${contentType}) — falling back to HLE`);
+                missingCount++;
+                continue;
+            }
             const buf = new Uint8Array(await resp.arrayBuffer());
+            const prefix = new TextDecoder().decode(buf.subarray(0, 32));
+            if (/^\s*(?:<!doctype\s+html|<html\b)/i.test(prefix)) {
+                console.warn(`[firmware] rejected ${guestPath}: response is an HTML fallback — falling back to HLE`);
+                missingCount++;
+                continue;
+            }
             // Create parent dirs in MEMFS for the host-side path.
             const parts = memfsPath.split('/').filter(Boolean);
             let cur = '';
