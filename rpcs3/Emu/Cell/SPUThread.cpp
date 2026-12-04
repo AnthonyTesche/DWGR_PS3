@@ -47,9 +47,26 @@ extern std::atomic<u32> g_boot_wait_store_value;
 extern std::atomic<u32> g_boot_wait_store_cia;
 extern std::atomic<u32> g_boot_wait_store_thread;
 extern std::atomic<u32> g_boot_wait_store_kind;
+extern "C" u32 getWasmHeapWordZero();
 
-static inline void spu_wait_store_watch(u32 addr, u32 size, spu_thread* spu, u32 kind)
+static std::atomic<bool> g_wasm_heap0_dma_reported{false};
+
+static inline void spu_wait_store_watch(u32 addr, u32 size, spu_thread* spu, u32 kind, u32 heap0_before = 0)
 {
+	if (heap0_before == 0x63736d65u)
+	{
+		const u32 heap0_after = getWasmHeapWordZero();
+		if (heap0_after != heap0_before)
+		{
+			bool expected = false;
+			if (g_wasm_heap0_dma_reported.compare_exchange_strong(expected, true, std::memory_order_relaxed))
+			{
+				printf("[WASM-HEAP0-DMA-CHANGED] id=0x%x pc=0x%x guest=0x%x bytes=0x%x heap0=0x%08x->0x%08x\n",
+					spu ? spu->id : 0, spu ? spu->pc : 0, addr, size, heap0_before, heap0_after);
+			}
+		}
+	}
+
 	const u64 linear_full = static_cast<u64>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)) + addr;
 	if (static_cast<u32>(linear_full) < 16)
 	{
@@ -2104,6 +2121,9 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 	perf_meter<"DMA"_u32> perf_;
 
 	const bool is_get = (args.cmd & ~(MFC_BARRIER_MASK | MFC_FENCE_MASK | MFC_START_MASK)) == MFC_GET_CMD;
+#ifdef __EMSCRIPTEN__
+	const u32 heap0_before = is_get ? 0 : getWasmHeapWordZero();
+#endif
 
 	u32 eal = args.eal;
 	u32 lsa = args.lsa & 0x3ffff;
@@ -2558,7 +2578,7 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 
 #ifdef __EMSCRIPTEN__
 			if (!is_get)
-				spu_wait_store_watch(args.eal, args.size, _this, 2);
+				spu_wait_store_watch(args.eal, args.size, _this, 2, heap0_before);
 #endif
 			return;
 		}
@@ -2766,7 +2786,7 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 
 #ifdef __EMSCRIPTEN__
 		if (!is_get)
-			spu_wait_store_watch(args.eal, args.size, _this, 2);
+			spu_wait_store_watch(args.eal, args.size, _this, 2, heap0_before);
 #endif
 		return;
 	}
@@ -2847,7 +2867,7 @@ plain_access:
 
 #ifdef __EMSCRIPTEN__
 	if (!is_get)
-		spu_wait_store_watch(args.eal, args.size, _this, 2);
+		spu_wait_store_watch(args.eal, args.size, _this, 2, heap0_before);
 #endif
 }
 

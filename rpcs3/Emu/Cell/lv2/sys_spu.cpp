@@ -24,6 +24,11 @@
 
 LOG_CHANNEL(sys_spu);
 
+#ifdef __EMSCRIPTEN__
+extern "C" u32 getWasmHeapWordZero();
+static std::atomic<bool> g_wasm_heap0_spu_image_reported{false};
+#endif
+
 template <>
 void fmt_class_string<spu_group_status>::format(std::string& out, u64 arg)
 {
@@ -102,7 +107,19 @@ bool sys_spu_image::load(const fs::file& stream)
 	const u32 src = (segs + nsegs).addr();
 
 	stream.seek(0);
+#ifdef __EMSCRIPTEN__
+	const u32 heap0_before = getWasmHeapWordZero();
+#endif
 	stream.read(vm::base(src), stream.size());
+#ifdef __EMSCRIPTEN__
+	const u32 heap0_after = getWasmHeapWordZero();
+	if (heap0_before == 0x63736d65u && heap0_after != heap0_before)
+	{
+		bool expected = false;
+		if (g_wasm_heap0_spu_image_reported.compare_exchange_strong(expected, true, std::memory_order_relaxed))
+			printf("[WASM-HEAP0-SPU-IMAGE-CHANGED] src=0x%x size=0x%llx heap0=0x%08x->0x%08x\n", src, static_cast<unsigned long long>(stream.size()), heap0_before, heap0_after);
+	}
+#endif
 
 	if (nsegs <= 0 || nsegs > 0x20 || sys_spu_image::fill(segs, nsegs, obj.progs, src) != nsegs)
 	{
