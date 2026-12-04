@@ -1142,6 +1142,12 @@ lv2_file::open_result_t lv2_file::open(std::string_view vpath, s32 flags, s32 /*
 	return {.error = error, .ppath = std::move(path), .real_path = std::move(local_path), .file = std::move(file), .type = type};
 }
 
+#ifdef __EMSCRIPTEN__
+std::atomic<u32> g_boot_fs_open_count{0};
+std::atomic<u32> g_boot_fs_last_err{0};
+char g_boot_last_fs_path[64]{};
+#endif
+
 error_code sys_fs_open(ppu_thread& ppu, vm::cptr<char> path, s32 flags, vm::ptr<u32> fd, s32 mode, vm::cptr<void> arg, u64 size)
 {
 	lv2_obj::sleep(ppu);
@@ -1156,6 +1162,16 @@ error_code sys_fs_open(ppu_thread& ppu, vm::cptr<char> path, s32 flags, vm::ptr<
 	}
 
 	auto [error, ppath, real, file, type] = lv2_file::open(vpath, flags, mode, arg.get_ptr(), size);
+#ifdef __EMSCRIPTEN__
+	g_boot_fs_open_count.fetch_add(1, std::memory_order_relaxed);
+	g_boot_fs_last_err.store(static_cast<u32>(error), std::memory_order_relaxed);
+	{
+		const std::size_t len = vpath.size();
+		const std::size_t take = std::min<std::size_t>(len, sizeof(g_boot_last_fs_path) - 1);
+		std::memcpy(g_boot_last_fs_path, vpath.data() + (len - take), take);
+		g_boot_last_fs_path[take] = '\0';
+	}
+#endif
 
 	if (error)
 	{

@@ -23,11 +23,22 @@
 #include <emscripten/html5.h>
 
 #include "../Emu/Memory/vm.h"
+#ifdef __EMSCRIPTEN__
+namespace vm
+{
+	extern std::atomic<std::uint32_t> g_wasm_alloc_scan_pages;
+	extern std::atomic<std::uint32_t> g_wasm_alloc_scan_addr;
+	extern std::atomic<std::uint32_t> g_wasm_vm_alloc_stage;
+	extern std::atomic<std::uint64_t> g_wasm_vm_rlock_t;
+	extern std::atomic<std::uint64_t> g_wasm_vm_rlock_f;
+}
+#endif
 #include "../Emu/IdManager.h"
 #include "../Emu/Cell/PPUFunction.h"
 #include "../Emu/Cell/PPUThread.h"
 #include "../Emu/Cell/SPUThread.h"
 #include "../Emu/Cell/lv2/sys_spu.h"
+#include "../Emu/Cell/lv2/sys_sync.h"
 
 extern std::vector<std::string> g_ppu_function_names;
 
@@ -40,6 +51,21 @@ extern std::atomic<std::uint32_t> g_boot_main_ppu_r5;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_r31;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_r11;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_r1;
+extern std::atomic<std::uint32_t> g_boot_sysmem_alloc_phase;
+extern std::atomic<std::uint32_t> g_boot_sysmem_alloc_size;
+extern std::atomic<std::uint32_t> g_boot_sysmem_alloc_flags;
+extern std::atomic<std::uint32_t> g_boot_sysmem_alloc_out;
+extern std::atomic<std::uint32_t> g_boot_sysmem_alloc_addr;
+extern std::atomic<std::uint32_t> g_boot_sysmem_alloc_location;
+extern std::atomic<std::uint32_t> g_wasm_gcm_init_stage;
+extern std::atomic<std::uint32_t> g_wasm_gcm_init_result;
+extern std::atomic<std::uint32_t> g_wasm_gcm_init_thread;
+extern std::atomic<std::uint32_t> g_wasm_gcm_init_calls;
+extern std::atomic<std::uint32_t> g_wasm_rsx_context_stage;
+extern std::atomic<std::uint32_t> g_wasm_rsx_context_result;
+extern std::atomic<std::uint32_t> g_wasm_rsx_context_addr;
+extern std::atomic<std::uint32_t> g_wasm_rsx_context_thread;
+extern std::atomic<std::uint32_t> g_wasm_rsx_context_calls;
 extern std::atomic<std::uint32_t> g_boot_main_worker_stage;
 extern std::atomic<std::uint32_t> g_boot_ppu_thread_pc[16];
 extern std::atomic<std::uint32_t> g_boot_ppu_thread_created[16];
@@ -129,6 +155,17 @@ static CGSH_WebGPUJs* g_gsHandler = nullptr;
 // ~2/s boot keep-alive presents. Exposed to JS as getFlipCount() so the loading
 // gauge can tell "still booting" (flip == 0) from "game is rendering" (flip > 0).
 extern std::atomic<std::uint64_t> g_webgpu_flip_count;
+extern std::atomic<std::uint64_t> g_webgpu_draw_count;
+extern std::atomic<std::uint64_t> g_webgpu_clear_count;
+extern std::atomic<std::uint32_t> g_webgpu_last_prim;
+extern std::atomic<std::uint32_t> g_webgpu_last_cmd;
+extern std::atomic<std::uint32_t> g_webgpu_last_verts;
+extern std::atomic<std::uint32_t> g_webgpu_last_surf_w;
+extern std::atomic<std::uint32_t> g_webgpu_last_surf_h;
+extern std::atomic<std::uint32_t> g_webgpu_clear_color;
+extern std::atomic<std::uint32_t> g_boot_fs_open_count;
+extern std::atomic<std::uint32_t> g_boot_fs_last_err;
+extern char g_boot_last_fs_path[64];
 // Count of VARIED (real on-screen content) composites — stays 0 through the
 // all-black/navy boot, non-zero once the game is actually VISIBLE. This is the
 // signal the loading gauge uses to hide (flip_count alone fires on boot's black
@@ -425,14 +462,27 @@ namespace
 		const bool r3_readable = r3 < 0xfffffffdu && vm::check_addr(r3, vm::page_readable) && vm::check_addr(r3 + 2, vm::page_readable);
 		const u16 r3_first = r3_readable ? reinterpret_cast<be_t<u16>*>(vm::base(r3))->value() : 0;
 		const u16 r3_wait = r3_readable ? reinterpret_cast<be_t<u16>*>(vm::base(r3 + 2))->value() : 0;
-		std::size_t used = std::snprintf(state, sizeof(state), "samples=%u scan=%u@%08x br=%u:%08x>%08x heap0=%08x first=%x:%x/%x/%x@%x stackFree=%u firstDispatch=%x:%u tid=%x pc=%x last=%x op=%x vmBase=%08x CIA=0x%x opcode=0x%08x LR=0x%x r3=0x%x r3mem=%04x/%04x r4=0x%x r5=0x%x r11=0x%x r31=0x%x mem=%08x/%08x/%08x [",
+	std::size_t used = std::snprintf(state, sizeof(state), "samples=%u scan=%u@%08x br=%u:%08x>%08x heap0=%08x first=%x:%x/%x/%x@%x stackFree=%u ma=%u/%x/%x/%x/%x@%u vmwalk=%u@%x vmst=%u/%llx/%llx gcm=%u/%x/t%x/c%u rsxctx=%u/%x/%x/t%x/c%u firstDispatch=%x:%u tid=%x pc=%x last=%x op=%x vmBase=%08x CIA=0x%x opcode=0x%08x LR=0x%x r3=0x%x r3mem=%04x/%04x r4=0x%x r5=0x%x r11=0x%x r31=0x%x mem=%08x/%08x/%08x [",
 			g_boot_main_ppu_samples.load(std::memory_order_relaxed),
 			g_boot_main_scan_count.load(std::memory_order_relaxed),
 			g_boot_main_scan_r3.load(std::memory_order_relaxed),
 			g_boot_main_branch_count.load(std::memory_order_relaxed),
 			g_boot_main_branch_site.load(std::memory_order_relaxed),
 			g_boot_main_branch_target.load(std::memory_order_relaxed),
-			getWasmHeapWordZero(), g_boot_heap0_first_pc.load(std::memory_order_relaxed), g_boot_heap0_first_addr.load(std::memory_order_relaxed), g_boot_heap0_first_tid.load(std::memory_order_relaxed), g_boot_heap0_first_value.load(std::memory_order_relaxed), g_boot_heap0_first_linear.load(std::memory_order_relaxed), g_boot_main_wasm_stack_free.load(std::memory_order_relaxed), g_boot_heap0_dispatch_cia.load(std::memory_order_relaxed), g_boot_heap0_dispatch_number.load(std::memory_order_relaxed), g_boot_heap0_dispatch_tid.load(std::memory_order_relaxed), g_boot_heap0_dispatch_ppc.load(std::memory_order_relaxed), g_boot_heap0_dispatch_prev.load(std::memory_order_relaxed), g_boot_heap0_dispatch_block.load(std::memory_order_relaxed), static_cast<u32>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)),
+			getWasmHeapWordZero(), g_boot_heap0_first_pc.load(std::memory_order_relaxed), g_boot_heap0_first_addr.load(std::memory_order_relaxed), g_boot_heap0_first_tid.load(std::memory_order_relaxed), g_boot_heap0_first_value.load(std::memory_order_relaxed), g_boot_heap0_first_linear.load(std::memory_order_relaxed), g_boot_main_wasm_stack_free.load(std::memory_order_relaxed),
+			g_boot_sysmem_alloc_phase.load(std::memory_order_relaxed), g_boot_sysmem_alloc_size.load(std::memory_order_relaxed), g_boot_sysmem_alloc_flags.load(std::memory_order_relaxed), g_boot_sysmem_alloc_out.load(std::memory_order_relaxed), g_boot_sysmem_alloc_addr.load(std::memory_order_relaxed), g_boot_sysmem_alloc_location.load(std::memory_order_relaxed),
+#ifdef __EMSCRIPTEN__
+			vm::g_wasm_alloc_scan_pages.load(std::memory_order_relaxed), vm::g_wasm_alloc_scan_addr.load(std::memory_order_relaxed),
+			vm::g_wasm_vm_alloc_stage.load(std::memory_order_relaxed),
+			static_cast<unsigned long long>(vm::g_wasm_vm_rlock_t.load(std::memory_order_relaxed)),
+			static_cast<unsigned long long>(vm::g_wasm_vm_rlock_f.load(std::memory_order_relaxed)),
+			g_wasm_gcm_init_stage.load(std::memory_order_relaxed), g_wasm_gcm_init_result.load(std::memory_order_relaxed),
+			g_wasm_gcm_init_thread.load(std::memory_order_relaxed), g_wasm_gcm_init_calls.load(std::memory_order_relaxed),
+			g_wasm_rsx_context_stage.load(std::memory_order_relaxed), g_wasm_rsx_context_result.load(std::memory_order_relaxed), g_wasm_rsx_context_addr.load(std::memory_order_relaxed), g_wasm_rsx_context_thread.load(std::memory_order_relaxed), g_wasm_rsx_context_calls.load(std::memory_order_relaxed),
+#else
+			0u, 0u, 0u, 0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+#endif
+			g_boot_heap0_dispatch_cia.load(std::memory_order_relaxed), g_boot_heap0_dispatch_number.load(std::memory_order_relaxed), g_boot_heap0_dispatch_tid.load(std::memory_order_relaxed), g_boot_heap0_dispatch_ppc.load(std::memory_order_relaxed), g_boot_heap0_dispatch_prev.load(std::memory_order_relaxed), g_boot_heap0_dispatch_block.load(std::memory_order_relaxed), static_cast<u32>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)),
 			cia,
 			g_boot_main_ppu_opcode.load(std::memory_order_relaxed),
 			g_boot_main_ppu_lr.load(std::memory_order_relaxed),
@@ -491,7 +541,7 @@ namespace
 			if (next <= address || next - address > 0x100000u) break;
 			frame = next;
 		}
-		if (auto main_ppu = idm::get<named_thread<ppu_thread>>(0x01000000u, [](auto&) {}))
+		if (auto* main_ppu = idm::check_unlocked<named_thread<ppu_thread>>(0x01000000u))
 		{
 			const int written = std::snprintf(state + std::min(std::strlen(state), sizeof(state) - 1),
 				sizeof(state) - std::min(std::strlen(state), sizeof(state) - 1),
@@ -560,8 +610,54 @@ namespace
 	{
 		next_live_sample = now + std::chrono::milliseconds(250);
 		live_snapshot.clear();
+		{
+			char lv2diag[128]{};
+			const auto* p0 = lv2_obj::get_running_ppu(0);
+			const auto* p1 = lv2_obj::get_running_ppu(1);
+			const auto* p2 = lv2_obj::get_running_ppu(2);
+			std::snprintf(lv2diag, sizeof(lv2diag), " lv2[q=%x>%x>%x flips=%llu cf=%u rsx(d=%llu c=%llu cmd=%u prim=%u v=%u %ux%u clr=%08x) fs(#%u err=%x %s)]",
+				p0 ? p0->id : 0u, p1 ? p1->id : 0u, p2 ? p2->id : 0u,
+				static_cast<unsigned long long>(g_webgpu_flip_count.load(std::memory_order_relaxed)),
+				g_webgpu_content_frames.load(std::memory_order_relaxed),
+				static_cast<unsigned long long>(g_webgpu_draw_count.load(std::memory_order_relaxed)),
+				static_cast<unsigned long long>(g_webgpu_clear_count.load(std::memory_order_relaxed)),
+				g_webgpu_last_cmd.load(std::memory_order_relaxed),
+				g_webgpu_last_prim.load(std::memory_order_relaxed),
+				g_webgpu_last_verts.load(std::memory_order_relaxed),
+				g_webgpu_last_surf_w.load(std::memory_order_relaxed),
+				g_webgpu_last_surf_h.load(std::memory_order_relaxed),
+				g_webgpu_clear_color.load(std::memory_order_relaxed),
+				g_boot_fs_open_count.load(std::memory_order_relaxed),
+				g_boot_fs_last_err.load(std::memory_order_relaxed),
+				g_boot_last_fs_path);
+			live_snapshot += lv2diag;
+		}
+		for (u32 i = 0; i < 16; i++)
+		{
+			if (auto* ppu = idm::check_unlocked<named_thread<ppu_thread>>(0x01000000u + i))
+			{
+				const char* cur_fn = ppu->current_function ? ppu->current_function : "-";
+				const char* last_fn = ppu->last_function ? ppu->last_function : "-";
+				char diag[256]{};
+				std::snprintf(diag, sizeof(diag), " PPU#%u st=%x a=%u pc=%x lr=%x r11=%u q=%u n=%u fn=%s(%s)",
+					i, static_cast<u32>(+ppu->state.load()), ppu->ack_suspend ? 1u : 0u, ppu->get_pc(),
+					static_cast<u32>(ppu->lr), static_cast<u32>(ppu->gpr[11]),
+					ppu->cmd_queue.size(), ppu->cmd_notify.load(), cur_fn, last_fn);
+				live_snapshot += diag;
+			}
+		}
+		for (u32 i = 0; i < 16; i++)
+		{
+			if (auto* spu = idm::check_unlocked<named_thread<spu_thread>>(0x02000000u + i))
+			{
+				char diag[128]{};
+				std::snprintf(diag, sizeof(diag), " SPU#%u st=%x pc=%x",
+					i, static_cast<u32>(+spu->state.load()), spu->pc);
+				live_snapshot += diag;
+			}
+		}
 		const u32 handler_id = g_boot_spurs_handler_id.load(std::memory_order_relaxed);
-		if (auto handler = idm::get<named_thread<ppu_thread>>(handler_id, [](auto&) {}))
+		if (auto* handler = handler_id ? idm::check_unlocked<named_thread<ppu_thread>>(handler_id) : nullptr)
 		{
 			const auto name = handler->ppu_tname.load();
 			char diag[256]{};
@@ -569,13 +665,13 @@ namespace
 				name ? name->c_str() : "?", handler->get_pc(), static_cast<u32>(handler->lr),
 				static_cast<u32>(+handler->entry_func.addr), static_cast<u32>(+handler->entry_func.rtoc),
 				static_cast<u32>(+handler->state.load()));
-			live_snapshot = diag;
+			live_snapshot += diag;
 		}
 		for (u32 i = 0; i < 8; i++)
 		{
 			const u32 spu_id = g_boot_spurs_spu_id[i].load(std::memory_order_relaxed);
 			if (!spu_id) continue;
-			if (auto spu = idm::get<named_thread<spu_thread>>(spu_id, [](auto&) {}))
+			if (auto* spu = idm::check_unlocked<named_thread<spu_thread>>(spu_id))
 			{
 				const u32 pc = spu->pc;
 				const u32 opcode = pc <= SPU_LS_SIZE - sizeof(u32) && !(pc & 3)

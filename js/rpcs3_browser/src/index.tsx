@@ -74,7 +74,12 @@ const WASM_RUNTIME_ERROR_PATTERNS = [
   'Aborted(native code called abort())',
 ];
 const exposeWasmRuntimeError = (message: string) => {
-  (window as any).__rpcs3RuntimeError = message.slice(0, 500);
+  const current = String((window as any).__rpcs3RuntimeError || '');
+  // Preserve the Emscripten onAbort detail (which includes its JS/Wasm
+  // stack) when the same abort later bubbles through window.onerror with a
+  // shorter generic message.
+  if (current.startsWith('WASM runtime aborted:')) return;
+  (window as any).__rpcs3RuntimeError = message.slice(0, 1800);
 };
 window.addEventListener('error', (ev) => {
   const msg = ev?.error?.message || ev?.message || '';

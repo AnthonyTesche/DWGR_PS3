@@ -12,6 +12,15 @@
 
 LOG_CHANNEL(sys_memory);
 
+// Temporary boot telemetry: identifies a syscall allocation stage without
+// taking VM locks or reading mutable PPU state from the browser thread.
+std::atomic<u32> g_boot_sysmem_alloc_phase{0};
+std::atomic<u32> g_boot_sysmem_alloc_size{0};
+std::atomic<u32> g_boot_sysmem_alloc_flags{0};
+std::atomic<u32> g_boot_sysmem_alloc_out{0};
+std::atomic<u32> g_boot_sysmem_alloc_addr{0};
+std::atomic<u32> g_boot_sysmem_alloc_location{0};
+
 //
 static shared_mutex s_memstats_mtx;
 
@@ -110,6 +119,12 @@ std::shared_ptr<vm::block_t> reserve_map(u32 alloc_size, u32 align)
 
 error_code sys_memory_allocate(cpu_thread& cpu, u64 size, u64 flags, vm::ptr<u32> alloc_addr)
 {
+	g_boot_sysmem_alloc_phase.store(1, std::memory_order_relaxed);
+	g_boot_sysmem_alloc_size.store(static_cast<u32>(size), std::memory_order_relaxed);
+	g_boot_sysmem_alloc_flags.store(static_cast<u32>(flags), std::memory_order_relaxed);
+	g_boot_sysmem_alloc_out.store(alloc_addr.addr(), std::memory_order_relaxed);
+	g_boot_sysmem_alloc_addr.store(0, std::memory_order_relaxed);
+	g_boot_sysmem_alloc_location.store(0xffffffffu, std::memory_order_relaxed);
 	cpu.state += cpu_flag::wait;
 
 	sys_memory.warning("sys_memory_allocate(size=0x%x, flags=0x%llx, alloc_addr=*0x%x)", size, flags, alloc_addr);
@@ -141,22 +156,35 @@ error_code sys_memory_allocate(cpu_thread& cpu, u64 size, u64 flags, vm::ptr<u32
 	// Try to get "physical memory"
 	if (!dct.take(size))
 	{
+		g_boot_sysmem_alloc_phase.store(2, std::memory_order_relaxed);
 		return {CELL_ENOMEM, dct.size - dct.used};
 	}
+	g_boot_sysmem_alloc_phase.store(2, std::memory_order_relaxed);
 
+	g_boot_sysmem_alloc_phase.store(3, std::memory_order_relaxed);
+	const auto location = flags == SYS_MEMORY_PAGE_SIZE_64K ? vm::user64k : vm::user1m;
+	g_boot_sysmem_alloc_location.store(static_cast<u32>(location), std::memory_order_relaxed);
 	if (const auto area = reserve_map(static_cast<u32>(size), align))
 	{
+		g_boot_sysmem_alloc_phase.store(4, std::memory_order_relaxed);
+		g_boot_sysmem_alloc_phase.store(5, std::memory_order_relaxed);
 		if (const u32 addr = area->alloc(static_cast<u32>(size), nullptr, align))
 		{
+			g_boot_sysmem_alloc_addr.store(addr, std::memory_order_relaxed);
+			g_boot_sysmem_alloc_phase.store(6, std::memory_order_relaxed);
 			ensure(!g_fxo->get<sys_memory_address_table>().addrs[addr >> 16].exchange(&dct));
 
 			if (alloc_addr)
 			{
 				sys_memory.notice("sys_memory_allocate(): Allocated 0x%x address (size=0x%x)", addr, size);
 
+				g_boot_sysmem_alloc_phase.store(7, std::memory_order_relaxed);
 				vm::lock_sudo(addr, static_cast<u32>(size));
+				g_boot_sysmem_alloc_phase.store(8, std::memory_order_relaxed);
 				cpu.check_state();
+				g_boot_sysmem_alloc_phase.store(9, std::memory_order_relaxed);
 				*alloc_addr = addr;
+				g_boot_sysmem_alloc_phase.store(10, std::memory_order_relaxed);
 				return CELL_OK;
 			}
 

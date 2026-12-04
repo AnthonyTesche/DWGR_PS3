@@ -219,10 +219,11 @@ function LoadingGauge() {
   const bootState = useAppSelector((s) => s.rpcs3.value);
   const [nativeProgress, setNativeProgress] = useState(0);
   const [nativeDetail, setNativeDetail] = useState('');
+  const [activityDetail, setActivityDetail] = useState('');
   const [runtimeError, setRuntimeError] = useState('');
   const [elapsed, setElapsed] = useState(0);
   const [lastProgressAt, setLastProgressAt] = useState<number>(Date.now());
-  const lastProgressRef = useRef(0);
+  const activityRef = useRef({ progress: 0, reads: '', files: '', samples: '' });
   const [done, setDone] = useState(false);
   const [unmount, setUnmount] = useState(false);
   const startRef = useRef<number>(Date.now());
@@ -246,10 +247,20 @@ function LoadingGauge() {
             ? `PPU principal ${ppuState} · threads ${ppuThreads}`
             : detail;
           setNativeDetail(discStatus ? `${progressDetail} · disco ${discStatus}` : progressDetail);
-          if (next !== lastProgressRef.current) {
-            lastProgressRef.current = next;
+          const reads = discStatus.match(/read #(\d+)/i)?.[1] || '';
+          const files = ppuState.match(/fs\(#(\d+)/)?.[1] || '';
+          const samples = ppuState.match(/samples=(\d+)/)?.[1] || '';
+          const previous = activityRef.current;
+          let activity = '';
+          if (next !== previous.progress) activity = `Marco RPCS3 ${next}`;
+          else if (reads && reads !== previous.reads) activity = `Lendo blocos do disco (#${reads})`;
+          else if (files && files !== previous.files) activity = `Acessando arquivos do jogo (#${files})`;
+          else if (samples && samples !== previous.samples) activity = `PPU em execução (${samples} amostras)`;
+          if (activity) {
             setLastProgressAt(Date.now());
+            setActivityDetail(activity);
           }
+          activityRef.current = { progress: next, reads, files, samples };
         }
       } catch { /* Runtime errors are surfaced through the boot action state. */ }
       setElapsed(Math.floor((Date.now() - startRef.current) / 1000));
@@ -276,13 +287,13 @@ function LoadingGauge() {
     const id = setInterval(() => {
       const elapsed = (Date.now() - start) / 1000;
       const cv = document.getElementById('outputCanvas') as HTMLCanvasElement | null;
-      if (!cv || !ctx) { if (elapsed > 420) setDone(true); return; }
+      if (!cv || !ctx) { return; }
       let cur: Uint8ClampedArray;
       try { ctx.drawImage(cv, 0, 0, W, H); cur = ctx.getImageData(0, 0, W, H).data; }
-      catch { if (elapsed > 420) setDone(true); return; }
+      catch { return; }
       let sum = 0; for (let i = 0; i < cur.length; i += 4) sum += cur[i] + cur[i + 1] + cur[i + 2];
       const mean = sum / (W * H * 3);
-      if (mean < 8) { steady = 0; prev = cur; if (elapsed > 420) setDone(true); return; } // still black/booting
+      if (mean < 8) { steady = 0; prev = cur; return; } // still black/booting
       if (prev) {
         let diff = 0;
         for (let i = 0; i < cur.length; i += 4) diff += Math.abs(cur[i] - prev[i]) + Math.abs(cur[i + 1] - prev[i + 1]) + Math.abs(cur[i + 2] - prev[i + 2]);
@@ -290,8 +301,7 @@ function LoadingGauge() {
         if (avg < 6) steady++; else steady = 0; // settled scene vs biome-cycling
       }
       prev = cur;
-      // Settled ~1.5s steady → reveal the stable title. Hard 7-min cap as a backstop.
-      if (steady >= 7 || elapsed > 420) setDone(true);
+      if (steady >= 3) setDone(true);
     }, 220);
     return () => clearInterval(id);
   }, [done]);
@@ -319,8 +329,8 @@ function LoadingGauge() {
   const activityLabel = nativeProgress < 0
     ? 'RPCS3 reportou uma falha'
     : stalledSeconds > 30
-      ? `Sem novo marco há ${Math.floor(stalledSeconds / 60)}m ${stalledSeconds % 60}s; operação nativa ainda não confirmou avanço`
-      : 'RPCS3 está processando esta etapa';
+      ? `Sem atividade observável há ${Math.floor(stalledSeconds / 60)}m ${stalledSeconds % 60}s; última: ${activityDetail || 'aguardando o runtime'}`
+      : activityDetail || 'RPCS3 está processando esta etapa';
   return (
     <>
       {/* Opaque full-screen backdrop hides the biome-cycling canvas behind the gauge until settled. */}

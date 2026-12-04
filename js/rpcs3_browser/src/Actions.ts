@@ -34,7 +34,7 @@ const waitForBoot = () => new Promise<void>((resolve, reject) => {
         }
         if (progress === 6) return resolve();
         if (progress < 0) return reject(new Error('RPCS3 não conseguiu iniciar o jogo.'));
-        if (Date.now() - started > 10 * 60 * 1000) return reject(new Error('Tempo limite ao iniciar o jogo.'));
+        if (Date.now() - started > 30 * 60 * 1000) return reject(new Error('Tempo limite ao iniciar o jogo.'));
         window.setTimeout(poll, 500);
     };
     poll();
