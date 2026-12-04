@@ -37,8 +37,7 @@ namespace vm
 	extern u8* const g_free_addr;
 	extern u8 g_reservations[65536 / 128 * 64];
 #if defined(__EMSCRIPTEN__)
-	void report_wasm_base_alias(u32 guest_addr, u32 linear_addr, u64 linear_full);
-	void report_wasm_write_alias(u32 guest_addr, u32 value, u32 size);
+	void* wasm_translate_addr(u32 guest_addr, u32 size, const char* source);
 #endif
 
 #if defined(__EMSCRIPTEN__)
@@ -258,6 +257,11 @@ namespace vm
 	// Unsafe convert host ptr to PS3 VM address (clamp with 4GiB alignment assumption)
 	inline vm::addr_t get_addr(const void* ptr)
 	{
+		if (!ptr)
+		{
+			return vm::addr_t{};
+		}
+
 #if defined(__EMSCRIPTEN__) || defined(__wasm__)
 		// wasm32 g_base_addr is allocated via aligned_alloc(0x10000, ...)
 		// at some host address like 0x3af0000 — NOT 4 GiB-aligned, so the
@@ -289,18 +293,7 @@ namespace vm
 	{
 		const u32 guest_addr = static_cast<u32>(vm::cast(addr));
 #if defined(__EMSCRIPTEN__)
-		// wasm32 pointers are 32-bit. Do address translation as explicit
-		// integer arithmetic so guest addresses near 4 GiB wrap exactly as
-		// the linear-memory address calculation does, without C++ pointer
-		// arithmetic beyond the allocated g_base_addr object (undefined
-		// behavior that can hide or miscompile alias checks).
-		const auto linear_addr = static_cast<u32>(reinterpret_cast<std::uintptr_t>(g_base_addr)) + guest_addr;
-		const u64 linear_full = static_cast<u64>(reinterpret_cast<std::uintptr_t>(g_base_addr)) + guest_addr;
-		if (linear_addr < 16 || linear_full > umax)
-		{
-			report_wasm_base_alias(guest_addr, linear_addr, linear_full);
-		}
-		return reinterpret_cast<void*>(static_cast<std::uintptr_t>(linear_addr));
+		return wasm_translate_addr(guest_addr, 1, "vm::base");
 #else
 		return g_base_addr + guest_addr;
 #endif
@@ -308,7 +301,11 @@ namespace vm
 
 	inline const u8& read8(u32 addr)
 	{
+#if defined(__EMSCRIPTEN__)
+		return *static_cast<const u8*>(wasm_translate_addr(addr, 1, "vm::read8"));
+#else
 		return g_base_addr[addr];
+#endif
 	}
 
 #ifdef RPCS3_HAS_MEMORY_BREAKPOINTS
@@ -318,13 +315,10 @@ namespace vm
 #endif
 	{
 #if defined(__EMSCRIPTEN__)
-		const auto linear_addr = static_cast<u32>(reinterpret_cast<std::uintptr_t>(g_base_addr)) + addr;
-		if (linear_addr == 0)
-		{
-			report_wasm_write_alias(addr, value, 1);
-		}
-#endif
+		*static_cast<u8*>(wasm_translate_addr(addr, 1, "vm::write8")) = value;
+#else
 		g_base_addr[addr] = value;
+#endif
 
 #ifdef RPCS3_HAS_MEMORY_BREAKPOINTS
 		if (ppu && g_breakpoint_handler.HasBreakpoint(addr, breakpoint_types::bp_write))
@@ -358,14 +352,14 @@ namespace vm
 		inline to_be_t<T>* get_super_ptr(u32 addr)
 		{
 #if defined(__EMSCRIPTEN__)
-			const auto base_addr = static_cast<u32>(reinterpret_cast<std::uintptr_t>(g_sudo_addr));
-			const auto linear_addr = base_addr + addr;
-			const auto linear_full = static_cast<u64>(base_addr) + addr;
-			if (linear_addr < 16 || linear_full > umax)
+			if constexpr (std::is_void_v<to_be_t<T>>)
 			{
-				report_wasm_base_alias(addr, linear_addr, linear_full);
+				return static_cast<to_be_t<T>*>(wasm_translate_addr(addr, 1, "vm::get_super_ptr"));
 			}
-			return reinterpret_cast<to_be_t<T>*>(static_cast<std::uintptr_t>(linear_addr));
+			else
+			{
+				return static_cast<to_be_t<T>*>(wasm_translate_addr(addr, sizeof(to_be_t<T>), "vm::get_super_ptr"));
+			}
 #else
 			return reinterpret_cast<to_be_t<T>*>(g_sudo_addr + addr);
 #endif

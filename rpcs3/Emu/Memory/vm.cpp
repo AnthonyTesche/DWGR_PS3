@@ -18,6 +18,7 @@
 #include "util/serialization.hpp"
 
 #include <thread>
+#include <cstdlib>
 
 LOG_CHANNEL(vm_log, "VM");
 #ifdef __EMSCRIPTEN__
@@ -30,15 +31,15 @@ extern bool is_memory_compatible_for_copy_from_executable_optimization(u32 addr,
 namespace vm
 {
 #ifdef __EMSCRIPTEN__
-	void report_wasm_base_alias(u32 guest_addr, u32 linear_addr, u64 linear_full)
+	void* wasm_translate_addr(u32 guest_addr, u32 size, const char* source)
 	{
-		static std::atomic<u32> reports{0};
-		if (reports.fetch_add(1, std::memory_order_relaxed) < 32)
+		constexpr u32 wasm_vm_size = 0x60000000;
+		if (guest_addr > wasm_vm_size || size > wasm_vm_size - guest_addr)
 		{
-			printf("[WASM-VM-ALIAS] guest=0x%x linear=0x%x full=0x%llx base=0x%x\n", guest_addr, linear_addr,
-				static_cast<unsigned long long>(linear_full),
-				static_cast<u32>(reinterpret_cast<std::uintptr_t>(g_base_addr)));
+			fmt::throw_exception("[WASM-VM-OOB] %s guest=0x%x size=0x%x limit=0x%x", source, guest_addr, size, wasm_vm_size);
 		}
+
+		return g_base_addr + guest_addr;
 	}
 
 	void report_wasm_heap_zero_write(u32 guest_addr, u32 size, const char* source)
@@ -53,15 +54,6 @@ namespace vm
 		}
 	}
 
-	void report_wasm_write_alias(u32 guest_addr, u32 value, u32 size)
-	{
-		static std::atomic<u32> reports{0};
-		if (reports.fetch_add(1, std::memory_order_relaxed) < 16)
-		{
-			printf("[WASM-HEAP0-WRITE] src=vm::write guest=0x%x size=%u value=0x%x base=0x%x\n",
-				guest_addr, size, value, static_cast<u32>(reinterpret_cast<std::uintptr_t>(g_base_addr)));
-		}
-	}
 #endif
 
 	static u8* memory_reserve_4GiB(void* _addr, u64 size = 0x100000000, bool is_memory_mapping = false)
@@ -146,7 +138,13 @@ namespace vm
 	u8* const g_base_addr = memory_reserve_4GiB(reinterpret_cast<void*>(0x2'0000'0000), 0x2'0000'0000, true);
 
 	// Unprotected virtual memory mirror
+#ifdef __EMSCRIPTEN__
+	// WASM keeps one unprotected backing store; adding the native 4 GiB mirror
+	// offset is out-of-object pointer arithmetic on wasm32 and aliases anyway.
+	u8* const g_sudo_addr = g_base_addr;
+#else
 	u8* const g_sudo_addr = g_base_addr + 0x1'0000'0000;
+#endif
 
 	// Auxiliary virtual memory for executable areas
 	u8* const g_exec_addr = memory_reserve_4GiB(g_sudo_addr, 0x300000000);
@@ -158,7 +156,11 @@ namespace vm
 	u8* const g_stat_addr = memory_reserve_4GiB(g_hook_addr);
 
 	// For SPU
+#ifdef __EMSCRIPTEN__
+	u8* const g_free_addr = g_stat_addr;
+#else
 	u8* const g_free_addr = g_stat_addr + 0x1'0000'0000;
+#endif
 
 	// Reservation stats
 	alignas(4096) u8 g_reservations[65536 / 128 * 64]{0};
@@ -1141,16 +1143,20 @@ namespace vm
 		{
 			#ifdef __EMSCRIPTEN__
 			report_wasm_heap_zero_write(addr, size, "unmap_noop");
-			#endif
+			std::memset(wasm_translate_addr(addr, size, "vm::unmap_noop"), 0, size);
+			#else
 			std::memset(g_sudo_addr + addr, 0, size);
+			#endif
 		}
 		else if (!shm)
 		{
 			utils::memory_protect(g_base_addr + addr, size, utils::protection::no);
 			#ifdef __EMSCRIPTEN__
 			report_wasm_heap_zero_write(addr, size, "unmap_private");
-			#endif
+			std::memset(wasm_translate_addr(addr, size, "vm::unmap_private"), 0, size);
+			#else
 			std::memset(g_sudo_addr + addr, 0, size);
+			#endif
 		}
 		else
 		{
@@ -1371,8 +1377,13 @@ namespace vm
 			};
 
 			const u32 enda = addr + size - 4096;
+#ifdef __EMSCRIPTEN__
+			fill64(static_cast<u8*>(wasm_translate_addr(addr, 4096, "vm::stack_guard_low")), "STACKGRD"_u64, 4096 / sizeof(u64));
+			fill64(static_cast<u8*>(wasm_translate_addr(enda, 4096, "vm::stack_guard_high")), "UNDERFLO"_u64, 4096 / sizeof(u64));
+#else
 			fill64(g_sudo_addr + addr, "STACKGRD"_u64, 4096 / sizeof(u64));
 			fill64(g_sudo_addr + enda, "UNDERFLO"_u64, 4096 / sizeof(u64));
+#endif
 		}
 
 		// Add entry
@@ -1675,9 +1686,12 @@ namespace vm
 				#ifdef __EMSCRIPTEN__
 				report_wasm_heap_zero_write(addr - 4096, 4096, "unmap_guard_low");
 				report_wasm_heap_zero_write(addr + size, 4096, "unmap_guard_high");
-				#endif
+				std::memset(wasm_translate_addr(addr - 4096, 4096, "vm::unmap_guard_low"), 0, 4096);
+				std::memset(wasm_translate_addr(addr + size, 4096, "vm::unmap_guard_high"), 0, 4096);
+				#else
 				std::memset(g_sudo_addr + addr - 4096, 0, 4096);
 				std::memset(g_sudo_addr + addr + size, 0, 4096);
+				#endif
 			}
 
 			// Remove entry
@@ -2255,7 +2269,12 @@ namespace vm
 			#ifdef __EMSCRIPTEN__
 			if (is_write) report_wasm_heap_zero_write(addr, size, "try_access");
 			#endif
-			void* src = vm::g_sudo_addr + addr;
+			void* src;
+#ifdef __EMSCRIPTEN__
+			src = vm::wasm_translate_addr(addr, size, "vm::try_access");
+#else
+			src = vm::g_sudo_addr + addr;
+#endif
 			void* dst = ptr;
 
 			if (is_write)

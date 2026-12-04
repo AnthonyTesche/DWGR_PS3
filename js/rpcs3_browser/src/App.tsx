@@ -48,6 +48,8 @@ const BOOT_PROGRESS_DETAILS: Record<number, string> = {
   83: 'Ajuste do relógio concluído; finalizando solicitação de execução',
   84: 'Thread PPU principal sinalizada pelo RSX',
   85: 'Thread PPU principal executando código do jogo',
+  86: 'Liberando scheduler LV2 para acordar threads PS3',
+  87: 'Scheduler LV2 liberado; aguardando execução PPU',
   390: 'Verificando o arquivo de imagem',
   391: 'Validando o tamanho do ISO',
   392: 'Arquivo ISO reconhecido',
@@ -235,7 +237,9 @@ function LoadingGauge() {
           const ppuCia = Rpcs3Module.getBootMainPpuCia?.() || 0;
           const ppuState = Rpcs3Module.getBootMainPpuState?.() || '';
           const ppuThreads = Rpcs3Module.getBootPpuThreads?.() || '';
-          setNativeDetail(ppuCia ? `PPU principal ${ppuState} · threads ${ppuThreads}` : detail);
+          setNativeDetail(ppuCia || next >= 84
+            ? `PPU principal ${ppuState} · threads ${ppuThreads}`
+            : detail);
           if (next !== lastProgressRef.current) {
             lastProgressRef.current = next;
             setLastProgressAt(Date.now());
@@ -299,8 +303,8 @@ function LoadingGauge() {
   const activeStage = stageForProgress(nativeProgress);
   const timeLabel = `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`;
   const stalledSeconds = Math.floor((Date.now() - lastProgressAt) / 1000);
-  const phaseLabel = nativeProgress === 85 && nativeDetail
-    ? `${BOOT_PROGRESS_DETAILS[85]} · ${nativeDetail}`
+  const phaseLabel = nativeProgress >= 84 && nativeDetail
+    ? `${BOOT_PROGRESS_DETAILS[nativeProgress] || BOOT_PROGRESS_DETAILS[85]} · ${nativeDetail}`
     : BOOT_PROGRESS_DETAILS[nativeProgress]
     || BOOT_STAGES[activeStage]?.detail
     || nativeDetail

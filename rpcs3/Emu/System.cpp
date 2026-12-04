@@ -3018,6 +3018,12 @@ void Emulator::RunPPU()
 		}
 
 		ensure(cpu.state.test_and_reset(cpu_flag::stop));
+		if (cpu.id == 0x01000000u)
+		{
+			// The executable's main PPU is not queued through the LV2 thread
+			// scheduler. RunPPU must release its constructor suspension itself.
+			cpu.state -= cpu_flag::suspend;
+		}
 		cpu.state.notify_one();
 		signalled_thread = true;
 	});
@@ -3031,7 +3037,6 @@ void Emulator::RunPPU()
 		#ifdef __EMSCRIPTEN__
 		g_boot_progress.store(83, std::memory_order_release);
 		#endif
-		FinalizeRunRequest();
 	}
 	else
 	{
@@ -3039,6 +3044,16 @@ void Emulator::RunPPU()
 		g_boot_progress.store(84, std::memory_order_release);
 		#endif
 	}
+
+	// Both paths need to mark the LV2 scheduler ready. The main PPU thread is
+	// created suspended; signalling its stop flag alone leaves it waiting forever.
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(86, std::memory_order_release);
+	#endif
+	FinalizeRunRequest();
+	#ifdef __EMSCRIPTEN__
+	g_boot_progress.store(87, std::memory_order_release);
+	#endif
 
 	if (auto thr = g_fxo->try_get<named_thread<rsx::rsx_replay_thread>>())
 	{
