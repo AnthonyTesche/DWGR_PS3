@@ -30,6 +30,17 @@ extern std::atomic<u32> g_boot_wait_store_value;
 extern std::atomic<u32> g_boot_wait_store_cia;
 extern std::atomic<u32> g_boot_wait_store_thread;
 extern std::atomic<u32> g_boot_wait_store_kind;
+extern std::atomic<u32> g_boot_main_scan_count;
+extern std::atomic<u32> g_boot_main_scan_r3;
+extern std::atomic<u32> g_boot_main_branch_count;
+extern std::atomic<u32> g_boot_main_branch_site;
+extern std::atomic<u32> g_boot_main_branch_target;
+extern std::atomic<u32> g_boot_heap0_first_pc;
+extern std::atomic<u32> g_boot_heap0_first_addr;
+extern std::atomic<u32> g_boot_heap0_first_tid;
+extern std::atomic<u32> g_boot_heap0_first_value;
+extern std::atomic<u32> g_boot_main_wasm_stack_free;
+extern "C" u32 getWasmHeapWordZero();
 
 struct wasm_store_history_entry
 {
@@ -64,6 +75,18 @@ static inline void ppu_wait_store_watch(ppu_thread& ppu, u32 addr, u32 size)
 	g_wasm_store_history[g_wasm_store_history_count % g_wasm_store_history.size()] = {
 		g_wasm_last_guest_pc, addr, size, static_cast<u32>(ppu.id)};
 	++g_wasm_store_history_count;
+	const u32 heap0 = getWasmHeapWordZero();
+	if (!g_boot_heap0_first_pc.load(std::memory_order_relaxed) && heap0 != 0x63736d65u)
+	{
+		u32 expected = 0;
+		if (g_boot_heap0_first_pc.compare_exchange_strong(expected, static_cast<u32>(ppu.cia), std::memory_order_relaxed))
+		{
+			g_boot_heap0_first_addr.store(addr, std::memory_order_relaxed);
+			g_boot_heap0_first_tid.store(static_cast<u32>(ppu.id), std::memory_order_relaxed);
+			g_boot_heap0_first_value.store(heap0, std::memory_order_relaxed);
+			printf("[WASM-HEAP0-PPU-TRANSITION] tid=0x%x cia=0x%x guest=0x%x size=%u value=0x%x\n", static_cast<u32>(ppu.id), static_cast<u32>(ppu.cia), addr, size, heap0);
+		}
+	}
 	const u64 linear_full = static_cast<u64>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)) + addr;
 	if (static_cast<u32>(linear_full) < 16)
 	{
@@ -256,6 +279,7 @@ thread_local bool g_wasm_ppu_stack_reported = false;
 #define WASM_INTRP_DEPTH_GUARD(next_op_) \
 	if (++g_ppu_intrp_depth == 999u && !g_wasm_ppu_stack_reported) [[unlikely]] { \
 		g_wasm_ppu_stack_reported = true; \
+		if (ppu.id == 0x1000000u) g_boot_main_wasm_stack_free.store(emscripten_stack_get_free(), std::memory_order_relaxed); \
 		printf("[WASM-PPU-STACK] id=0x%x pc=0x%x current=0x%lx base=0x%lx end=0x%lx free=%zu\\n", ppu.id, vm::get_addr(this_op), \
 			static_cast<unsigned long>(emscripten_stack_get_current()), static_cast<unsigned long>(emscripten_stack_get_base()), \
 			static_cast<unsigned long>(emscripten_stack_get_end()), emscripten_stack_get_free()); \
@@ -3377,6 +3401,16 @@ auto BC()
 	const bool cond_ok = bo0 | (!!(ppu.cr[op.bi]) ^ (bo1 ^ true));
 
 	const u32 old_cia = ppu.cia;
+	#ifdef __EMSCRIPTEN__
+	const bool trace_branch = ppu.id == 0x1000000u && g_boot_main_scan_count.load(std::memory_order_relaxed) != 0;
+	if (trace_branch)
+	{
+		const u32 site = vm::get_addr(this_op);
+		g_boot_main_branch_site.store(site, std::memory_order_relaxed);
+		g_boot_main_branch_target.store(ctr_ok && cond_ok ? (op.aa ? 0u : site) + op.bt14 : site + 4u, std::memory_order_relaxed);
+		g_boot_main_branch_count.fetch_add(1, std::memory_order_relaxed);
+	}
+	#endif
 
 	if (ctr_ok && cond_ok)
 	{
@@ -6057,10 +6091,12 @@ auto DCBZ()
 	{
 		alignas(64) static constexpr u8 zero_buf[128]{};
 		do_cell_atomic_128_store(addr0, zero_buf);
+		PPU_WAIT_STORE_WATCH(addr0, 128);
 		return;
 	}
 
 	std::memset(vm::base(addr0), 0, 128);
+	PPU_WAIT_STORE_WATCH(addr0, 128);
 	};
 	RETURN_(ppu, op);
 }
@@ -6243,6 +6279,13 @@ auto LHZU()
 	const u64 addr = ppu.gpr[op.ra] + op.simm16;
 	ppu.gpr[op.rd] = ppu_feed_data<u16, Flags...>(ppu, addr);
 	ppu.gpr[op.ra] = addr;
+#ifdef __EMSCRIPTEN__
+	if (ppu.id == 0x1000000u && static_cast<u32>(ppu.cia) == 0xe993acu)
+	{
+		g_boot_main_scan_r3.store(static_cast<u32>(ppu.gpr[op.ra]), std::memory_order_relaxed);
+		g_boot_main_scan_count.fetch_add(1, std::memory_order_relaxed);
+	}
+#endif
 #ifdef __EMSCRIPTEN__
 	if (g_e7mon && op.ra == 1u && ppu.id == 0x1000000u) printf("[E7R1] @0x%x update r1->0x%x\n", static_cast<u32>(ppu.cia), static_cast<u32>(addr));
 #endif

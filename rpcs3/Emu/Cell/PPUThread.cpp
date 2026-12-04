@@ -66,6 +66,7 @@ extern std::atomic<u32> g_boot_main_ppu_opcode;
 extern std::atomic<u32> g_boot_main_ppu_lr;
 extern std::atomic<u32> g_boot_main_ppu_r3;
 extern std::atomic<u32> g_boot_main_ppu_r4;
+extern std::atomic<u32> g_boot_main_ppu_r5;
 extern std::atomic<u32> g_boot_main_ppu_r31;
 extern std::atomic<u32> g_boot_main_ppu_r11;
 extern std::atomic<u32> g_boot_main_ppu_r1;
@@ -2572,6 +2573,7 @@ void ppu_thread::exec_task()
 			g_boot_main_ppu_lr.store(static_cast<u32>(lr), std::memory_order_relaxed);
 			g_boot_main_ppu_r3.store(static_cast<u32>(gpr[3]), std::memory_order_relaxed);
 			g_boot_main_ppu_r4.store(static_cast<u32>(gpr[4]), std::memory_order_relaxed);
+			g_boot_main_ppu_r5.store(static_cast<u32>(gpr[5]), std::memory_order_relaxed);
 			g_boot_main_ppu_r31.store(static_cast<u32>(gpr[31]), std::memory_order_relaxed);
 			g_boot_main_ppu_r11.store(static_cast<u32>(gpr[11]), std::memory_order_relaxed);
 			g_boot_main_ppu_r1.store(static_cast<u32>(gpr[1]), std::memory_order_relaxed);

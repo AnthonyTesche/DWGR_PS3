@@ -36,6 +36,7 @@ extern std::atomic<std::uint32_t> g_boot_main_ppu_opcode;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_lr;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_r3;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_r4;
+extern std::atomic<std::uint32_t> g_boot_main_ppu_r5;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_r31;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_r11;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_r1;
@@ -56,6 +57,16 @@ extern std::atomic<std::uint32_t> g_boot_ppu_thread_r31[16];
 extern std::atomic<std::uint32_t> g_boot_wait_flag_addr;
 extern std::atomic<std::uint32_t> g_boot_wait_expected_addr;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_samples;
+extern std::atomic<std::uint32_t> g_boot_main_scan_count;
+extern std::atomic<std::uint32_t> g_boot_main_scan_r3;
+extern std::atomic<std::uint32_t> g_boot_main_branch_count;
+extern std::atomic<std::uint32_t> g_boot_main_branch_site;
+extern std::atomic<std::uint32_t> g_boot_main_branch_target;
+extern std::atomic<std::uint32_t> g_boot_heap0_first_pc;
+extern std::atomic<std::uint32_t> g_boot_heap0_first_addr;
+extern std::atomic<std::uint32_t> g_boot_heap0_first_tid;
+extern std::atomic<std::uint32_t> g_boot_heap0_first_value;
+extern std::atomic<std::uint32_t> g_boot_main_wasm_stack_free;
 extern std::atomic<std::uint32_t> g_boot_main_cmd_pushes;
 extern std::atomic<std::uint32_t> g_boot_main_cmd_lists;
 extern std::atomic<std::uint32_t> g_boot_main_cmd_reads;
@@ -403,14 +414,19 @@ namespace
 		const bool r3_readable = r3 < 0xfffffffdu && vm::check_addr(r3, vm::page_readable) && vm::check_addr(r3 + 2, vm::page_readable);
 		const u16 r3_first = r3_readable ? reinterpret_cast<be_t<u16>*>(vm::base(r3))->value() : 0;
 		const u16 r3_wait = r3_readable ? reinterpret_cast<be_t<u16>*>(vm::base(r3 + 2))->value() : 0;
-		std::size_t used = std::snprintf(state, sizeof(state), "samples=%u heap0=%08x vmBase=%08x CIA=0x%x op=0x%08x LR=0x%x r3=0x%x r3mem=%04x/%04x r4=0x%x r11=0x%x r31=0x%x mem=%08x/%08x/%08x [",
+		std::size_t used = std::snprintf(state, sizeof(state), "samples=%u scan=%u@%08x br=%u:%08x>%08x heap0=%08x first=%x:%x/%x/%x stackFree=%u vmBase=%08x CIA=0x%x op=0x%08x LR=0x%x r3=0x%x r3mem=%04x/%04x r4=0x%x r5=0x%x r11=0x%x r31=0x%x mem=%08x/%08x/%08x [",
 			g_boot_main_ppu_samples.load(std::memory_order_relaxed),
-			getWasmHeapWordZero(), static_cast<u32>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)),
+			g_boot_main_scan_count.load(std::memory_order_relaxed),
+			g_boot_main_scan_r3.load(std::memory_order_relaxed),
+			g_boot_main_branch_count.load(std::memory_order_relaxed),
+			g_boot_main_branch_site.load(std::memory_order_relaxed),
+			g_boot_main_branch_target.load(std::memory_order_relaxed),
+			getWasmHeapWordZero(), g_boot_heap0_first_pc.load(std::memory_order_relaxed), g_boot_heap0_first_addr.load(std::memory_order_relaxed), g_boot_heap0_first_tid.load(std::memory_order_relaxed), g_boot_heap0_first_value.load(std::memory_order_relaxed), g_boot_main_wasm_stack_free.load(std::memory_order_relaxed), static_cast<u32>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)),
 			cia,
 			g_boot_main_ppu_opcode.load(std::memory_order_relaxed),
 			g_boot_main_ppu_lr.load(std::memory_order_relaxed),
 			r3, r3_first, r3_wait,
-			g_boot_main_ppu_r4.load(std::memory_order_relaxed),
+			g_boot_main_ppu_r4.load(std::memory_order_relaxed), g_boot_main_ppu_r5.load(std::memory_order_relaxed),
 			g_boot_main_ppu_r11.load(std::memory_order_relaxed), r31,
 			vm::check_addr(r31, vm::page_readable) ? reinterpret_cast<be_t<u32>*>(vm::base(r31))->value() : 0,
 			vm::check_addr(r31 + 0x6c, vm::page_readable) ? reinterpret_cast<be_t<u32>*>(vm::base(r31 + 0x6c))->value() : 0,
