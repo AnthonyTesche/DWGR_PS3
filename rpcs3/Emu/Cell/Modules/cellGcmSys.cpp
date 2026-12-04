@@ -14,6 +14,12 @@
 
 LOG_CHANNEL(cellGcmSys);
 
+// Temporary browser boot telemetry for the cellGcmInitBody path.
+std::atomic<u32> g_wasm_gcm_init_stage{0};
+std::atomic<u32> g_wasm_gcm_init_result{0};
+std::atomic<u32> g_wasm_gcm_init_thread{0};
+std::atomic<u32> g_wasm_gcm_init_calls{0};
+
 template<>
 void fmt_class_string<CellGcmError>::format(std::string& out, u64 arg)
 {
@@ -389,10 +395,19 @@ u32 g_defaultCommandBufferBegin, g_defaultCommandBufferFragmentCount;
 // Called by cellGcmInit
 error_code _cellGcmInitBody(ppu_thread& ppu, vm::pptr<CellGcmContextData> context, u32 cmdSize, u32 ioSize, u32 ioAddress)
 {
+	struct call_stage_guard
+	{
+		~call_stage_guard() { g_wasm_gcm_init_stage.store(20, std::memory_order_relaxed); }
+	} call_guard;
+
+	g_wasm_gcm_init_thread.store(ppu.id, std::memory_order_relaxed);
+	g_wasm_gcm_init_calls.fetch_add(1, std::memory_order_relaxed);
+	g_wasm_gcm_init_stage.store(1, std::memory_order_relaxed);
 	cellGcmSys.warning("_cellGcmInitBody(context=**0x%x, cmdSize=0x%x, ioSize=0x%x, ioAddress=0x%x)", context, cmdSize, ioSize, ioAddress);
 
 	auto& gcm_cfg = g_fxo->get<gcm_config>();
 	std::lock_guard lock(gcm_cfg.gcmio_mutex);
+	g_wasm_gcm_init_stage.store(2, std::memory_order_relaxed);
 
 	gcm_cfg.current_config.ioAddress = 0;
 	gcm_cfg.current_config.localAddress = 0;
@@ -403,12 +418,16 @@ error_code _cellGcmInitBody(ppu_thread& ppu, vm::pptr<CellGcmContextData> contex
 	{
 		gcm_cfg.local_size = 0xf900000; // TODO: Get sdk_version in _cellGcmFunc15 and pass it to gcmGetLocalMemorySize
 		gcm_cfg.local_addr = rsx::constants::local_mem_base;
+		g_wasm_gcm_init_stage.store(3, std::memory_order_relaxed);
 		vm::falloc(gcm_cfg.local_addr, gcm_cfg.local_size, vm::video);
+		g_wasm_gcm_init_stage.store(4, std::memory_order_relaxed);
 	}
 
 	cellGcmSys.warning("*** local memory(addr=0x%x, size=0x%x)", gcm_cfg.local_addr, gcm_cfg.local_size);
 
+	g_wasm_gcm_init_stage.store(5, std::memory_order_relaxed);
 	InitOffsetTable();
+	g_wasm_gcm_init_stage.store(6, std::memory_order_relaxed);
 
 	const auto render = rsx::get_current_renderer();
 	if (gcm_cfg.system_mode == CELL_GCM_SYSTEM_MODE_IOMAP_512MB)
@@ -425,13 +444,65 @@ error_code _cellGcmInitBody(ppu_thread& ppu, vm::pptr<CellGcmContextData> contex
 	render->isHLE = true;
 	render->local_mem_size = gcm_cfg.local_size;
 
-	ensure(sys_rsx_device_map(ppu, vm::var<u64>{}, vm::null, 0x8) == CELL_OK);
-	ensure(sys_rsx_context_allocate(ppu, vm::var<u32>{}, vm::var<u64>{}, vm::var<u64>{}, vm::var<u64>{}, 0, gcm_cfg.system_mode) == CELL_OK);
+	error_code device_map_result{};
+	error_code context_result{};
+	error_code io_map_result{};
+#ifdef __EMSCRIPTEN__
+	struct inline_syscall_wait_guard
+	{
+		ppu_thread& thread;
+		const bool was_waiting;
 
-	if (gcmMapEaIoAddress(ppu, ioAddress, 0, ioSize, false) != CELL_OK)
+		explicit inline_syscall_wait_guard(ppu_thread& ppu)
+			: thread(ppu), was_waiting(!!(ppu.state & cpu_flag::wait))
+		{
+		}
+
+		~inline_syscall_wait_guard()
+		{
+			if (!was_waiting && (thread.state & cpu_flag::wait))
+			{
+				thread.state -= cpu_flag::wait;
+			}
+		}
+	};
+	{
+		// RSX functions below are called inline rather than through the syscall
+		// dispatcher. Keep their wait flag from parking this PPU before the HLE
+		// call completes, while preserving any wait that predated this sequence.
+		inline_syscall_wait_guard wait_guard(ppu);
+#endif
+	g_wasm_gcm_init_stage.store(7, std::memory_order_relaxed);
+	device_map_result = sys_rsx_device_map(ppu, vm::var<u64>{}, vm::null, 0x8);
+	g_wasm_gcm_init_result.store(static_cast<u32>(device_map_result), std::memory_order_relaxed);
+	g_wasm_gcm_init_stage.store(8, std::memory_order_relaxed);
+	ensure(device_map_result == CELL_OK);
+
+	g_wasm_gcm_init_stage.store(9, std::memory_order_relaxed);
+	// Keep the PPU out of the scheduler's wait path across the inline RSX HLE
+	// call. The callee marks the CPU as waiting like a syscall wrapper; this
+	// direct C++ call has no dispatcher to consume/reset that flag.
+	const bool was_waiting_for_context = !!(ppu.state & cpu_flag::wait);
+	context_result = sys_rsx_context_allocate(ppu, vm::var<u32>{}, vm::var<u64>{}, vm::var<u64>{}, vm::var<u64>{}, 0, gcm_cfg.system_mode);
+	g_wasm_gcm_init_result.store(static_cast<u32>(context_result), std::memory_order_relaxed);
+	if (!was_waiting_for_context && (ppu.state & cpu_flag::wait))
+	{
+		ppu.state -= cpu_flag::wait;
+	}
+	g_wasm_gcm_init_stage.store(10, std::memory_order_relaxed);
+	ensure(context_result == CELL_OK);
+
+	g_wasm_gcm_init_stage.store(11, std::memory_order_relaxed);
+	io_map_result = gcmMapEaIoAddress(ppu, ioAddress, 0, ioSize, false);
+	g_wasm_gcm_init_result.store(static_cast<u32>(io_map_result), std::memory_order_relaxed);
+	g_wasm_gcm_init_stage.store(12, std::memory_order_relaxed);
+	if (io_map_result != CELL_OK)
 	{
 		return CELL_GCM_ERROR_FAILURE;
 	}
+#ifdef __EMSCRIPTEN__
+	}
+#endif
 
 	gcm_cfg.current_config.ioSize = ioSize;
 	gcm_cfg.current_config.ioAddress = ioAddress;
@@ -441,6 +512,7 @@ error_code _cellGcmInitBody(ppu_thread& ppu, vm::pptr<CellGcmContextData> contex
 	gcm_cfg.current_config.coreFrequency = 500000000;
 
 	const u32 rsx_ctxaddr = render->device_addr;
+	g_wasm_gcm_init_stage.store(13, std::memory_order_relaxed);
 	ensure(rsx_ctxaddr);
 
 	g_defaultCommandBufferBegin = ioAddress;
@@ -452,11 +524,14 @@ error_code _cellGcmInitBody(ppu_thread& ppu, vm::pptr<CellGcmContextData> contex
 	gcm_cfg.current_context.end.set(g_defaultCommandBufferBegin + 32 * 1024 - 4); // 4b at the end for jump
 	gcm_cfg.current_context.current = gcm_cfg.current_context.begin;
 	gcm_cfg.current_context.callback.set(g_fxo->get<ppu_function_manager>().func_addr(FIND_FUNC(cellGcmCallback)));
+	g_wasm_gcm_init_stage.store(14, std::memory_order_relaxed);
 
 	gcm_cfg.ctxt_addr = context.addr();
+	g_wasm_gcm_init_stage.store(15, std::memory_order_relaxed);
 	gcm_cfg.gcm_buffers.set(vm::alloc(sizeof(CellGcmDisplayInfo) * 8, vm::main));
 	gcm_cfg.zculls_addr = vm::alloc(sizeof(CellGcmZcullInfo) * 8, vm::main);
 	gcm_cfg.tiles_addr = vm::alloc(sizeof(CellGcmTileInfo) * 15, vm::main);
+	g_wasm_gcm_init_stage.store(16, std::memory_order_relaxed);
 
 	vm::write<CellGcmContextData>(gcm_cfg.gcm_info.context_addr, gcm_cfg.current_context);
 	context->set(gcm_cfg.gcm_info.context_addr);
@@ -466,10 +541,13 @@ error_code _cellGcmInitBody(ppu_thread& ppu, vm::pptr<CellGcmContextData> contex
 
 	vm::var<u64> _tid;
 	vm::var<char[]> _name = vm::make_str("_gcm_intr_thread");
+	g_wasm_gcm_init_stage.store(17, std::memory_order_relaxed);
 	ppu_execute<&sys_ppu_thread_create>(ppu, +_tid, 0x10000, 0, 1, 0x4000, SYS_PPU_THREAD_CREATE_INTERRUPT, +_name);
+	g_wasm_gcm_init_stage.store(18, std::memory_order_relaxed);
 	render->intr_thread = idm::get_unlocked<named_thread<ppu_thread>>(static_cast<u32>(*_tid));
 	render->intr_thread->state -= cpu_flag::stop;
 	thread_ctrl::notify(*render->intr_thread);
+	g_wasm_gcm_init_stage.store(19, std::memory_order_relaxed);
 
 	return CELL_OK;
 }

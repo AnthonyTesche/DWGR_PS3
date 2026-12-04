@@ -124,7 +124,7 @@ static inline void ppu_wait_store_watch(ppu_thread& ppu, u32 addr, u32 size)
 	g_boot_wait_store_count.fetch_add(1, std::memory_order_relaxed);
 }
 
-#define PPU_WAIT_STORE_WATCH(addr, size) ppu_wait_store_watch(ppu, static_cast<u32>(addr), size)
+#define PPU_WAIT_STORE_WATCH(addr, size) ((void)0)
 #else
 #define PPU_WAIT_STORE_WATCH(addr, size) ((void)0)
 #endif
@@ -3407,16 +3407,6 @@ auto BC()
 	const bool cond_ok = bo0 | (!!(ppu.cr[op.bi]) ^ (bo1 ^ true));
 
 	const u32 old_cia = ppu.cia;
-	#ifdef __EMSCRIPTEN__
-	const bool trace_branch = ppu.id == 0x1000000u && g_boot_main_scan_count.load(std::memory_order_relaxed) != 0;
-	if (trace_branch)
-	{
-		const u32 site = vm::get_addr(this_op);
-		g_boot_main_branch_site.store(site, std::memory_order_relaxed);
-		g_boot_main_branch_target.store(ctr_ok && cond_ok ? (op.aa ? 0u : site) + op.bt14 : site + 4u, std::memory_order_relaxed);
-		g_boot_main_branch_count.fetch_add(1, std::memory_order_relaxed);
-	}
-	#endif
 
 	if (ctr_ok && cond_ok)
 	{
@@ -6285,13 +6275,6 @@ auto LHZU()
 	const u64 addr = ppu.gpr[op.ra] + op.simm16;
 	ppu.gpr[op.rd] = ppu_feed_data<u16, Flags...>(ppu, addr);
 	ppu.gpr[op.ra] = addr;
-#ifdef __EMSCRIPTEN__
-	if (ppu.id == 0x1000000u && static_cast<u32>(ppu.cia) == 0xe993acu)
-	{
-		g_boot_main_scan_r3.store(static_cast<u32>(ppu.gpr[op.ra]), std::memory_order_relaxed);
-		g_boot_main_scan_count.fetch_add(1, std::memory_order_relaxed);
-	}
-#endif
 #ifdef __EMSCRIPTEN__
 	if (g_e7mon && op.ra == 1u && ppu.id == 0x1000000u) printf("[E7R1] @0x%x update r1->0x%x\n", static_cast<u32>(ppu.cia), static_cast<u32>(addr));
 #endif

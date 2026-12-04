@@ -2246,7 +2246,8 @@ void ppu_thread::cpu_task()
 		{
 		case ppu_cmd::opcode:
 		{
-			cmd_pop(), g_fxo->get<ppu_interpreter_rt>().decode(arg)(*this, {arg}, vm::_ptr<u32>(cia - 4), &ppu_ret);
+			be_t<u32>* const this_op = cia >= 4 ? vm::_ptr<u32>(cia - 4) : nullptr;
+			cmd_pop(), g_fxo->get<ppu_interpreter_rt>().decode(arg)(*this, {arg}, this_op, &ppu_ret);
 			break;
 		}
 		case ppu_cmd::set_gpr:
@@ -2314,7 +2315,10 @@ void ppu_thread::cpu_task()
 		case ppu_cmd::ptr_call:
 		{
 			const ppu_intrp_func_t func = cmd_get(1).as<ppu_intrp_func_t>();
-			cmd_pop(1), func(*this, {}, vm::_ptr<u32>(cia - 4), &ppu_ret);
+			be_t<u32>* const this_op = cia >= 4 ? vm::_ptr<u32>(cia - 4) : nullptr;
+			cmd_pop(1);
+			if (check_state()) return;
+			func(*this, {}, this_op, &ppu_ret);
 			break;
 		}
 		case ppu_cmd::cia_call:
@@ -4840,39 +4844,6 @@ if (cia == 0x1a57acu) [[unlikely]]
 		}
 #endif
 		fn->fn(*this, {*op}, op, state ? &ppu_ret : fn + 1);
-#if defined(__EMSCRIPTEN__)
-		// Identify the first PPU dispatch after the Emscripten address-zero
-		// cookie is overwritten. This is temporary boot instrumentation.
-		static thread_local u32 s_heap0_probe = 0;
-		static thread_local bool s_heap0_reported = false;
-		const u32 probe = ++s_heap0_probe;
-		if (!s_heap0_reported && (probe <= 4096 || (probe & 0xfffu) == 0))
-		{
-			const u32 heap0 = getWasmHeapWordZero();
-			if (heap0 != 0x63736d65u)
-			{
-				s_heap0_reported = true;
-				const u32 prev_op = cia >= 4 ? reinterpret_cast<be_t<u32>*>(mem_ + cia - 4)->value() : 0;
-				u32 expected = 0;
-				if (g_boot_heap0_dispatch_cia.compare_exchange_strong(expected, cia, std::memory_order_relaxed))
-				{
-					g_boot_heap0_dispatch_ppc.store(ppu_wasm_last_guest_pc(), std::memory_order_relaxed);
-					g_boot_heap0_dispatch_prev.store(prev_op, std::memory_order_relaxed);
-					g_boot_heap0_dispatch_block.store(op->value(), std::memory_order_relaxed);
-					g_boot_heap0_dispatch_tid.store(id, std::memory_order_relaxed);
-					g_boot_heap0_dispatch_number.store(probe, std::memory_order_relaxed);
-					g_boot_heap0_dispatch_r1.store(static_cast<u32>(gpr[1]), std::memory_order_relaxed);
-					g_boot_heap0_dispatch_r2.store(static_cast<u32>(gpr[2]), std::memory_order_relaxed);
-					g_boot_heap0_dispatch_r5.store(static_cast<u32>(gpr[5]), std::memory_order_relaxed);
-					g_boot_heap0_dispatch_r7.store(static_cast<u32>(gpr[7]), std::memory_order_relaxed);
-				}
-				printf("[WASM-HEAP0-CHANGE] tid=0x%x dispatch=%u cia=0x%x last_ppc=0x%x prev=0x%08x block=0x%08x lr=0x%llx r1=0x%x r2=0x%x r5=0x%llx r7=0x%llx heap0=0x%08x\n",
-					id, probe, cia, ppu_wasm_last_guest_pc(), prev_op, op->value(), static_cast<unsigned long long>(lr), static_cast<u32>(gpr[1]), static_cast<u32>(gpr[2]),
-					static_cast<unsigned long long>(gpr[5]), static_cast<unsigned long long>(gpr[7]), heap0);
-				ppu_wasm_dump_store_history();
-			}
-		}
-#endif
 	}
 }
 

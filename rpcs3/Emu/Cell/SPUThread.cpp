@@ -7100,11 +7100,22 @@ void spu_thread::halt()
 
 		int_ctrl[2].set(SPU_INT2_STAT_SPU_HALT_OR_STEP_INT);
 
-		spu_runtime::g_escape(this);
+		if (spu_runtime::g_escape)
+		{
+			spu_runtime::g_escape(this);
+		}
+		return;
 	}
 
 	spu_log.fatal("Halt");
-	spu_runtime::g_escape(this);
+	if (spu_runtime::g_escape)
+	{
+		spu_runtime::g_escape(this);
+	}
+	else
+	{
+		state += cpu_flag::stop + cpu_flag::wait;
+	}
 }
 
 void spu_thread::fast_call(u32 ls_addr)

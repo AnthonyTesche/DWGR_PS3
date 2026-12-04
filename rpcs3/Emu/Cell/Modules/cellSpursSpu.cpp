@@ -902,6 +902,10 @@ void spursSysServiceIdleHandler(spu_thread& spu, SpursKernelContext* ctxt)
 		// If all SPUs are idling and the exit_if_no_work flag is set then the SPU thread group must exit. Otherwise wait for external events.
 		if (spuIdling && shouldExit == false && foundReadyWorkload == false)
 		{
+			if (spu.state && spu.check_state())
+			{
+				return;
+			}
 			// The system service blocks by making a reservation and waiting on the lock line reservation lost event.
 			thread_ctrl::wait_for(1000);
 			continue;
@@ -1469,7 +1473,9 @@ s32 spursTasksetProcessRequest(spu_thread& spu, s32 request, u32* taskId, u32* i
 	s32 numNewlyReadyTasks = 0;
 
 	//vm::reservation_op(vm::cast(ctxt->taskset.addr()), 128, [&]()
+	static std::mutex s_taskset_mutex;
 	{
+		std::lock_guard taskset_lock(s_taskset_mutex);
 		auto taskset = ctxt->taskset;
 		v128 waiting = vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::waiting));
 		v128 running = vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::running));

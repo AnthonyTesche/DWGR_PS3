@@ -383,7 +383,7 @@ void CRpcs3VmJs::CreateVM()
 	callbacks.check_microphone_permissions = []() {};
 	callbacks.make_video_source = []() { return std::unique_ptr<video_source>(); };
 	callbacks.enable_gamemode = [](bool) {};
-	callbacks.get_database_config = [](const std::string&) { return std::string(); };
+	callbacks.get_database_config = [](const std::string&) { return std::string("Core:\n  PPU Threads: 8\n"); };
 
 	Emu.SetCallbacks(std::move(callbacks));
 

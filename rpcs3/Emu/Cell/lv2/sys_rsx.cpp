@@ -15,6 +15,13 @@
 
 LOG_CHANNEL(sys_rsx);
 
+// Temporary browser boot telemetry for RSX context setup.
+std::atomic<u32> g_wasm_rsx_context_stage{0};
+std::atomic<u32> g_wasm_rsx_context_result{0};
+std::atomic<u32> g_wasm_rsx_context_addr{0};
+std::atomic<u32> g_wasm_rsx_context_thread{0};
+std::atomic<u32> g_wasm_rsx_context_calls{0};
+
 // Unknown error code returned by sys_rsx_context_attribute
 enum sys_rsx_error : s32
 {
@@ -286,6 +293,11 @@ error_code sys_rsx_memory_free(cpu_thread& cpu, u32 mem_handle)
  */
 error_code sys_rsx_context_allocate(cpu_thread& cpu, vm::ptr<u32> context_id, vm::ptr<u64> lpar_dma_control, vm::ptr<u64> lpar_driver_info, vm::ptr<u64> lpar_reports, u64 mem_ctx, u64 system_mode)
 {
+	g_wasm_rsx_context_thread.store(cpu.id, std::memory_order_relaxed);
+	g_wasm_rsx_context_calls.fetch_add(1, std::memory_order_relaxed);
+	g_wasm_rsx_context_stage.store(1, std::memory_order_relaxed);
+	g_wasm_rsx_context_result.store(0, std::memory_order_relaxed);
+	g_wasm_rsx_context_addr.store(0, std::memory_order_relaxed);
 	cpu.state += cpu_flag::wait;
 
 	sys_rsx.warning("sys_rsx_context_allocate(context_id=*0x%x, lpar_dma_control=*0x%x, lpar_driver_info=*0x%x, lpar_reports=*0x%x, mem_ctx=0x%llx, system_mode=0x%llx)",
@@ -293,12 +305,17 @@ error_code sys_rsx_context_allocate(cpu_thread& cpu, vm::ptr<u32> context_id, vm
 
 	if (!vm::check_addr(rsx::constants::local_mem_base))
 	{
+		g_wasm_rsx_context_stage.store(2, std::memory_order_relaxed);
+		g_wasm_rsx_context_result.store(CELL_EINVAL, std::memory_order_relaxed);
 		return CELL_EINVAL;
 	}
+	g_wasm_rsx_context_stage.store(2, std::memory_order_relaxed);
 
 	const auto render = rsx::get_current_renderer();
 
-	std::lock_guard lock(render->sys_rsx_mtx);
+	g_wasm_rsx_context_stage.store(3, std::memory_order_relaxed);
+	std::unique_lock lock(render->sys_rsx_mtx);
+	g_wasm_rsx_context_stage.store(4, std::memory_order_relaxed);
 
 	if (render->dma_address)
 	{
@@ -311,14 +328,21 @@ error_code sys_rsx_context_allocate(cpu_thread& cpu, vm::ptr<u32> context_id, vm
 	// + device), but reserving the native 256 MiB can't fit the fragmented space under
 	// the 1.5 GiB cap (ENOMEM). Reserve 16 MiB; with 1 MiB defer-align it slots into the
 	// gap between the user-memory regions, below local_mem_base (iomap invariant holds).
+	g_wasm_rsx_context_stage.store(5, std::memory_order_relaxed);
 	const auto area = vm::reserve_map(vm::rsx_context, 0, 0x1000000, 0x403);
 #else
+	g_wasm_rsx_context_stage.store(5, std::memory_order_relaxed);
 	const auto area = vm::reserve_map(vm::rsx_context, 0, 0x10000000, 0x403);
 #endif
+	g_wasm_rsx_context_stage.store(6, std::memory_order_relaxed);
+	g_wasm_rsx_context_stage.store(7, std::memory_order_relaxed);
 	const u32 dma_address = area ? area->alloc(0x300000) : 0;
+	g_wasm_rsx_context_addr.store(dma_address, std::memory_order_relaxed);
+	g_wasm_rsx_context_stage.store(8, std::memory_order_relaxed);
 
 	if (!dma_address)
 	{
+		g_wasm_rsx_context_result.store(CELL_ENOMEM, std::memory_order_relaxed);
 		return CELL_ENOMEM;
 	}
 
@@ -382,17 +406,50 @@ error_code sys_rsx_context_allocate(cpu_thread& cpu, vm::ptr<u32> context_id, vm
 	attr->type = SYS_PPU_QUEUE;
 	attr->name_u64 = 0;
 
-	sys_event_port_create(cpu, vm::get_addr(&driverInfo.handler_queue), SYS_EVENT_PORT_LOCAL, 0);
-	render->rsx_event_port = driverInfo.handler_queue;
-	sys_event_queue_create(cpu, vm::get_addr(&driverInfo.handler_queue), attr, 0, 0x20);
-	sys_event_port_connect_local(cpu, render->rsx_event_port, driverInfo.handler_queue);
+	g_wasm_rsx_context_stage.store(9, std::memory_order_relaxed);
+	// These are synchronous internal setup calls. The syscall wrappers invoke
+	// cpu.check_state(), which parks the PPU when reached inline from cellGcmInit.
+	const u32 event_port = idm::make<lv2_obj, lv2_event_port>(SYS_EVENT_PORT_LOCAL, 0);
+	g_wasm_rsx_context_stage.store(91, std::memory_order_relaxed);
+	if (!event_port)
+	{
+		return CELL_EAGAIN;
+	}
+	driverInfo.handler_queue = event_port;
+	render->rsx_event_port = event_port;
+	const u32 event_queue = idm::make<lv2_obj, lv2_event_queue>(SYS_SYNC_PRIORITY, SYS_PPU_QUEUE, 0x20, 0, 0);
+	g_wasm_rsx_context_stage.store(92, std::memory_order_relaxed);
+	if (!event_queue)
+	{
+		return CELL_EAGAIN;
+	}
+	driverInfo.handler_queue = event_queue;
+	{
+		std::lock_guard event_lock(id_manager::g_mutex);
+		const auto port = idm::check_unlocked<lv2_obj, lv2_event_port>(event_port);
+		auto queue = idm::get_unlocked<lv2_obj, lv2_event_queue>(event_queue);
+		if (!port || !queue)
+		{
+			return CELL_ESRCH;
+		}
+		port->queue = std::move(queue);
+	}
+	g_wasm_rsx_context_stage.store(93, std::memory_order_relaxed);
 
 	render->display_buffers_count = 0;
 	render->current_display_buffer = 0;
 	render->label_addr = vm::cast(*lpar_reports);
+	g_wasm_rsx_context_stage.store(94, std::memory_order_relaxed);
+	g_wasm_rsx_context_stage.store(10, std::memory_order_relaxed);
 	render->init(dma_address);
+	g_wasm_rsx_context_stage.store(11, std::memory_order_relaxed);
 
 	*context_id = 0x55555555;
+	g_wasm_rsx_context_result.store(CELL_OK, std::memory_order_relaxed);
+	g_wasm_rsx_context_stage.store(12, std::memory_order_relaxed);
+	lock.unlock();
+	g_wasm_rsx_context_stage.store(13, std::memory_order_relaxed);
+	g_wasm_rsx_context_stage.store(14, std::memory_order_relaxed);
 
 	return CELL_OK;
 }
