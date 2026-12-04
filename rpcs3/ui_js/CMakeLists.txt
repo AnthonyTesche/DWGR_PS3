@@ -178,7 +178,7 @@ if(ENABLE_WEBGPU)
     # webgpu/webgpu_cpp.h, not just the link-time runtime.
     target_compile_options(Rpcs3 PRIVATE "--use-port=emdawnwebgpu")
     target_link_options(Rpcs3 PRIVATE "-sEXPORTED_FUNCTIONS=['_main','_initVm','_initVmWebGPU','_recreateWebGPUDevice']")
-    target_link_options(Rpcs3 PRIVATE "-sEXPORTED_RUNTIME_METHODS=['ccall','FS','HEAP8','HEAPU8','HEAP32','HEAPF32','wasmMemory','WebGPU','PThread','print','printErr','out','err']")
+    target_link_options(Rpcs3 PRIVATE "-sEXPORTED_RUNTIME_METHODS=['ccall','FS','HEAP8','HEAPU8','HEAP32','HEAPF32','wasmMemory','WebGPU','PThread','print','printErr','out','err','stackTrace']")
 else()
     target_link_options(Rpcs3 PRIVATE "-sEXPORTED_FUNCTIONS=['_main','_initVm']")
     target_link_options(Rpcs3 PRIVATE "-sEXPORTED_RUNTIME_METHODS=['ccall','FS','HEAP8','HEAPU8','HEAP32','HEAPF32','wasmMemory']")

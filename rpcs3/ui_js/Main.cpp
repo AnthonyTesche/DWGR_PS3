@@ -273,7 +273,7 @@ EM_JS(int, canCanvasBeAccessed, (emscripten::EM_VAL canvas_val), {
 });
 
 EM_JS(std::uint32_t, getWasmHeapWordZero, (), {
-	return HEAPU32[0] >>> 0;
+	return new DataView(HEAPU8.buffer).getUint32(0, true) >>> 0;
 });
 
 extern "C" void initVmWebGPU(emscripten::val device, emscripten::val adapter, emscripten::val canvas, std::string backend)
