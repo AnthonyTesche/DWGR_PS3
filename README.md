@@ -77,11 +77,13 @@ The dev server sets the required `Cross-Origin-Opener-Policy: same-origin` and `
 npm run build
 ```
 
-The output **must** be served with the same COOP/COEP headers. A minimal static server that sets them is included:
+The output **must** be served with the same COOP/COEP headers. A local range server is included for test ISOs and the private PS3 firmware. Run it from the folder containing the ISO; it serves only the explicitly named firmware endpoint outside that media directory:
 
 ```bash
-python3 server.py 8000
+python3 server.py 8008 --directory /path/to/local/isos --firmware /path/to/PS3UPDAT.PUP
 ```
+
+The browser fetches `/_firmware/PS3UPDAT.PUP` automatically from `localhost:8008` and installs it before starting a fixed-ROM boot. The firmware stays outside the web root and should remain untracked. The server binds to loopback and grants CORS only to the local app ports 3030 and 3032.
 
 ## Building the native emulator
 

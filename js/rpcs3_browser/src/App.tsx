@@ -391,7 +391,6 @@ function App() {
   // default in Games.ts (TERRARIA). The ROM filename comes from the game's
   // `rom` field, so ?game=terraria fetches FIXED_ROM_BASE + '/terraria.iso'.
   const loadFixedRom = urlParams.get('loadFixedRom') === 'true';
-  const waitForFirmware = urlParams.get('waitFirmware') === 'true';
   const fixedGameKey = urlParams.get('game');
 
   const [bootHidden, setBootHidden] = useState(false);
@@ -408,13 +407,18 @@ function App() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Once the WASM is initialized, fire the fixed-ROM fetch+boot exactly
-  // once. Guarded by `fixedRomTriggered` because state.value transitions
-  // unknown → initialized → loaded and we only want to act on the first
-  // edge into 'initialized'.
+  // Install the local server's fixed firmware as soon as WASM is initialized.
+  const firmwareTriggered = useRef(false);
+  useEffect(() => {
+    if (state.value !== 'initialized' || firmwareTriggered.current) return;
+    firmwareTriggered.current = true;
+    dispatch(installFirmware());
+  }, [state.value, dispatch]);
+
+  // Once firmware is installed, fetch and boot the fixed ROM exactly once.
   useEffect(() => {
     if (!loadFixedRom) return;
-    if (waitForFirmware ? state.value !== 'firmware installed' : state.value !== 'initialized') return;
+    if (state.value !== 'firmware installed') return;
     if (fixedRomTriggered) return;
     setFixedRomTriggered(true);
 
@@ -439,7 +443,7 @@ function App() {
         console.error('[App] loadFixedRom fetch threw:', e);
       }
     })();
-  }, [state.value, loadFixedRom, waitForFirmware, fixedRomTriggered, fixedGameKey, dispatch]);
+  }, [state.value, loadFixedRom, fixedRomTriggered, fixedGameKey, dispatch]);
 
   const onPickFile = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -447,12 +451,6 @@ function App() {
       dispatch(bootFile(file));
       setBootHidden(true);
     }
-  };
-
-  const onPickFirmware = (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) dispatch(installFirmware(file));
-    e.target.value = '';
   };
 
   const onBootXmb = () => {
@@ -477,15 +475,8 @@ function App() {
       {showPanel && (
         <div className="boot-panel">
           <h2>RPCS3 — WebGPU PS3 emulator (POC)</h2>
-          <div style={{ marginBottom: 12, opacity: 0.75, fontSize: 13 }}>
-            Status: {state.value}
-          </div>
-          <div style={{ marginBottom: 12 }}>
-            <label>
-              Install PS3 firmware (.PUP):{' '}
-              <input type="file" accept=".pup" onChange={onPickFirmware} disabled={state.value !== 'initialized' && state.value !== 'firmware installed'} />
-            </label>
-          </div>
+          <div style={{ marginBottom: 12, opacity: 0.75, fontSize: 13 }}>Status: {state.value}</div>
+          <div style={{ marginBottom: 12, opacity: 0.75, fontSize: 13 }}>Firmware local: PS3UPDAT.PUP (servidor em localhost:8008)</div>
           <div>
             <input
               type="file"
@@ -503,7 +494,7 @@ function App() {
             URL params: ?ram=512|1024|2048|dyna · ?webgpu=false · ?hd=false
             · ?renderRes=N · ?showFPS=false · ?mute=true
             · ?loadFixedRom=true&amp;game=&lt;key&gt; (fetches from {FIXED_ROM_BASE})
-            · ?waitFirmware=true (install firmware before auto-boot)
+            · Firmware PS3UPDAT.PUP carregado de localhost:8008
           </div>
         </div>
       )}

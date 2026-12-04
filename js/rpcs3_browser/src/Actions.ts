@@ -91,27 +91,37 @@ export const bootRemoteDisc = createAsyncThunk<void, RemoteDisc>('bootRemoteDisc
     }
 );
 
-export const installFirmware = createAsyncThunk<void, File>('installFirmware',
-    async (file, thunkAPI) => {
-        if (!file.name.toLowerCase().endsWith('.pup')) {
-            return thunkAPI.rejectWithValue('Selecione PS3UPDAT.PUP');
-        }
-        if (file.size < 48) return thunkAPI.rejectWithValue('Arquivo PUP vazio ou inválido');
-
+export const installFirmware = createAsyncThunk<void, void>('installFirmware',
+    async () => {
+        const firmwareUrl = 'http://localhost:8008/_firmware/PS3UPDAT.PUP';
+        const response = await fetch(firmwareUrl);
+        if (!response.ok) throw new Error(`Servidor local não encontrou PS3UPDAT.PUP (HTTP ${response.status}).`);
+        const length = Number(response.headers.get('content-length'));
+        if (!Number.isSafeInteger(length) || length < 48) throw new Error('PS3UPDAT.PUP inválido ou sem Content-Length.');
         const path = '/work/PS3UPDAT.PUP';
         const fs = Rpcs3Module.FS;
         const stream = fs.open(path, 'w+');
         try {
             const chunkSize = 8 * 1024 * 1024;
-            for (let offset = 0; offset < file.size; offset += chunkSize) {
-                const chunk = new Uint8Array(await file.slice(offset, offset + chunkSize).arrayBuffer());
-                fs.write(stream, chunk, 0, chunk.length, offset);
+            const reader = response.body?.getReader();
+            if (!reader) throw new Error('O navegador não oferece leitura em fluxo do firmware.');
+            let offset = 0;
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (!value) continue;
+                for (let pos = 0; pos < value.length; pos += chunkSize) {
+                    const chunk = value.subarray(pos, Math.min(pos + chunkSize, value.length));
+                    fs.write(stream, chunk, 0, chunk.length, offset);
+                    offset += chunk.length;
+                }
             }
+            if (offset !== length) throw new Error(`Firmware incompleto: ${offset}/${length} bytes.`);
         } finally {
             fs.close(stream);
         }
 
-        console.log(`[firmware] invoking native installer for MEMFS PUP (${file.size} bytes)`);
+        console.log(`[firmware] installing server PUP into MEMFS (${length} bytes)`);
         Rpcs3Module.installFirmware(path);
         await new Promise<void>((resolve, reject) => {
             const started = Date.now();
