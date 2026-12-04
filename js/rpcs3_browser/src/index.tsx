@@ -73,9 +73,13 @@ const WASM_RUNTIME_ERROR_PATTERNS = [
   'operation does not support unaligned accesses',
   'Aborted(native code called abort())',
 ];
+const exposeWasmRuntimeError = (message: string) => {
+  (window as any).__rpcs3RuntimeError = message.slice(0, 500);
+};
 window.addEventListener('error', (ev) => {
   const msg = ev?.error?.message || ev?.message || '';
   if (WASM_RUNTIME_ERROR_PATTERNS.some(p => msg.includes(p))) {
+    exposeWasmRuntimeError(msg);
     ev.preventDefault();
     ev.stopImmediatePropagation();
     // Log stack to see which wasm function (with --profiling-funcs)
@@ -85,6 +89,11 @@ window.addEventListener('error', (ev) => {
     return true;
   }
   return undefined;
+}, true);
+window.addEventListener('unhandledrejection', (ev) => {
+  const reason: any = ev.reason;
+  const msg = typeof reason === 'string' ? reason : reason?.message || String(reason);
+  if (WASM_RUNTIME_ERROR_PATTERNS.some(p => msg.includes(p))) exposeWasmRuntimeError(msg);
 }, true);
 window.addEventListener('unhandledrejection', (ev) => {
   const msg = ev?.reason?.message || String(ev?.reason || '');

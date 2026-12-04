@@ -9,6 +9,7 @@ export default class DiscImageDevice {
     lastRead: string;
     worker: Worker | null;
     status: string;
+    heap0Warning: string;
 
     constructor(module: any) {
         this.module = module;
@@ -18,6 +19,7 @@ export default class DiscImageDevice {
         this.lastRead = '';
         this.worker = null;
         this.status = 'idle';
+        this.heap0Warning = '';
     }
 
     getFileSize() {
@@ -25,7 +27,7 @@ export default class DiscImageDevice {
         return this.fileSize;
     }
 
-    getStatus() { return this.status; }
+    getStatus() { return this.heap0Warning || this.status; }
 
     setFile(file: File): Promise<void> {
         this.worker?.terminate();
@@ -95,8 +97,8 @@ export default class DiscImageDevice {
                         const heap0Before = new Uint32Array(targetBuffer, 0, 1)[0] >>> 0;
                         new Uint8Array(targetBuffer, dst, data.byteLength).set(new Uint8Array(data));
                         const heap0After = new Uint32Array(targetBuffer, 0, 1)[0] >>> 0;
-                        if (dst < 16 || heap0Before !== heap0After) {
-                            self.postMessage({ type: 'heap0-watch', dst, size: data.byteLength, before: heap0Before, after: heap0After });
+                        if (dst < 16 || heap0Before !== 0x63736d65 || heap0Before !== heap0After) {
+                            self.postMessage({ type: 'heap0-watch', dst, size: data.byteLength, before: heap0Before, after: heap0After, offset });
                         }
                         bytesRead = data.byteLength;
                     } catch (error) {
@@ -141,6 +143,7 @@ export default class DiscImageDevice {
                     this.status = `read error at 0x${data.offset.toString(16)}: ${data.message}`;
                     console.error(`[DiscImageDevice] read failed at ${data.offset}: ${data.message}`);
                 } else if (data.type === 'heap0-watch') {
+                    this.heap0Warning = `heap0 ${data.before.toString(16)}→${data.after.toString(16)} read @0x${data.offset.toString(16)} dst=0x${data.dst.toString(16)}`;
                     console.error(`[DiscImageDevice] suspicious destination dst=0x${data.dst.toString(16)} bytes=${data.size} heap0=0x${data.before.toString(16)}->0x${data.after.toString(16)}`);
                 } else if (data.type === 'read') {
                     this.readCount++;

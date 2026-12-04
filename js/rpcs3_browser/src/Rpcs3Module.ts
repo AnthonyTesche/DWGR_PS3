@@ -65,6 +65,7 @@ let module_overrides: { [k: string]: any } = {
     },
     mainScriptUrlOrBlob: "",
     onAbort: (reason: any) => {
+        (window as any).__rpcs3RuntimeError = `WASM runtime aborted: ${String(reason).slice(0, 500)}`;
         console.error('[Rpcs3Module] WASM runtime aborted:', reason);
     },
     printErr: printErrFiltered,

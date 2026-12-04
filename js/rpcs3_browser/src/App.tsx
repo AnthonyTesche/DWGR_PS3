@@ -219,16 +219,20 @@ function LoadingGauge() {
   const bootState = useAppSelector((s) => s.rpcs3.value);
   const [nativeProgress, setNativeProgress] = useState(0);
   const [nativeDetail, setNativeDetail] = useState('');
+  const [runtimeError, setRuntimeError] = useState('');
   const [elapsed, setElapsed] = useState(0);
   const [lastProgressAt, setLastProgressAt] = useState<number>(Date.now());
   const lastProgressRef = useRef(0);
   const [done, setDone] = useState(false);
   const [unmount, setUnmount] = useState(false);
   const startRef = useRef<number>(Date.now());
-  const error = bootState.startsWith('loading failed:') ? bootState.slice('loading failed:'.length).trim() : '';
+  const bootError = bootState.startsWith('loading failed:') ? bootState.slice('loading failed:'.length).trim() : '';
+  const error = bootError || runtimeError;
 
   useEffect(() => {
     const poll = () => {
+      const fatalRuntimeError = (window as any).__rpcs3RuntimeError || '';
+      if (fatalRuntimeError) setRuntimeError(String(fatalRuntimeError));
       try {
         if (Rpcs3Module && typeof Rpcs3Module.getBootProgress === 'function') {
           const next = Rpcs3Module.getBootProgress();
@@ -334,7 +338,7 @@ function LoadingGauge() {
           <div className="loading-gauge__elapsed">{error ? 'Verifique o log para mais detalhes' : `Tempo decorrido ${timeLabel}`}</div>
         </div>
       </div>
-      {error ? <div className="loading-gauge__error">{error}</div> : <>
+      {error ? <><div className="loading-gauge__error">{error}</div>{nativeDetail && <div className="loading-gauge__native" aria-live="polite">{nativeDetail}</div>}</> : <>
         <div className="loading-gauge__stages">
           {BOOT_STAGES.map((stage, index) => {
             const complete = done || index < activeStage;
