@@ -11,22 +11,6 @@
 #endif
 
 // WebGPU-backed RSX (PS3 GPU) graphics handler for the browser build.
-//
-// In native rpcs3, the RSX backend is selected at runtime — see
-// VKGSRender.cpp / GLGSRender.cpp under Emu/RSX/{VK,GL}. The WebGPU
-// equivalent does roughly what VKGSRender does, but routes everything
-// through wgpu::* instead of vk::*:
-//
-//   - command_buffer  → wgpu::CommandEncoder
-//   - render_pass     → wgpu::RenderPassEncoder
-//   - pipeline        → wgpu::RenderPipeline (WGSL-compiled fragment
-//                       and vertex shaders translated from RSX FP/VP)
-//   - texture         → wgpu::Texture
-//   - vertex/index    → wgpu::Buffer (USAGE_VERTEX | USAGE_INDEX)
-//   - VRAM uploads    → device.queue.writeBuffer / writeTexture
-//
-// The translator that lowers RSX shader programs (NV47-derived) to WGSL is
-// the largest single chunk of work; this header just declares the surface.
 class CGSH_WebGPUJs
 {
 public:
@@ -45,68 +29,87 @@ public:
 	void ConfigureSurface();
 
 	// Render one frame. Called from the Emscripten main loop in Main.cpp
-	// at the browser's `requestAnimationFrame` rate. In the full integration
-	// build this drives the RSX-derived render passes; here it draws an
-	// animated clear color so the user can see WebGPU is actually wired up
-	// to the canvas. Returns `true` if a frame was presented.
+	// at the browser's `requestAnimationFrame` rate. Returns `true` if a frame was presented.
 	bool Render();
 
-	// Whether a boot has been requested and the renderer should start
-	// producing real frames (animated clear color rather than the
-	// "splash" color shown during initialization).
 	void SetBooted(bool booted) { m_booted = booted; }
 
 private:
 #ifdef HAS_WEBGPU
+	struct SurfaceTarget
+	{
+		wgpu::Texture     colorTex;
+		wgpu::Texture     depthTex;
+		wgpu::TextureView colorView;
+		wgpu::TextureView depthView;
+		uint32_t          width = 0;
+		uint32_t          height = 0;
+	};
+
+	struct TexGpuEntry
+	{
+		wgpu::Texture     tex;
+		wgpu::TextureView view;
+	};
+
+	struct FpGpuEntry
+	{
+		wgpu::Buffer buf;
+		uint32_t     inst_count = 0; // number of vec4<u32> instruction slots
+	};
+
+	void InitRsxPipelineResources();
+	wgpu::RenderPipeline GetOrCreateRsxPipeline(const WgpuDrawCmd& cmd);
+	SurfaceTarget* GetOrCreateSurface(uint32_t addr, uint32_t w, uint32_t h);
+
 	wgpu::Device m_device;
 	wgpu::Queue m_queue;
 	wgpu::Instance m_instance;
 	wgpu::Surface m_surface;
-	// Lazily-created texture holding the most recent PS3 front buffer,
-	// uploaded from guest VRAM and copied to the swapchain each frame.
+
+	// Legacy VRAM front-buffer fallback texture
 	wgpu::Texture m_fbTexture;
 	uint32_t m_fbTexW = 0;
 	uint32_t m_fbTexH = 0;
-	uint64_t m_lastFlip = 0;          // last g_webgpu_flip_count we uploaded
-	uint64_t m_lastDrawnFlip = ~0ull; // last flip count we actually presented (idle throttle)
-	std::vector<uint32_t> m_fbStaging; // CPU scratch for the ARGB→BGRA swizzle
-	// Phase-0 spike (2026-06-03): present the front buffer via a REAL WGSL render
-	// pipeline (textured fullscreen triangle sampling m_fbTexture) instead of a raw
-	// CopyTextureToTexture. This validates the full WebGPU graphics path —
-	// ShaderModule(WGSL) → RenderPipeline → BindGroup(sampler+texture) → RenderPass —
-	// in our emscripten/Dawn build, which is the foundation for porting RPCS3's real
-	// Vulkan RSX renderer (VKGSRender) to WebGPU. Created lazily, then reused.
+	uint64_t m_lastFlip = 0;
+	uint64_t m_lastDrawnFlip = ~0ull;
+	std::vector<uint32_t> m_fbStaging;
+
+	// Blit pipeline for presenting RTT / front-buffer to swapchain
 	wgpu::RenderPipeline  m_blitPipeline;
 	wgpu::Sampler         m_blitSampler;
 	wgpu::BindGroupLayout m_blitBGL;
-	// Option-B step 1 (2026-06-04): positioned textured-quad pipeline — vertex buffer (pos.xy, uv.xy)
-	// + alpha blending. This is the real-geometry foundation: real RSX draws will feed per-vertex
-	// positions/UVs here. Validated now with a synthetic positioned+blended quad (no real scene
-	// geometry exists until the game-logic gate lands — see PLAN §M2c reality check).
 	wgpu::RenderPipeline  m_geomPipeline;
 	wgpu::Buffer          m_geomVbuf;
-	// Real RSX record/replay WebGPU pipelines (index: (blend ? 2 : 0) | (depth ? 1 : 0))
-	wgpu::RenderPipeline  m_rsxPipelines[4];
-	wgpu::BindGroupLayout m_rsxTexBGL;
+
+	// Real RSX->WebGPU WGSL Fragment Program Interpreter pipeline resources
+	wgpu::ShaderModule    m_rsxShaderMod;
+	wgpu::BindGroupLayout m_rsxBGL;
+	wgpu::PipelineLayout  m_rsxPipelineLayout;
 	wgpu::Sampler         m_rsxSampler;
-	wgpu::Texture         m_rsxColorTarget;
-	wgpu::Texture         m_rsxDepthTarget;
-	uint32_t              m_rsxTargetW = 0;
-	uint32_t              m_rsxTargetH = 0;
+	std::unordered_map<uint32_t, wgpu::RenderPipeline> m_rsxPipelines;
+
+	// Per-RSX-surface-address RTT cache (color + depth)
+	std::unordered_map<uint32_t, SurfaceTarget> m_surfaces;
+	uint32_t              m_lastDrawnSurface = 0;
+	uint32_t              m_presentSurface = 0;
+
+	// Shared vertex buffer, dynamic uniform buffer, fallback 1x1 white tex, dummy FP buffer
 	wgpu::Buffer          m_rsxVbuf;
 	size_t                m_rsxVbufCap = 0;
+	wgpu::Buffer          m_drawUniBuf;
+	size_t                m_drawUniCap = 0;
+	wgpu::Buffer          m_dummyFpBuf;
 	wgpu::Texture         m_whiteTex;
-	wgpu::BindGroup       m_whiteBG;
-	std::unordered_map<uint64_t, wgpu::BindGroup> m_texCache;
+	wgpu::TextureView     m_whiteView;
+
+	// GPU caches for decoded textures and RSX fragment program storage buffers
+	std::unordered_map<uint64_t, TexGpuEntry> m_texCache;
+	std::unordered_map<uint64_t, FpGpuEntry>  m_fpCache;
+
 	WgpuFrameCommands     m_activeFrame;
 	uint64_t              m_lastConsumedFlip = 0;
 	bool                  m_hasGpuFrame = false;
-	// M3 PoC: compile-validate the WGSL shader-interpreter pattern (the port's one real risk).
-	wgpu::RenderPipeline  m_interpPipeline;
-	wgpu::BindGroupLayout m_interpBGL;
-	wgpu::Buffer          m_interpInstr;
-	wgpu::Buffer          m_interpUni;
-	bool                  m_interpTried = false;
 #endif
 	std::string m_backend;
 	int m_windowWidth = 1280;

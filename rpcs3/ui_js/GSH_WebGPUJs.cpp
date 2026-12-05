@@ -1,23 +1,19 @@
 #include "GSH_WebGPUJs.h"
 
-#include <cstdio>
-#include <cmath>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
 #ifdef HAS_WEBGPU
 #include <emscripten/heap.h>
-// Front display-buffer descriptor published by WebGPUGSRender::flip() on the
-// RSX worker. Declared here (rather than including WebGPUGSRender.h, which
-// drags in the whole RSX GSRender base + rpcs3 vm/types headers) since we only
-// need the scalars. g_webgpu_fb_host is already a host pointer (resolved via
-// vm::base on the RSX side), valid on this thread because wasm pthreads share
-// one linear address space.
+// Front display-buffer descriptor published by WebGPUGSRender::flip() on the RSX worker.
 extern std::atomic<uint64_t> g_webgpu_flip_count;
-extern std::atomic<uint32_t> g_webgpu_content_frames; // bumped per varied (real-content) composite; JS loading gauge
+extern std::atomic<uint32_t> g_webgpu_content_frames;
 extern std::atomic<uint32_t> g_webgpu_fb_addr;
 extern std::atomic<uint32_t> g_webgpu_fb_width;
 extern std::atomic<uint32_t> g_webgpu_fb_height;
@@ -29,24 +25,44 @@ extern std::atomic<uint32_t> g_webgpu_tex_w;
 extern std::atomic<uint32_t> g_webgpu_tex_h;
 extern std::atomic<uint32_t> g_webgpu_tex_pitch;
 extern std::atomic<uint64_t> g_webgpu_tex_flip;
-#endif
 
-// Minimal WebGPU render path — see GSH_WebGPUJs.h for the integration
-// plan. The real RSX-equivalent backend lives under Emu/RSX/WebGPU/ once
-// it's written (plan-poc-ps3-webgpu.md §2.2). Until then `Render()` does
-// the smallest thing that proves the wgpu::Surface → HTMLCanvas pipeline
-// works end-to-end: acquire the next surface texture, encode a single
-// render pass that clears to an animated color, then submits + presents.
-//
-// Why an animated clear:
-//   - A static clear can be confused with a hung tab or a cached frame.
-//   - The animation runs off m_framesRendered, so a screenshot at any
-//     point shows a different color — proves the render loop is alive.
-//   - When the rest of the pipeline lands (RSX → WGSL translator), this
-//     becomes the "no-game-booted" splash; the if(m_booted) branch will
-//     swap in real RSX command playback.
+namespace
+{
+	struct DrawUniformsGPU
+	{
+		uint32_t flags;         // bit 0: has_fp, bit 1: fp16_out, bits 4..7: tex_en_mask, bit 8: alpha_test, bits 9..11: alpha_func
+		uint32_t fp_inst_count; // number of vec4<u32> instruction slots in prog
+		float    alpha_ref;
+		uint32_t _pad0;
+	};
+	static_assert(sizeof(DrawUniformsGPU) == 16, "DrawUniformsGPU must be 16 bytes");
+	static constexpr uint32_t kDrawUniStride = 256u; // WebGPU minUniformBufferOffsetAlignment
 
-#ifdef HAS_WEBGPU
+	wgpu::CompareFunction to_wgpu_compare(uint8_t fn)
+	{
+		switch (fn & 7u)
+		{
+		case 0: return wgpu::CompareFunction::Never;
+		case 1: return wgpu::CompareFunction::Less;
+		case 2: return wgpu::CompareFunction::Equal;
+		case 3: return wgpu::CompareFunction::LessEqual;
+		case 4: return wgpu::CompareFunction::Greater;
+		case 5: return wgpu::CompareFunction::NotEqual;
+		case 6: return wgpu::CompareFunction::GreaterEqual;
+		default: return wgpu::CompareFunction::Always;
+		}
+	}
+
+	uint32_t make_pipeline_key(const WgpuDrawCmd& cmd)
+	{
+		const uint32_t b  = static_cast<uint32_t>(cmd.blend_mode) & 7u;
+		const uint32_t c  = static_cast<uint32_t>(cmd.cull_mode) & 3u;
+		const uint32_t dt = cmd.depth_test ? 1u : 0u;
+		const uint32_t dw = cmd.depth_write ? 1u : 0u;
+		const uint32_t df = dt ? (cmd.depth_func & 7u) : 7u;
+		return b | (c << 3u) | (dt << 5u) | (dw << 6u) | (df << 7u);
+	}
+} // namespace
 
 CGSH_WebGPUJs::CGSH_WebGPUJs(wgpu::Device device, wgpu::Instance instance, wgpu::Surface surface, const std::string& backend)
     : m_device(device)
@@ -90,9 +106,6 @@ void CGSH_WebGPUJs::SetPresentationParams(int windowWidth, int windowHeight)
 
 void CGSH_WebGPUJs::PresentBackbuffer()
 {
-	// Legacy stub kept for API symmetry with Play!'s CGSH_WebGPUJs.
-	// New code paths through Render() instead, which combines the
-	// command-buffer build + present in one pass.
 }
 
 void CGSH_WebGPUJs::ConfigureSurface()
@@ -103,7 +116,7 @@ void CGSH_WebGPUJs::ConfigureSurface()
 	cfg.device      = m_device;
 	cfg.format      = wgpu::TextureFormat::BGRA8Unorm;
 	cfg.usage       = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopyDst;
-	cfg.alphaMode   = wgpu::CompositeAlphaMode::Opaque; // opaque so the canvas can't blend the page-black through
+	cfg.alphaMode   = wgpu::CompositeAlphaMode::Opaque;
 	cfg.width       = static_cast<uint32_t>(m_windowWidth);
 	cfg.height      = static_cast<uint32_t>(m_windowHeight);
 	cfg.presentMode = wgpu::PresentMode::Fifo;
@@ -112,31 +125,683 @@ void CGSH_WebGPUJs::ConfigureSurface()
 #endif
 }
 
+#ifdef HAS_WEBGPU
+void CGSH_WebGPUJs::InitRsxPipelineResources()
+{
+	if (m_rsxShaderMod) return;
+
+	// Unified RSX Vertex-Passthrough + WGSL RSX Fragment Program Interpreter shader.
+	// Vertex attributes carry CPU-executed RSX VP outputs (pos, col0, col1, tc0..tc7, fogc).
+	// Fragment stage either executes the bound RSX FP bytecode (flags & 1) or falls back to t0 * col0.
+	static const char* kRsxInterpWGSL = R"WGSL(
+struct VSIn {
+  @location(0)  pos  : vec4<f32>,
+  @location(1)  col0 : vec4<f32>,
+  @location(2)  col1 : vec4<f32>,
+  @location(3)  tc0  : vec4<f32>,
+  @location(4)  tc1  : vec4<f32>,
+  @location(5)  tc2  : vec4<f32>,
+  @location(6)  tc3  : vec4<f32>,
+  @location(7)  tc4  : vec4<f32>,
+  @location(8)  tc5  : vec4<f32>,
+  @location(9)  tc6  : vec4<f32>,
+  @location(10) tc7  : vec4<f32>,
+  @location(11) fogc : vec4<f32>,
+};
+
+struct VSOut {
+  @builtin(position) pos : vec4<f32>,
+  @location(0)  col0 : vec4<f32>,
+  @location(1)  col1 : vec4<f32>,
+  @location(2)  tc0  : vec4<f32>,
+  @location(3)  tc1  : vec4<f32>,
+  @location(4)  tc2  : vec4<f32>,
+  @location(5)  tc3  : vec4<f32>,
+  @location(6)  tc4  : vec4<f32>,
+  @location(7)  tc5  : vec4<f32>,
+  @location(8)  tc6  : vec4<f32>,
+  @location(9)  tc7  : vec4<f32>,
+  @location(10) fogc : vec4<f32>,
+};
+
+@vertex fn vs_main(i : VSIn) -> VSOut {
+  var o : VSOut;
+  o.pos  = i.pos;
+  o.col0 = i.col0;
+  o.col1 = i.col1;
+  o.tc0  = i.tc0;
+  o.tc1  = i.tc1;
+  o.tc2  = i.tc2;
+  o.tc3  = i.tc3;
+  o.tc4  = i.tc4;
+  o.tc5  = i.tc5;
+  o.tc6  = i.tc6;
+  o.tc7  = i.tc7;
+  o.fogc = i.fogc;
+  return o;
+}
+
+struct DrawUniforms {
+  flags         : u32,
+  fp_inst_count : u32,
+  alpha_ref     : f32,
+  _pad0         : u32,
+};
+
+@group(0) @binding(0) var samp : sampler;
+@group(0) @binding(1) var tex0 : texture_2d<f32>;
+@group(0) @binding(2) var tex1 : texture_2d<f32>;
+@group(0) @binding(3) var tex2 : texture_2d<f32>;
+@group(0) @binding(4) var tex3 : texture_2d<f32>;
+@group(0) @binding(5) var<storage, read> prog : array<vec4<u32>>;
+@group(0) @binding(6) var<uniform> uni : DrawUniforms;
+
+fn swap16(w : u32) -> u32 {
+  return ((w & 0x00FF00FFu) << 8u) | ((w & 0xFF00FF00u) >> 8u);
+}
+
+fn comp(v : vec4<f32>, i : u32) -> f32 {
+  if (i == 0u) { return v.x; }
+  if (i == 1u) { return v.y; }
+  if (i == 2u) { return v.z; }
+  return v.w;
+}
+
+fn swizzle4(v : vec4<f32>, sw : u32) -> vec4<f32> {
+  if (sw == 0xE4u) { return v; }
+  return vec4<f32>(
+    comp(v, sw & 3u),
+    comp(v, (sw >> 2u) & 3u),
+    comp(v, (sw >> 4u) & 3u),
+    comp(v, (sw >> 6u) & 3u)
+  );
+}
+
+fn sample_unit(unit : u32, uv : vec2<f32>, lod : f32) -> vec4<f32> {
+  switch unit {
+    case 0u: { return textureSampleLevel(tex0, samp, uv, lod); }
+    case 1u: { return textureSampleLevel(tex1, samp, uv, lod); }
+    case 2u: { return textureSampleLevel(tex2, samp, uv, lod); }
+    case 3u: { return textureSampleLevel(tex3, samp, uv, lod); }
+    default: { return vec4<f32>(1.0); }
+  }
+}
+
+fn decode_cond(mode : u32, c : vec4<f32>) -> vec4<bool> {
+  let z = vec4<f32>(0.0);
+  switch mode {
+    case 7u: { return vec4<bool>(true); }
+    case 6u: { return c >= z; }
+    case 3u: { return c <= z; }
+    case 5u: { return c != z; }
+    case 4u: { return c > z; }
+    case 1u: { return c < z; }
+    case 2u: { return c == z; }
+    default: { return vec4<bool>(false); }
+  }
+}
+
+fn mod_scale(code : u32) -> f32 {
+  switch code {
+    case 1u: { return 2.0; }
+    case 2u: { return 4.0; }
+    case 3u: { return 8.0; }
+    case 5u: { return 0.5; }
+    case 6u: { return 0.25; }
+    case 7u: { return 0.125; }
+    default: { return 1.0; }
+  }
+}
+
+fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
+  switch fn_code {
+    case 0u: { return true; }             // Never
+    case 1u: { return !(a < ref_val); }   // Less
+    case 2u: { return !(a == ref_val); }  // Equal
+    case 3u: { return !(a <= ref_val); }  // LessEqual
+    case 4u: { return !(a > ref_val); }   // Greater
+    case 5u: { return !(a != ref_val); }  // NotEqual
+    case 6u: { return !(a >= ref_val); }  // GreaterEqual
+    default: { return false; }            // Always
+  }
+}
+
+@fragment fn fs_main(v : VSOut, @builtin(front_facing) ff : bool) -> @location(0) vec4<f32> {
+  var out_col : vec4<f32>;
+
+  if ((uni.flags & 1u) == 0u || uni.fp_inst_count == 0u) {
+    // Fallback textured mode when no RSX fragment program is bound.
+    let t = textureSampleLevel(tex0, samp, v.tc0.xy, 0.0);
+    out_col = t * v.col0;
+  } else {
+    var R32 : array<vec4<f32>, 32>;
+    var R16 : array<vec4<f32>, 48>;
+    var cc  : array<vec4<f32>, 2>;
+    cc[0] = vec4<f32>(0.0);
+    cc[1] = vec4<f32>(0.0);
+    for (var k = 0u; k < 16u; k = k + 1u) {
+      R32[k] = vec4<f32>(0.0);
+      R16[k] = vec4<f32>(0.0);
+    }
+
+    let n = min(uni.fp_inst_count, arrayLength(&prog));
+    var ip : u32 = 0u;
+    var test_addr : i32 = -1;
+    var jump_addr : i32 = -1;
+    var loop_start : i32 = -1;
+    var loop_end : i32 = -1;
+    var loop_cnt : i32 = 0;
+
+    for (var guard = 0u; guard < 1024u; guard = guard + 1u) {
+      if (i32(ip) == test_addr) {
+        ip = u32(max(jump_addr, 0));
+        test_addr = -1;
+        jump_addr = -1;
+      } else if (i32(ip) == loop_end) {
+        if (loop_cnt > 0) {
+          loop_cnt = loop_cnt - 1;
+          ip = u32(max(loop_start, 0));
+        } else {
+          loop_end = -1;
+          loop_start = -1;
+        }
+      }
+      if (ip >= n) { break; }
+
+      let raw = prog[ip];
+      let w0 = swap16(raw.x);
+      let w1 = swap16(raw.y);
+      let w2 = swap16(raw.z);
+      let w3 = swap16(raw.w);
+
+      let op = (w0 >> 24u) & 0x3Fu;
+      let end_bit = (w0 & 1u) != 0u;
+      let is_flow = ((w2 >> 31u) & 1u) != 0u;
+      var inst_len : u32 = 1u;
+
+      if (is_flow) {
+        let fop = op | 0x40u;
+        let cmode = (w1 >> 18u) & 7u;
+        var cond_ok = true;
+        if (cmode != 7u) {
+          let cv = swizzle4(cc[(w1 >> 31u) & 1u], (w1 >> 21u) & 0xFFu);
+          let cb = decode_cond(cmode, cv);
+          cond_ok = cb.x || cb.y || cb.z || cb.w;
+        }
+        if (fop == 0x45u) { // RET
+          break;
+        } else if (fop == 0x42u) { // IFE
+          if (cond_ok) {
+            if (w2 < w3) {
+              test_addr = i32(w2 >> 2u);
+              jump_addr = i32(w3 >> 2u);
+            }
+            ip = ip + 1u;
+          } else {
+            ip = w2 >> 2u;
+          }
+          continue;
+        } else if (fop == 0x43u || fop == 0x44u) { // LOOP / REP
+          if (cond_ok) {
+            let cnt_a = i32((w2 >> 2u) & 0xFFu);
+            let cnt_b = i32((w2 >> 10u) & 0xFFu);
+            let step  = max(i32((w2 >> 19u) & 0xFFu), 1);
+            loop_cnt = max((cnt_a - cnt_b) / step, 0);
+            loop_start = i32(ip + 1u);
+            loop_end = i32(w3 >> 2u);
+            ip = ip + 1u;
+          } else {
+            ip = w3 >> 2u;
+          }
+          continue;
+        } else if (fop == 0x40u) { // BRK
+          if (loop_end > 0) {
+            ip = u32(loop_end);
+            loop_cnt = 0;
+            continue;
+          }
+        }
+        ip = ip + 1u;
+        continue;
+      }
+
+      // Class 1: no src/dst
+      if (op == 0x00u || op == 0x3Du || op == 0x3Eu) {
+        if (end_bit) { break; }
+        ip = ip + 1u;
+        continue;
+      }
+      if (op == 0x12u) { // KIL
+        let cmode = (w1 >> 18u) & 7u;
+        var kill_it = true;
+        if (cmode != 7u) {
+          let cv = swizzle4(cc[(w1 >> 31u) & 1u], (w1 >> 21u) & 0xFFu);
+          let cb = decode_cond(cmode, cv);
+          kill_it = cb.x || cb.y || cb.z || cb.w;
+        }
+        if (kill_it) {
+          discard;
+        }
+        if (end_bit) { break; }
+        ip = ip + 1u;
+        continue;
+      }
+
+      // Decode inline constant once if any source uses RSX_FP_REGISTER_TYPE_CONSTANT (2)
+      let t0 = w1 & 3u;
+      let t1 = w2 & 3u;
+      let t2 = w3 & 3u;
+      var inline_const = vec4<f32>(0.0);
+      if (t0 == 2u || t1 == 2u || t2 == 2u) {
+        inst_len = 2u;
+        let craw = prog[min(ip + 1u, n - 1u)];
+        inline_const = vec4<f32>(
+          bitcast<f32>(swap16(craw.x)),
+          bitcast<f32>(swap16(craw.y)),
+          bitcast<f32>(swap16(craw.z)),
+          bitcast<f32>(swap16(craw.w))
+        );
+      }
+
+      // Fetch input register if any source uses RSX_FP_REGISTER_TYPE_INPUT (1)
+      var in_val = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+      if (t0 == 1u || t1 == 1u || t2 == 1u) {
+        let in_idx = (w0 >> 13u) & 0xFu;
+        switch in_idx {
+          case 0u:  { in_val = v.pos; }
+          case 1u:  { in_val = v.col0; }
+          case 2u:  { in_val = v.col1; }
+          case 3u:  { in_val = v.fogc; }
+          case 4u:  { in_val = v.tc0; }
+          case 5u:  { in_val = v.tc1; }
+          case 6u:  { in_val = v.tc2; }
+          case 7u:  { in_val = v.tc3; }
+          case 8u:  { in_val = v.tc4; }
+          case 9u:  { in_val = v.tc5; }
+          case 10u: { in_val = v.tc6; }
+          case 11u: { in_val = v.tc7; }
+          case 14u: { in_val = select(vec4<f32>(-1.0), vec4<f32>(1.0), ff); }
+          default:  { in_val = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+        }
+      }
+
+      // Read s0
+      var s0 = vec4<f32>(0.0);
+      if (t0 == 0u) {
+        let idx = (w1 >> 2u) & 0x3Fu;
+        s0 = select(R32[min(idx, 31u)], R16[min(idx, 47u)], ((w1 >> 8u) & 1u) != 0u);
+      } else if (t0 == 1u) {
+        s0 = in_val;
+      } else if (t0 == 2u) {
+        s0 = inline_const;
+      }
+      s0 = swizzle4(s0, (w1 >> 9u) & 0xFFu);
+      if (((w1 >> 29u) & 1u) != 0u) { s0 = abs(s0); }
+      if (((w1 >> 17u) & 1u) != 0u) { s0 = -s0; }
+
+      // Read s1
+      var s1 = vec4<f32>(0.0);
+      if (t1 == 0u) {
+        let idx = (w2 >> 2u) & 0x3Fu;
+        s1 = select(R32[min(idx, 31u)], R16[min(idx, 47u)], ((w2 >> 8u) & 1u) != 0u);
+      } else if (t1 == 1u) {
+        s1 = in_val;
+      } else if (t1 == 2u) {
+        s1 = inline_const;
+      }
+      s1 = swizzle4(s1, (w2 >> 9u) & 0xFFu);
+      if (((w2 >> 18u) & 1u) != 0u) { s1 = abs(s1); }
+      if (((w2 >> 17u) & 1u) != 0u) { s1 = -s1; }
+
+      // Read s2
+      var s2 = vec4<f32>(0.0);
+      if (t2 == 0u) {
+        let idx = (w3 >> 2u) & 0x3Fu;
+        s2 = select(R32[min(idx, 31u)], R16[min(idx, 47u)], ((w3 >> 8u) & 1u) != 0u);
+      } else if (t2 == 1u) {
+        s2 = in_val;
+      } else if (t2 == 2u) {
+        s2 = inline_const;
+      }
+      s2 = swizzle4(s2, (w3 >> 9u) & 0xFFu);
+      if (((w3 >> 18u) & 1u) != 0u) { s2 = abs(s2); }
+      if (((w3 >> 17u) & 1u) != 0u) { s2 = -s2; }
+
+      var res = vec4<f32>(0.0);
+      switch op {
+        case 0x01u: { res = s0; }                                              // MOV
+        case 0x02u: { res = s0 * s1; }                                         // MUL
+        case 0x03u: { res = s0 + s1; }                                         // ADD
+        case 0x04u: { res = s0 * s1 + s2; }                                    // MAD
+        case 0x05u: { res = vec4<f32>(dot(s0.xyz, s1.xyz)); }                  // DP3
+        case 0x06u: { res = vec4<f32>(dot(s0, s1)); }                          // DP4
+        case 0x07u: { res = vec4<f32>(1.0, s0.y * s1.y, s0.z, s1.w); }         // DST
+        case 0x08u: { res = min(s0, s1); }                                     // MIN
+        case 0x09u: { res = max(s0, s1); }                                     // MAX
+        case 0x0Au: { res = select(vec4<f32>(0.0), vec4<f32>(1.0), s0 <  s1); }// SLT
+        case 0x0Bu: { res = select(vec4<f32>(0.0), vec4<f32>(1.0), s0 >= s1); }// SGE
+        case 0x0Cu: { res = select(vec4<f32>(0.0), vec4<f32>(1.0), s0 <= s1); }// SLE
+        case 0x0Du: { res = select(vec4<f32>(0.0), vec4<f32>(1.0), s0 >  s1); }// SGT
+        case 0x0Eu: { res = select(vec4<f32>(0.0), vec4<f32>(1.0), s0 != s1); }// SNE
+        case 0x0Fu: { res = select(vec4<f32>(0.0), vec4<f32>(1.0), s0 == s1); }// SEQ
+        case 0x10u: { res = fract(s0); }                                       // FRC
+        case 0x11u: { res = floor(s0); }                                       // FLR
+        case 0x17u, 0x19u, 0x31u: {                                            // TEX / TXD / TXB
+          let u = (w0 >> 17u) & 0xFu;
+          res = sample_unit(u, s0.xy, 0.0);
+          if (((w0 >> 21u) & 1u) != 0u) { res = res * 2.0 - 1.0; }
+        }
+        case 0x18u: {                                                          // TXP
+          let u = (w0 >> 17u) & 0xFu;
+          let invw = select(1.0 / s0.w, 1.0, abs(s0.w) < 1e-6);
+          res = sample_unit(u, s0.xy * invw, 0.0);
+          if (((w0 >> 21u) & 1u) != 0u) { res = res * 2.0 - 1.0; }
+        }
+        case 0x2Fu: {                                                          // TXL
+          let u = (w0 >> 17u) & 0xFu;
+          res = sample_unit(u, s0.xy, s1.x);
+          if (((w0 >> 21u) & 1u) != 0u) { res = res * 2.0 - 1.0; }
+        }
+        case 0x1Au: { res = vec4<f32>(1.0 / select(s0.x, 1e-6, abs(s0.x) < 1e-6)); } // RCP
+        case 0x1Bu: { res = vec4<f32>(inverseSqrt(max(abs(s0.x), 1e-12))); }         // RSQ
+        case 0x1Cu: { res = vec4<f32>(exp2(s0.x)); }                                 // EX2
+        case 0x1Du: { res = vec4<f32>(log2(max(abs(s0.x), 1e-12))); }                // LG2
+        case 0x1Eu: {                                                                // LIT
+          let ndl = max(s0.x, 0.0);
+          let ndh = max(s0.y, 0.0);
+          let pw  = clamp(s0.w, -128.0, 128.0);
+          let sp  = select(0.0, pow(ndh, pw), s0.x > 0.0);
+          res = vec4<f32>(1.0, ndl, sp, 1.0);
+        }
+        case 0x1Fu: { res = mix(s2, s1, s0); }                                 // LRP
+        case 0x20u: { res = vec4<f32>(1.0); }                                  // STR
+        case 0x21u: { res = vec4<f32>(0.0); }                                  // SFL
+        case 0x22u: { res = vec4<f32>(cos(s0.x)); }                            // COS
+        case 0x23u: { res = vec4<f32>(sin(s0.x)); }                            // SIN
+        case 0x26u: { res = vec4<f32>(pow(max(s0.x, 0.0), s1.x)); }            // POW
+        case 0x2Eu: { res = vec4<f32>(dot(s0.xy, s1.xy) + s2.x); }             // DP2A
+        case 0x36u: { res = vec4<f32>(reflect(s0.xyz, s1.xyz), 1.0); }         // REFL
+        case 0x38u: { res = vec4<f32>(dot(s0.xy, s1.xy)); }                    // DP2
+        case 0x39u: {                                                          // NRM
+          let len2 = dot(s0.xyz, s0.xyz);
+          res = vec4<f32>(s0.xyz * inverseSqrt(max(len2, 1e-12)), 1.0);
+        }
+        case 0x3Au: { res = s0 / vec4<f32>(select(s1.x, 1e-6, abs(s1.x) < 1e-6)); } // DIV
+        case 0x3Bu: { res = s0 * inverseSqrt(max(abs(s1.x), 1e-12)); }              // DIVSQ
+        default:    { res = s0; }
+      }
+
+      // Write destination
+      var wmask = vec4<bool>(
+        ((w0 >> 9u)  & 1u) != 0u,
+        ((w0 >> 10u) & 1u) != 0u,
+        ((w0 >> 11u) & 1u) != 0u,
+        ((w0 >> 12u) & 1u) != 0u
+      );
+      if (((w0 >> 8u) & 1u) != 0u) { // SET COND
+        let cid = (w1 >> 30u) & 1u;
+        cc[cid] = select(cc[cid], res, wmask);
+      }
+      if (((w0 >> 30u) & 1u) == 0u) { // !NO_DEST
+        var dst_val = res * mod_scale((w2 >> 28u) & 7u);
+        if (((w0 >> 31u) & 1u) != 0u) { // SAT
+          dst_val = clamp(dst_val, vec4<f32>(0.0), vec4<f32>(1.0));
+        }
+        let cmode = (w1 >> 18u) & 7u;
+        if (cmode != 7u) {
+          let cv = swizzle4(cc[(w1 >> 31u) & 1u], (w1 >> 21u) & 0xFFu);
+          let cb = decode_cond(cmode, cv);
+          wmask = vec4<bool>(wmask.x && cb.x, wmask.y && cb.y, wmask.z && cb.z, wmask.w && cb.w);
+        }
+        let dst_reg = (w0 >> 1u) & 0x3Fu;
+        if (((w0 >> 7u) & 1u) != 0u) {
+          let di = min(dst_reg, 47u);
+          R16[di] = select(R16[di], dst_val, wmask);
+        } else {
+          let di = min(dst_reg, 31u);
+          R32[di] = select(R32[di], dst_val, wmask);
+        }
+      }
+
+      if (end_bit) { break; }
+      ip = ip + inst_len;
+    }
+
+    if ((uni.flags & 2u) != 0u) {
+      out_col = R16[0];
+    } else {
+      out_col = R32[0];
+    }
+  }
+
+  if ((uni.flags & 256u) != 0u) {
+    let afn = (uni.flags >> 9u) & 7u;
+    if (alpha_test_fail(out_col.a, afn, uni.alpha_ref)) {
+      discard;
+    }
+  }
+  return out_col;
+}
+	)WGSL";
+
+	wgpu::ShaderSourceWGSL wgsl = {};
+	wgsl.code = kRsxInterpWGSL;
+	wgpu::ShaderModuleDescriptor smd = {};
+	smd.nextInChain = &wgsl;
+	m_rsxShaderMod = m_device.CreateShaderModule(&smd);
+
+	wgpu::BindGroupLayoutEntry bgle[7] = {};
+	bgle[0].binding = 0; bgle[0].visibility = wgpu::ShaderStage::Fragment; bgle[0].sampler.type = wgpu::SamplerBindingType::Filtering;
+	for (uint32_t i = 0; i < kWgpuMaxFragTextures; ++i)
+	{
+		bgle[1 + i].binding = 1 + i;
+		bgle[1 + i].visibility = wgpu::ShaderStage::Fragment;
+		bgle[1 + i].texture.sampleType = wgpu::TextureSampleType::Float;
+		bgle[1 + i].texture.viewDimension = wgpu::TextureViewDimension::e2D;
+	}
+	bgle[5].binding = 5; bgle[5].visibility = wgpu::ShaderStage::Fragment; bgle[5].buffer.type = wgpu::BufferBindingType::ReadOnlyStorage;
+	bgle[6].binding = 6; bgle[6].visibility = wgpu::ShaderStage::Fragment; bgle[6].buffer.type = wgpu::BufferBindingType::Uniform;
+	bgle[6].buffer.hasDynamicOffset = true;
+	bgle[6].buffer.minBindingSize = sizeof(DrawUniformsGPU);
+
+	wgpu::BindGroupLayoutDescriptor bgld = {};
+	bgld.entryCount = 7;
+	bgld.entries = bgle;
+	m_rsxBGL = m_device.CreateBindGroupLayout(&bgld);
+
+	wgpu::PipelineLayoutDescriptor pld = {};
+	pld.bindGroupLayoutCount = 1;
+	pld.bindGroupLayouts = &m_rsxBGL;
+	m_rsxPipelineLayout = m_device.CreatePipelineLayout(&pld);
+
+	wgpu::SamplerDescriptor sd = {};
+	sd.magFilter = wgpu::FilterMode::Linear;
+	sd.minFilter = wgpu::FilterMode::Linear;
+	sd.addressModeU = wgpu::AddressMode::Repeat;
+	sd.addressModeV = wgpu::AddressMode::Repeat;
+	m_rsxSampler = m_device.CreateSampler(&sd);
+
+	// 1x1 white fallback texture
+	wgpu::TextureDescriptor wtd = {};
+	wtd.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
+	wtd.dimension = wgpu::TextureDimension::e2D;
+	wtd.size = {1, 1, 1};
+	wtd.format = wgpu::TextureFormat::RGBA8Unorm;
+	wtd.mipLevelCount = 1;
+	wtd.sampleCount = 1;
+	m_whiteTex = m_device.CreateTexture(&wtd);
+	const uint32_t whitePx = 0xFFFFFFFFu;
+	wgpu::TexelCopyTextureInfo dst = {}; dst.texture = m_whiteTex; dst.aspect = wgpu::TextureAspect::All;
+	wgpu::TexelCopyBufferLayout lay = {}; lay.bytesPerRow = 4; lay.rowsPerImage = 1;
+	wgpu::Extent3D ext = {1, 1, 1};
+	m_queue.WriteTexture(&dst, &whitePx, 4, &lay, &ext);
+	m_whiteView = m_whiteTex.CreateView();
+
+	// 16-byte dummy FP storage buffer for untextured/fallback draws
+	const uint32_t zero4[4] = {0, 0, 0, 0};
+	wgpu::BufferDescriptor dbd = {};
+	dbd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+	dbd.size = sizeof(zero4);
+	m_dummyFpBuf = m_device.CreateBuffer(&dbd);
+	m_queue.WriteBuffer(m_dummyFpBuf, 0, zero4, sizeof(zero4));
+
+	printf("[GSH_WebGPUJs] RSX WGSL FP-interpreter pipeline resources initialized (mod=%d bgl=%d)\n",
+	       m_rsxShaderMod ? 1 : 0, m_rsxBGL ? 1 : 0);
+}
+
+wgpu::RenderPipeline CGSH_WebGPUJs::GetOrCreateRsxPipeline(const WgpuDrawCmd& cmd)
+{
+	const uint32_t key = make_pipeline_key(cmd);
+	auto it = m_rsxPipelines.find(key);
+	if (it != m_rsxPipelines.end()) return it->second;
+	if (!m_rsxShaderMod || !m_rsxPipelineLayout) return nullptr;
+
+	wgpu::VertexAttribute attrs[12] = {};
+	for (uint32_t i = 0; i < 12; ++i)
+	{
+		attrs[i].format = wgpu::VertexFormat::Float32x4;
+		attrs[i].offset = i * 16u;
+		attrs[i].shaderLocation = i;
+	}
+	wgpu::VertexBufferLayout vbl = {};
+	vbl.arrayStride = sizeof(WgpuVertex);
+	vbl.attributeCount = 12;
+	vbl.attributes = attrs;
+
+	wgpu::BlendState blend = {};
+	bool useBlend = (cmd.blend_mode != WgpuBlendMode::Opaque);
+	switch (cmd.blend_mode)
+	{
+	case WgpuBlendMode::Alpha:
+		blend.color.srcFactor = wgpu::BlendFactor::SrcAlpha;
+		blend.color.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha;
+		blend.color.operation = wgpu::BlendOperation::Add;
+		blend.alpha.srcFactor = wgpu::BlendFactor::One;
+		blend.alpha.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha;
+		blend.alpha.operation = wgpu::BlendOperation::Add;
+		break;
+	case WgpuBlendMode::Additive:
+		blend.color.srcFactor = wgpu::BlendFactor::SrcAlpha;
+		blend.color.dstFactor = wgpu::BlendFactor::One;
+		blend.color.operation = wgpu::BlendOperation::Add;
+		blend.alpha.srcFactor = wgpu::BlendFactor::One;
+		blend.alpha.dstFactor = wgpu::BlendFactor::One;
+		blend.alpha.operation = wgpu::BlendOperation::Add;
+		break;
+	case WgpuBlendMode::PremulAlpha:
+		blend.color.srcFactor = wgpu::BlendFactor::One;
+		blend.color.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha;
+		blend.color.operation = wgpu::BlendOperation::Add;
+		blend.alpha.srcFactor = wgpu::BlendFactor::One;
+		blend.alpha.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha;
+		blend.alpha.operation = wgpu::BlendOperation::Add;
+		break;
+	case WgpuBlendMode::Modulate:
+		blend.color.srcFactor = wgpu::BlendFactor::Dst;
+		blend.color.dstFactor = wgpu::BlendFactor::Zero;
+		blend.color.operation = wgpu::BlendOperation::Add;
+		blend.alpha.srcFactor = wgpu::BlendFactor::DstAlpha;
+		blend.alpha.dstFactor = wgpu::BlendFactor::Zero;
+		blend.alpha.operation = wgpu::BlendOperation::Add;
+		break;
+	default:
+		break;
+	}
+
+	wgpu::ColorTargetState cts = {};
+	cts.format = wgpu::TextureFormat::BGRA8Unorm;
+	cts.writeMask = wgpu::ColorWriteMask::All;
+	if (useBlend) cts.blend = &blend;
+
+	wgpu::FragmentState fs = {};
+	fs.module = m_rsxShaderMod;
+	fs.entryPoint = "fs_main";
+	fs.targetCount = 1;
+	fs.targets = &cts;
+
+	wgpu::DepthStencilState ds = {};
+	ds.format = wgpu::TextureFormat::Depth24Plus;
+	ds.depthWriteEnabled = cmd.depth_write ? wgpu::OptionalBool::True : wgpu::OptionalBool::False;
+	ds.depthCompare = cmd.depth_test ? to_wgpu_compare(cmd.depth_func) : wgpu::CompareFunction::Always;
+
+	wgpu::RenderPipelineDescriptor rpd = {};
+	rpd.layout = m_rsxPipelineLayout;
+	rpd.vertex.module = m_rsxShaderMod;
+	rpd.vertex.entryPoint = "vs_main";
+	rpd.vertex.bufferCount = 1;
+	rpd.vertex.buffers = &vbl;
+	rpd.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
+	rpd.primitive.frontFace = wgpu::FrontFace::CCW;
+	if (cmd.cull_mode == WgpuCullMode::Back)       rpd.primitive.cullMode = wgpu::CullMode::Back;
+	else if (cmd.cull_mode == WgpuCullMode::Front) rpd.primitive.cullMode = wgpu::CullMode::Front;
+	else                                           rpd.primitive.cullMode = wgpu::CullMode::None;
+	rpd.depthStencil = &ds;
+	rpd.multisample.count = 1;
+	rpd.multisample.mask = 0xFFFFFFFFu;
+	rpd.fragment = &fs;
+
+	wgpu::RenderPipeline pipe = m_device.CreateRenderPipeline(&rpd);
+	m_rsxPipelines.emplace(key, pipe);
+	return pipe;
+}
+
+CGSH_WebGPUJs::SurfaceTarget* CGSH_WebGPUJs::GetOrCreateSurface(uint32_t addr, uint32_t w, uint32_t h)
+{
+	w = std::clamp(w ? w : static_cast<uint32_t>(m_windowWidth), 1u, 4096u);
+	h = std::clamp(h ? h : static_cast<uint32_t>(m_windowHeight), 1u, 4096u);
+
+	auto it = m_surfaces.find(addr);
+	if (it != m_surfaces.end() && it->second.width == w && it->second.height == h && it->second.colorTex)
+	{
+		return &it->second;
+	}
+
+	if (m_surfaces.size() > 64)
+	{
+		m_surfaces.clear();
+		m_presentSurface = 0;
+		m_lastDrawnSurface = 0;
+	}
+
+	SurfaceTarget st{};
+	st.width = w;
+	st.height = h;
+
+	wgpu::TextureDescriptor ctd = {};
+	ctd.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
+	ctd.dimension = wgpu::TextureDimension::e2D;
+	ctd.size = {w, h, 1};
+	ctd.format = wgpu::TextureFormat::BGRA8Unorm;
+	ctd.mipLevelCount = 1;
+	ctd.sampleCount = 1;
+	st.colorTex = m_device.CreateTexture(&ctd);
+	st.colorView = st.colorTex.CreateView();
+
+	wgpu::TextureDescriptor dtd = {};
+	dtd.usage = wgpu::TextureUsage::RenderAttachment;
+	dtd.dimension = wgpu::TextureDimension::e2D;
+	dtd.size = {w, h, 1};
+	dtd.format = wgpu::TextureFormat::Depth24Plus;
+	dtd.mipLevelCount = 1;
+	dtd.sampleCount = 1;
+	st.depthTex = m_device.CreateTexture(&dtd);
+	st.depthView = st.depthTex.CreateView();
+
+	auto [ins_it, _] = m_surfaces.insert_or_assign(addr, std::move(st));
+	return &ins_it->second;
+}
+#endif
+
 bool CGSH_WebGPUJs::Render()
 {
 #ifdef HAS_WEBGPU
 	if (!m_surface || !m_device || !m_queue) return false;
 
-	// Acquire next swap-chain texture. emdawnwebgpu doesn't expose the
-	// Idle-frame throttle: the canvas only changes when the guest flips a new
-	// front buffer. Re-submitting the same image at requestAnimationFrame rate
-	// (~120fps) is pure waste — and empirically the headless WebGPU renderer
-	// destabilizes after a few minutes of that idle churn (the flaky ~3.5-7.5min
-	// "Debugger connection closed", which is NOT OOM — the wasm heap stays flat).
-	// Skip the WebGPU work unless: the first frame, a new flip arrived, or a slow
-	// keep-alive tick. This ~100x fewer submissions lets the slow (finite) boot
-	// run long enough to reach its first real flip → the 505 splash.
 	{
 		const uint64_t flipNow = g_webgpu_flip_count.load(std::memory_order_acquire);
 		const bool firstFrame  = (m_framesRendered == 0);
 		const bool flipped     = (flipNow != m_lastDrawnFlip);
-		// PRESENT EVERY FRAME (2026-06-05): the user reports the live canvas is "very flashy". The canvas does NOT
-		// reliably hold the last presented image between presents — when we throttle (present only on the ~30/s
-		// flips) it flickers to black on the in-between RAF frames, and the game also flips menu/black double-buffers
-		// ~50/50, so the surface read alternates too. m_fbTexture always holds the composited menu, so simply
-		// re-blitting it every RAF frame keeps the canvas on the menu (no black gaps). Costs more GPU submits but
-		// kills the flashing; the rate-limiter already tamed the log-churn that destabilized headless before.
-		const bool keepAlive   = (m_framesRendered % 30) == 0; // present on each new flip + a ~4/s keep-alive (NOT every RAF frame: present-every-frame churned the swapchain and showed stale navy images)
+		const bool keepAlive   = (m_framesRendered % 30) == 0;
 		if (!firstFrame && !flipped && !keepAlive)
 		{
 			m_framesRendered++;
@@ -145,29 +810,16 @@ bool CGSH_WebGPUJs::Render()
 		m_lastDrawnFlip = flipNow;
 	}
 
-	// older swap-chain API; surface.GetCurrentTexture() is the path.
 	wgpu::SurfaceTexture surfaceTex = {};
 	m_surface.GetCurrentTexture(&surfaceTex);
-	if (!surfaceTex.texture)
-	{
-		// Surface lost (window resize, device-recreate) — caller will
-		// re-configure on the next frame.
-		return false;
-	}
+	if (!surfaceTex.texture) return false;
 
-	// Latest PS3 front-buffer descriptor published by WebGPUGSRender::flip().
-	// acquire-load the count first, then the addr, mirroring flip()'s release
-	// stores so a non-zero addr is always paired with valid w/h/pitch.
 	const uint64_t flip     = g_webgpu_flip_count.load(std::memory_order_acquire);
 	const uint32_t fb_addr  = g_webgpu_fb_addr.load(std::memory_order_acquire);
 	const uint32_t fb_w     = g_webgpu_fb_width.load(std::memory_order_relaxed);
 	const uint32_t fb_h     = g_webgpu_fb_height.load(std::memory_order_relaxed);
 	const uint32_t fb_pitch = g_webgpu_fb_pitch.load(std::memory_order_relaxed);
 
-	// Debounce resolution blips (2026-06-04): the menu occasionally flips its display-buffer size for just a frame
-	// or two; reconfiguring the surface + recreating m_fbTexture on each blip reset the persistent buffer and
-	// flashed the canvas BLACK ~once a minute. Only reconfigure after the new size persists a few flips; a transient
-	// blip makes haveFrame go false for that frame, so we just re-present the held menu.
 	static int s_pendingW = 0, s_pendingH = 0, s_pendingCount = 0;
 	if (fb_w > 0 && fb_h > 0 && (static_cast<int>(fb_w) != m_windowWidth || static_cast<int>(fb_h) != m_windowHeight))
 	{
@@ -188,224 +840,304 @@ bool CGSH_WebGPUJs::Render()
 
 	const uint32_t surfW = static_cast<uint32_t>(m_windowWidth);
 	const uint32_t surfH = static_cast<uint32_t>(m_windowHeight);
-
-	// We can present honest pixels once the game flips a buffer.
-	// Since we update the surface resolution on size changes, a 1:1 copy is valid.
 	const bool haveFrame = fb_addr && fb_w == surfW && fb_h == surfH && fb_pitch >= fb_w * 4;
 
 	wgpu::CommandEncoderDescriptor encDesc = {};
 	wgpu::CommandEncoder encoder = m_device.CreateCommandEncoder(&encDesc);
 	if (!encoder) return false;
 
-	// Lazy-init real RSX->WebGPU replay pipelines + 1x1 white fallback texture.
-	if (!m_rsxPipelines[0])
-	{
-		static const char* kRsxWGSL = R"WGSL(
-struct VSIn {
-  @location(0) pos : vec4<f32>,
-  @location(1) uv  : vec2<f32>,
-  @location(2) col : vec4<f32>,
-};
-struct VSOut {
-  @builtin(position) pos : vec4<f32>,
-  @location(0) uv  : vec2<f32>,
-  @location(1) col : vec4<f32>,
-};
-@vertex fn vs_main(i : VSIn) -> VSOut {
-  var o : VSOut;
-  o.pos = i.pos;
-  o.uv  = i.uv;
-  o.col = i.col;
-  return o;
-}
-@group(0) @binding(0) var samp : sampler;
-@group(0) @binding(1) var tex  : texture_2d<f32>;
-@fragment fn fs_main(v : VSOut) -> @location(0) vec4<f32> {
-  let t = textureSample(tex, samp, v.uv);
-  return t * v.col;
-}
-		)WGSL";
-		wgpu::ShaderSourceWGSL wgsl = {}; wgsl.code = kRsxWGSL;
-		wgpu::ShaderModuleDescriptor smd = {}; smd.nextInChain = &wgsl;
-		wgpu::ShaderModule mod = m_device.CreateShaderModule(&smd);
+	InitRsxPipelineResources();
 
-		wgpu::BindGroupLayoutEntry bgle[2] = {};
-		bgle[0].binding = 0; bgle[0].visibility = wgpu::ShaderStage::Fragment; bgle[0].sampler.type = wgpu::SamplerBindingType::Filtering;
-		bgle[1].binding = 1; bgle[1].visibility = wgpu::ShaderStage::Fragment; bgle[1].texture.sampleType = wgpu::TextureSampleType::Float; bgle[1].texture.viewDimension = wgpu::TextureViewDimension::e2D;
-		wgpu::BindGroupLayoutDescriptor bgld = {}; bgld.entryCount = 2; bgld.entries = bgle;
-		m_rsxTexBGL = m_device.CreateBindGroupLayout(&bgld);
-
-		wgpu::PipelineLayoutDescriptor pld = {}; pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &m_rsxTexBGL;
-		wgpu::PipelineLayout pl = m_device.CreatePipelineLayout(&pld);
-
-		wgpu::VertexAttribute attrs[3] = {};
-		attrs[0].format = wgpu::VertexFormat::Float32x4; attrs[0].offset = 0;  attrs[0].shaderLocation = 0;
-		attrs[1].format = wgpu::VertexFormat::Float32x2; attrs[1].offset = 16; attrs[1].shaderLocation = 1;
-		attrs[2].format = wgpu::VertexFormat::Float32x4; attrs[2].offset = 24; attrs[2].shaderLocation = 2;
-		wgpu::VertexBufferLayout vbl = {}; vbl.arrayStride = sizeof(WgpuVertex); vbl.attributeCount = 3; vbl.attributes = attrs;
-
-		wgpu::BlendState blend = {};
-		blend.color.srcFactor = wgpu::BlendFactor::SrcAlpha; blend.color.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha; blend.color.operation = wgpu::BlendOperation::Add;
-		blend.alpha.srcFactor = wgpu::BlendFactor::One;      blend.alpha.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha; blend.alpha.operation = wgpu::BlendOperation::Add;
-
-		for (int variant = 0; variant < 4; ++variant)
-		{
-			const bool useDepth = (variant & 1) != 0;
-			const bool useBlend = (variant & 2) != 0;
-			wgpu::ColorTargetState cts = {};
-			cts.format = wgpu::TextureFormat::BGRA8Unorm;
-			cts.writeMask = wgpu::ColorWriteMask::All;
-			if (useBlend) cts.blend = &blend;
-			wgpu::FragmentState fs = {}; fs.module = mod; fs.entryPoint = "fs_main"; fs.targetCount = 1; fs.targets = &cts;
-
-			wgpu::DepthStencilState ds = {};
-			ds.format = wgpu::TextureFormat::Depth24Plus;
-			ds.depthWriteEnabled = useDepth ? wgpu::OptionalBool::True : wgpu::OptionalBool::False;
-			ds.depthCompare = useDepth ? wgpu::CompareFunction::LessEqual : wgpu::CompareFunction::Always;
-
-			wgpu::RenderPipelineDescriptor rpd = {};
-			rpd.layout = pl;
-			rpd.vertex.module = mod; rpd.vertex.entryPoint = "vs_main";
-			rpd.vertex.bufferCount = 1; rpd.vertex.buffers = &vbl;
-			rpd.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
-			rpd.primitive.cullMode = wgpu::CullMode::None;
-			rpd.depthStencil = &ds;
-			rpd.multisample.count = 1; rpd.multisample.mask = 0xFFFFFFFFu;
-			rpd.fragment = &fs;
-			m_rsxPipelines[variant] = m_device.CreateRenderPipeline(&rpd);
-		}
-
-		wgpu::SamplerDescriptor sd = {};
-		sd.magFilter = wgpu::FilterMode::Linear; sd.minFilter = wgpu::FilterMode::Linear;
-		sd.addressModeU = wgpu::AddressMode::Repeat; sd.addressModeV = wgpu::AddressMode::Repeat;
-		m_rsxSampler = m_device.CreateSampler(&sd);
-
-		wgpu::TextureDescriptor wtd = {};
-		wtd.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
-		wtd.dimension = wgpu::TextureDimension::e2D;
-		wtd.size = {1, 1, 1};
-		wtd.format = wgpu::TextureFormat::RGBA8Unorm;
-		wtd.mipLevelCount = 1; wtd.sampleCount = 1;
-		m_whiteTex = m_device.CreateTexture(&wtd);
-		const uint32_t whitePx = 0xFFFFFFFFu;
-		wgpu::TexelCopyTextureInfo dst = {}; dst.texture = m_whiteTex; dst.aspect = wgpu::TextureAspect::All;
-		wgpu::TexelCopyBufferLayout lay = {}; lay.bytesPerRow = 4; lay.rowsPerImage = 1;
-		wgpu::Extent3D ext = {1, 1, 1};
-		m_queue.WriteTexture(&dst, &whitePx, 4, &lay, &ext);
-
-		wgpu::BindGroupEntry bge[2] = {};
-		bge[0].binding = 0; bge[0].sampler = m_rsxSampler;
-		bge[1].binding = 1; bge[1].textureView = m_whiteTex.CreateView();
-		wgpu::BindGroupDescriptor bgd = {}; bgd.layout = m_rsxTexBGL; bgd.entryCount = 2; bgd.entries = bge;
-		m_whiteBG = m_device.CreateBindGroup(&bgd);
-		printf("[GSH_WebGPUJs] Real RSX->WebGPU pipelines created (p0=%d p3=%d)\n", m_rsxPipelines[0]?1:0, m_rsxPipelines[3]?1:0);
-	}
-
-	// Consume and replay recorded RSX draws onto m_rsxColorTarget + m_rsxDepthTarget.
+	// Consume and replay recorded RSX commands into per-address RTT surface cache.
 	if (GetWebGPUCmdStream().Consume(m_activeFrame, m_lastConsumedFlip))
 	{
 		m_lastConsumedFlip = m_activeFrame.flip_id;
-		if (!m_activeFrame.draws.empty() && !m_activeFrame.vertices.empty())
+
+		// Upload newly decoded textures into GPU texture cache.
+		if (m_texCache.size() > 512) m_texCache.clear();
+		for (const auto& tdata : m_activeFrame.textures)
 		{
-			const uint32_t tw = m_activeFrame.surf_w ? m_activeFrame.surf_w : surfW;
-			const uint32_t th = m_activeFrame.surf_h ? m_activeFrame.surf_h : surfH;
-			if (!m_rsxColorTarget || m_rsxTargetW != tw || m_rsxTargetH != th)
-			{
-				wgpu::TextureDescriptor ctd = {};
-				ctd.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding;
-				ctd.dimension = wgpu::TextureDimension::e2D;
-				ctd.size = {tw, th, 1};
-				ctd.format = wgpu::TextureFormat::BGRA8Unorm;
-				ctd.mipLevelCount = 1; ctd.sampleCount = 1;
-				m_rsxColorTarget = m_device.CreateTexture(&ctd);
+			if (!tdata.width || !tdata.height || tdata.rgba.empty()) continue;
+			wgpu::TextureDescriptor td = {};
+			td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
+			td.dimension = wgpu::TextureDimension::e2D;
+			td.size = {tdata.width, tdata.height, 1};
+			td.format = wgpu::TextureFormat::RGBA8Unorm;
+			td.mipLevelCount = 1;
+			td.sampleCount = 1;
+			wgpu::Texture tex = m_device.CreateTexture(&td);
+			wgpu::TexelCopyTextureInfo dst = {}; dst.texture = tex; dst.aspect = wgpu::TextureAspect::All;
+			wgpu::TexelCopyBufferLayout lay = {}; lay.bytesPerRow = tdata.width * 4; lay.rowsPerImage = tdata.height;
+			wgpu::Extent3D ext = {tdata.width, tdata.height, 1};
+			m_queue.WriteTexture(&dst, tdata.rgba.data(), tdata.rgba.size(), &lay, &ext);
+			TexGpuEntry entry{};
+			entry.tex = tex;
+			entry.view = tex.CreateView();
+			m_texCache[tdata.key] = std::move(entry);
+		}
 
-				wgpu::TextureDescriptor dtd = {};
-				dtd.usage = wgpu::TextureUsage::RenderAttachment;
-				dtd.dimension = wgpu::TextureDimension::e2D;
-				dtd.size = {tw, th, 1};
-				dtd.format = wgpu::TextureFormat::Depth24Plus;
-				dtd.mipLevelCount = 1; dtd.sampleCount = 1;
-				m_rsxDepthTarget = m_device.CreateTexture(&dtd);
-				m_rsxTargetW = tw; m_rsxTargetH = th;
+		// Upload newly captured RSX Fragment Program bytecode into GPU storage buffer cache.
+		if (m_fpCache.size() > 256) m_fpCache.clear();
+		for (const auto& fpd : m_activeFrame.frag_programs)
+		{
+			if (fpd.hash == 0 || fpd.words.empty()) continue;
+			const size_t nbytes = std::max<size_t>(fpd.words.size() * sizeof(uint32_t), 16u);
+			wgpu::BufferDescriptor bd = {};
+			bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+			bd.size = (nbytes + 15u) & ~size_t(15u);
+			wgpu::Buffer buf = m_device.CreateBuffer(&bd);
+			m_queue.WriteBuffer(buf, 0, fpd.words.data(), fpd.words.size() * sizeof(uint32_t));
+			FpGpuEntry entry{};
+			entry.buf = buf;
+			entry.inst_count = static_cast<uint32_t>(fpd.words.size() / 4u);
+			m_fpCache[fpd.hash] = std::move(entry);
+		}
+
+		if (!m_activeFrame.draws.empty())
+		{
+			// Upload frame vertex buffer if there are vertices.
+			if (!m_activeFrame.vertices.empty())
+			{
+				const size_t vbytes = m_activeFrame.vertices.size() * sizeof(WgpuVertex);
+				if (!m_rsxVbuf || m_rsxVbufCap < vbytes)
+				{
+					m_rsxVbufCap = std::max(vbytes, size_t(512 * 1024));
+					wgpu::BufferDescriptor bd = {};
+					bd.usage = wgpu::BufferUsage::Vertex | wgpu::BufferUsage::CopyDst;
+					bd.size = m_rsxVbufCap;
+					m_rsxVbuf = m_device.CreateBuffer(&bd);
+				}
+				m_queue.WriteBuffer(m_rsxVbuf, 0, m_activeFrame.vertices.data(), vbytes);
 			}
 
-			// Upload any newly decoded textures into GPU texture cache.
-			if (m_texCache.size() > 512) m_texCache.clear();
-			for (const auto& tdata : m_activeFrame.textures)
-			{
-				if (!tdata.width || !tdata.height || tdata.rgba.empty()) continue;
-				wgpu::TextureDescriptor td = {};
-				td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst;
-				td.dimension = wgpu::TextureDimension::e2D;
-				td.size = {tdata.width, tdata.height, 1};
-				td.format = wgpu::TextureFormat::RGBA8Unorm;
-				td.mipLevelCount = 1; td.sampleCount = 1;
-				wgpu::Texture tex = m_device.CreateTexture(&td);
-				wgpu::TexelCopyTextureInfo dst = {}; dst.texture = tex; dst.aspect = wgpu::TextureAspect::All;
-				wgpu::TexelCopyBufferLayout lay = {}; lay.bytesPerRow = tdata.width * 4; lay.rowsPerImage = tdata.height;
-				wgpu::Extent3D ext = {tdata.width, tdata.height, 1};
-				m_queue.WriteTexture(&dst, tdata.rgba.data(), tdata.rgba.size(), &lay, &ext);
-
-				wgpu::BindGroupEntry bge[2] = {};
-				bge[0].binding = 0; bge[0].sampler = m_rsxSampler;
-				bge[1].binding = 1; bge[1].textureView = tex.CreateView();
-				wgpu::BindGroupDescriptor bgd = {}; bgd.layout = m_rsxTexBGL; bgd.entryCount = 2; bgd.entries = bge;
-				m_texCache[tdata.key] = m_device.CreateBindGroup(&bgd);
-			}
-
-			// Upload frame vertex buffer.
-			const size_t vbytes = m_activeFrame.vertices.size() * sizeof(WgpuVertex);
-			if (!m_rsxVbuf || m_rsxVbufCap < vbytes)
-			{
-				m_rsxVbufCap = std::max(vbytes, size_t(256 * 1024));
-				wgpu::BufferDescriptor bd = {};
-				bd.usage = wgpu::BufferUsage::Vertex | wgpu::BufferUsage::CopyDst;
-				bd.size = m_rsxVbufCap;
-				m_rsxVbuf = m_device.CreateBuffer(&bd);
-			}
-			m_queue.WriteBuffer(m_rsxVbuf, 0, m_activeFrame.vertices.data(), vbytes);
-
-			wgpu::RenderPassColorAttachment ca = {};
-			ca.view = m_rsxColorTarget.CreateView();
-			ca.loadOp = m_activeFrame.has_clear ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
-			ca.storeOp = wgpu::StoreOp::Store;
-			ca.clearValue = {m_activeFrame.clear_rgba[0], m_activeFrame.clear_rgba[1], m_activeFrame.clear_rgba[2], 1.0};
-			ca.depthSlice = wgpu::kDepthSliceUndefined;
-
-			wgpu::RenderPassDepthStencilAttachment da = {};
-			da.view = m_rsxDepthTarget.CreateView();
-			da.depthLoadOp = wgpu::LoadOp::Clear;
-			da.depthStoreOp = wgpu::StoreOp::Store;
-			da.depthClearValue = 1.0f;
-
-			wgpu::RenderPassDescriptor rpd = {};
-			rpd.colorAttachmentCount = 1; rpd.colorAttachments = &ca;
-			rpd.depthStencilAttachment = &da;
-
-			wgpu::RenderPassEncoder pass = encoder.BeginRenderPass(&rpd);
-			pass.SetVertexBuffer(0, m_rsxVbuf);
+			// Count non-clear draws and build dynamic uniform buffer.
+			uint32_t drawCount = 0;
 			for (const auto& cmd : m_activeFrame.draws)
 			{
-				const int variant = (cmd.blend_enabled ? 2 : 0) | (cmd.depth_test ? 1 : 0);
-				if (!m_rsxPipelines[variant]) continue;
-				pass.SetPipeline(m_rsxPipelines[variant]);
-				if (cmd.vp_w > 0 && cmd.vp_h > 0 && cmd.vp_x + cmd.vp_w <= tw && cmd.vp_y + cmd.vp_h <= th)
+				if (!cmd.is_clear && cmd.vertex_count > 0) drawCount++;
+			}
+
+			std::vector<uint8_t> uniStaging;
+			if (drawCount > 0)
+			{
+				const size_t uniBytes = static_cast<size_t>(drawCount) * kDrawUniStride;
+				uniStaging.assign(uniBytes, 0);
+				uint32_t dIdx = 0;
+				for (const auto& cmd : m_activeFrame.draws)
+				{
+					if (cmd.is_clear || cmd.vertex_count == 0) continue;
+					DrawUniformsGPU u{};
+					auto fpIt = (cmd.fp_hash != 0) ? m_fpCache.find(cmd.fp_hash) : m_fpCache.end();
+					const bool hasFp = (fpIt != m_fpCache.end() && fpIt->second.inst_count > 0);
+					// RSX CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS = 0x40; if unset, output is FP16 (R16[0]).
+					const bool fp16Out = hasFp && ((cmd.fp_shader_control & 0x40u) == 0u);
+					u.flags = (hasFp ? 1u : 0u) |
+					          (fp16Out ? 2u : 0u) |
+					          ((cmd.tex_enabled_mask & 0xFu) << 4u) |
+					          (cmd.alpha_test ? 256u : 0u) |
+					          ((static_cast<uint32_t>(cmd.alpha_func) & 7u) << 9u);
+					u.fp_inst_count = hasFp ? fpIt->second.inst_count : 0u;
+					u.alpha_ref = cmd.alpha_ref;
+					std::memcpy(uniStaging.data() + static_cast<size_t>(dIdx) * kDrawUniStride, &u, sizeof(u));
+					++dIdx;
+				}
+				if (!m_drawUniBuf || m_drawUniCap < uniBytes)
+				{
+					m_drawUniCap = std::max(uniBytes, size_t(64 * 1024));
+					wgpu::BufferDescriptor ubd = {};
+					ubd.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
+					ubd.size = m_drawUniCap;
+					m_drawUniBuf = m_device.CreateBuffer(&ubd);
+				}
+				m_queue.WriteBuffer(m_drawUniBuf, 0, uniStaging.data(), uniBytes);
+			}
+
+			// Replay commands in chronological order, batching consecutive draws on the same surface.
+			wgpu::RenderPassEncoder pass = nullptr;
+			uint32_t activeSurfAddr = 0xFFFFFFFFu;
+			uint32_t activeSurfW = 0;
+			uint32_t activeSurfH = 0;
+			uint32_t dIdx = 0;
+			bool anyDraw = false;
+
+			auto end_pass = [&]() {
+				if (pass)
+				{
+					pass.End();
+					pass = nullptr;
+					activeSurfAddr = 0xFFFFFFFFu;
+				}
+			};
+
+			auto begin_pass = [&](uint32_t saddr, uint32_t sw, uint32_t sh,
+			                      bool clearCol, const float clearRgba[4],
+			                      bool clearDepth, float clearDepthVal) -> bool {
+				end_pass();
+				SurfaceTarget* st = GetOrCreateSurface(saddr, sw, sh);
+				if (!st || !st->colorView || !st->depthView) return false;
+
+				wgpu::RenderPassColorAttachment ca = {};
+				ca.view = st->colorView;
+				ca.loadOp = clearCol ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
+				ca.storeOp = wgpu::StoreOp::Store;
+				ca.clearValue = {clearRgba[0], clearRgba[1], clearRgba[2], clearRgba[3]};
+				ca.depthSlice = wgpu::kDepthSliceUndefined;
+
+				wgpu::RenderPassDepthStencilAttachment da = {};
+				da.view = st->depthView;
+				da.depthLoadOp = clearDepth ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
+				da.depthStoreOp = wgpu::StoreOp::Store;
+				da.depthClearValue = clearDepthVal;
+
+				wgpu::RenderPassDescriptor rpd = {};
+				rpd.colorAttachmentCount = 1;
+				rpd.colorAttachments = &ca;
+				rpd.depthStencilAttachment = &da;
+
+				pass = encoder.BeginRenderPass(&rpd);
+				if (!pass) return false;
+				if (m_rsxVbuf) pass.SetVertexBuffer(0, m_rsxVbuf);
+				activeSurfAddr = saddr;
+				activeSurfW = st->width;
+				activeSurfH = st->height;
+				return true;
+			};
+
+			for (const auto& cmd : m_activeFrame.draws)
+			{
+				const uint32_t cw = cmd.surf_w ? cmd.surf_w : (m_activeFrame.surf_w ? m_activeFrame.surf_w : surfW);
+				const uint32_t ch = cmd.surf_h ? cmd.surf_h : (m_activeFrame.surf_h ? m_activeFrame.surf_h : surfH);
+
+				if (cmd.is_clear)
+				{
+					begin_pass(cmd.surface_addr, cw, ch,
+					           cmd.clear_color, cmd.clear_rgba,
+					           cmd.clear_depth, cmd.clear_depth_val);
+					if (m_lastDrawnSurface == 0) m_lastDrawnSurface = cmd.surface_addr;
+					continue;
+				}
+
+				if (cmd.vertex_count == 0 || !m_rsxVbuf) continue;
+				const uint32_t dynOffset = dIdx * kDrawUniStride;
+				++dIdx;
+
+				if (!pass || activeSurfAddr != cmd.surface_addr || activeSurfW != cw || activeSurfH != ch)
+				{
+					const float zeroRgba[4] = {0.f, 0.f, 0.f, 1.f};
+					if (!begin_pass(cmd.surface_addr, cw, ch, false, zeroRgba, false, 1.0f)) continue;
+				}
+
+				wgpu::RenderPipeline pipe = GetOrCreateRsxPipeline(cmd);
+				if (!pipe) continue;
+
+				// Build BindGroup for this draw: sampler + 4 textures (RTT-aware!) + FP buffer + dynamic uniform.
+				wgpu::BindGroupEntry bge[7] = {};
+				bge[0].binding = 0;
+				bge[0].sampler = m_rsxSampler;
+				for (uint32_t u = 0; u < kWgpuMaxFragTextures; ++u)
+				{
+					wgpu::TextureView tv = m_whiteView;
+					bool foundView = false;
+					const uint32_t taddr = cmd.tex_rsx_addr[u];
+					// Prefer live RTT surface if this unit points to another RSX surface (avoiding self-sampling).
+					if (taddr != 0 && taddr != cmd.surface_addr)
+					{
+						auto sit = m_surfaces.find(taddr);
+						if (sit != m_surfaces.end() && sit->second.colorView)
+						{
+							tv = sit->second.colorView;
+							foundView = true;
+						}
+					}
+					if (!foundView && cmd.tex_key[u] != 0)
+					{
+						auto tit = m_texCache.find(cmd.tex_key[u]);
+						if (tit != m_texCache.end() && tit->second.view)
+						{
+							tv = tit->second.view;
+						}
+					}
+					bge[1 + u].binding = 1 + u;
+					bge[1 + u].textureView = tv;
+				}
+
+				wgpu::Buffer fpBuf = m_dummyFpBuf;
+				if (cmd.fp_hash != 0)
+				{
+					auto fit = m_fpCache.find(cmd.fp_hash);
+					if (fit != m_fpCache.end() && fit->second.buf) fpBuf = fit->second.buf;
+				}
+				bge[5].binding = 5;
+				bge[5].buffer = fpBuf;
+				bge[5].size = wgpu::kWholeSize;
+
+				bge[6].binding = 6;
+				bge[6].buffer = m_drawUniBuf;
+				bge[6].offset = 0;
+				bge[6].size = sizeof(DrawUniformsGPU);
+
+				wgpu::BindGroupDescriptor bgd = {};
+				bgd.layout = m_rsxBGL;
+				bgd.entryCount = 7;
+				bgd.entries = bge;
+				wgpu::BindGroup bg = m_device.CreateBindGroup(&bgd);
+				if (!bg) continue;
+
+				pass.SetPipeline(pipe);
+				if (cmd.vp_w > 0 && cmd.vp_h > 0 &&
+				    cmd.vp_x + cmd.vp_w <= activeSurfW &&
+				    cmd.vp_y + cmd.vp_h <= activeSurfH)
 				{
 					pass.SetViewport(static_cast<float>(cmd.vp_x), static_cast<float>(cmd.vp_y),
 					                 static_cast<float>(cmd.vp_w), static_cast<float>(cmd.vp_h), 0.0f, 1.0f);
 				}
-				auto it = (cmd.tex_key != 0) ? m_texCache.find(cmd.tex_key) : m_texCache.end();
-				pass.SetBindGroup(0, (it != m_texCache.end()) ? it->second : m_whiteBG);
+				else
+				{
+					pass.SetViewport(0.f, 0.f, static_cast<float>(activeSurfW), static_cast<float>(activeSurfH), 0.0f, 1.0f);
+				}
+				pass.SetBindGroup(0, bg, 1, &dynOffset);
 				pass.Draw(cmd.vertex_count, 1, cmd.first_vertex, 0);
+
+				m_lastDrawnSurface = cmd.surface_addr;
+				anyDraw = true;
 			}
-			pass.End();
-			m_hasGpuFrame = true;
-			g_webgpu_content_frames.fetch_add(1, std::memory_order_relaxed);
+
+			end_pass();
+
+			if (anyDraw)
+			{
+				m_hasGpuFrame = true;
+				g_webgpu_content_frames.fetch_add(1, std::memory_order_relaxed);
+			}
+			// Select presentation surface: exact flip buffer if rendered, else last drawn surface.
+			if (m_activeFrame.flip_surface_addr != 0 && m_surfaces.count(m_activeFrame.flip_surface_addr))
+			{
+				m_presentSurface = m_activeFrame.flip_surface_addr;
+			}
+			else if (m_surfaces.count(m_lastDrawnSurface))
+			{
+				m_presentSurface = m_lastDrawnSurface;
+			}
 		}
 	}
 
+	// Present the active RTT surface to the swapchain via fullscreen blit pipeline.
 	bool blitted = false;
-	if (m_hasGpuFrame && m_rsxColorTarget)
+	wgpu::TextureView presentView = nullptr;
+	if (m_hasGpuFrame)
+	{
+		auto pit = m_surfaces.find(m_presentSurface);
+		if (pit != m_surfaces.end() && pit->second.colorView)
+		{
+			presentView = pit->second.colorView;
+		}
+		else if (!m_surfaces.empty())
+		{
+			presentView = m_surfaces.begin()->second.colorView;
+		}
+	}
+
+	if (presentView)
 	{
 		if (!m_blitPipeline)
 		{
@@ -449,7 +1181,7 @@ struct VSOut { @builtin(position) pos : vec4<f32>, @location(0) uv : vec2<f32>, 
 		{
 			wgpu::BindGroupEntry bge[2] = {};
 			bge[0].binding = 0; bge[0].sampler = m_blitSampler;
-			bge[1].binding = 1; bge[1].textureView = m_rsxColorTarget.CreateView();
+			bge[1].binding = 1; bge[1].textureView = presentView;
 			wgpu::BindGroupDescriptor bgd = {}; bgd.layout = m_blitBGL; bgd.entryCount = 2; bgd.entries = bge;
 			wgpu::BindGroup bg = m_device.CreateBindGroup(&bgd);
 			wgpu::RenderPassColorAttachment ca = {}; ca.view = surfaceTex.texture.CreateView();
@@ -462,6 +1194,7 @@ struct VSOut { @builtin(position) pos : vec4<f32>, @location(0) uv : vec2<f32>, 
 		}
 	}
 
+	// Legacy guest-VRAM front-buffer fallback (if no GPU draws recorded yet)
 	if (!blitted && haveFrame)
 	{
 		if (!m_fbTexture || m_fbTexW != fb_w || m_fbTexH != fb_h)
@@ -476,99 +1209,38 @@ struct VSOut { @builtin(position) pos : vec4<f32>, @location(0) uv : vec2<f32>, 
 			m_fbTexture = m_device.CreateTexture(&td);
 			m_fbTexW = fb_w;
 			m_fbTexH = fb_h;
-			m_lastFlip = 0; // force a re-upload into the new texture
-				printf("[GSH_WebGPUJs] m_fbTexture recreate -> %ux%u\n", fb_w, fb_h);
+			m_lastFlip = 0;
 		}
 
-		// Re-read VRAM only when a new frame was flipped (the splash is static,
-		// so this is one upload, not one per browser frame).
 		if (m_fbTexture && flip != m_lastFlip)
 		{
-			// M2a: if this frame recorded a textured draw, sample the GAME's real texture (record/replay)
-			// instead of the software-P2-DRAW VRAM copy. Clear-only frames fall back to the VRAM buffer.
-			// ALWAYS read the draw-surface snapshot (the asset we actually rasterized), NOT the raw flipped
-			// display buffer. The game double-buffers and flips an UNDRAWN/stale buffer on ~half its flips;
-			// reading g_webgpu_fb_host on those shows the WRONG asset, alternating right<->wrong frame-to-frame
-			// (user: "picking up the wrong asset and right one back-and-forth"). The snapshot holds the last
-			// drawn frame, so using it on EVERY flip removes the alternation. fb_host only before 1st snapshot.
-			const uint64_t s_texHost = g_webgpu_tex_host.load(std::memory_order_relaxed);
-			const bool from_tex = (s_texHost != 0);
-			const uint32_t src_pitch = from_tex ? g_webgpu_tex_pitch.load(std::memory_order_relaxed) : fb_pitch;
 			const uint8_t* base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(
-				from_tex ? s_texHost
-				         : g_webgpu_fb_host.load(std::memory_order_relaxed)));
-			static thread_local int s_m2a_log = 0;
-			if (from_tex && s_m2a_log++ < 2) printf("[GSH_WebGPUJs] M2a: sampling GAME texture via pipeline (record/replay), not the P2-DRAW VRAM copy\n");
+				g_webgpu_fb_host.load(std::memory_order_relaxed)));
 			if (base)
 			{
-				m_fbStaging.resize(static_cast<size_t>(fb_w) * fb_h);
-				// PS3 display buffers are A8R8G8B8 big-endian: memory bytes are
-				// [A][R][G][B]. Packing them as a host little-endian u32 lays the
-				// bytes out [B][G][R][A] == BGRA8Unorm, which is the surface
-				// format — so the swizzle is just this byte repack.
-				uint64_t sR=0,sG=0,sB=0,sR2=0,sG2=0,sB2=0; // per-channel sums for COLOR VARIANCE. The game flips a UNIFORM
-					// navy backbuffer that the edge-density/coverage metrics could not cleanly reject (a navy gradient overlapped
-					// sparse menu frames). Color stddev separates them with margin: uniform navy ~7, the varied menu ~26+.
-					for (uint32_t y = 0; y < fb_h; y++)
+				const size_t npix = static_cast<size_t>(fb_w) * fb_h;
+				m_fbStaging.resize(npix);
+				for (uint32_t y = 0; y < fb_h; y++)
+				{
+					const uint8_t* srcRow = base + static_cast<size_t>(y) * fb_pitch;
+					uint32_t* dstRow = m_fbStaging.data() + static_cast<size_t>(y) * fb_w;
+					for (uint32_t x = 0; x < fb_w; x++)
 					{
-						const uint8_t* srcRow = base + static_cast<size_t>(y) * src_pitch;
-						uint32_t* dstRow = m_fbStaging.data() + static_cast<size_t>(y) * fb_w;
-						for (uint32_t x = 0; x < fb_w; x++)
-						{
-							const uint8_t* p = srcRow + static_cast<size_t>(x) * 4;
-							const uint32_t R = p[1], G = p[2], B = p[3];
-							dstRow[x] = 0xFF000000u | (R << 16) | (G << 8) | B; // force opaque
-							sR += R; sG += G; sB += B;
-							sR2 += static_cast<uint64_t>(R) * R; sG2 += static_cast<uint64_t>(G) * G; sB2 += static_cast<uint64_t>(B) * B;
-						}
-					}
-					const double nn = static_cast<double>(fb_w) * fb_h;
-					const double mR = sR / nn, mG = sG / nn, mB = sB / nn;
-					const double vR = static_cast<double>(sR2) / nn - mR * mR;
-					const double vG = static_cast<double>(sG2) / nn - mG * mG;
-					const double vB = static_cast<double>(sB2) / nn - mB * mB;
-					const double coverage = (std::sqrt(vR > 0 ? vR : 0) + std::sqrt(vG > 0 ? vG : 0) + std::sqrt(vB > 0 ? vB : 0)) / 3.0; // avg color stddev
-					static std::vector<uint32_t> s_persist;
-					const size_t npix = static_cast<size_t>(fb_w) * fb_h;
-					if (s_persist.size() != npix) s_persist.assign(npix, 0xFF000000u);
-					const bool worldFrame = (coverage > 15.0); // color-stddev threshold: refresh s_persist only on a VARIED frame (real menu), hold it on uniform navy/black backbuffers
-				if (worldFrame)
-				{
-					g_webgpu_content_frames.fetch_add(1, std::memory_order_relaxed); // real content on screen -> JS gauge can hide
-					// Throttle composite updates ~2.5s: the title cycles scenes every frame (unthrottled 120fps);
-					// memcpy-ing each one is the "very flashy". Holding each frame ~2.5s makes it change slowly.
-					static std::chrono::steady_clock::time_point s_lastUpd{}; static bool s_firstUpd = true;
-					const auto s_nowt = std::chrono::steady_clock::now();
-					if (s_firstUpd || std::chrono::duration<double>(s_nowt - s_lastUpd).count() > 2.5) {
-						std::memcpy(s_persist.data(), m_fbStaging.data(), npix * 4);
-						s_lastUpd = s_nowt; s_firstUpd = false;
+						const uint8_t* p = srcRow + static_cast<size_t>(x) * 4;
+						dstRow[x] = 0xFF000000u | (static_cast<uint32_t>(p[1]) << 16) |
+						            (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
 					}
 				}
-					// else: HOLD s_persist (the last varied/menu frame). Do NOT overlay low-variance frames — those ARE
-					// the game's uniform navy/black backbuffers (it double-buffers menu<->navy ~50/50). Overlaying their
-					// non-black navy pixels overwrites the held menu with navy, and the next menu flip restores it: that
-					// menu<->navy alternation, ~30/s, IS the live flash (12s timelapse captures alias it and look stable).
-					// The menu's real content arrives in the high-variance memcpy above, so holding loses no content.
-				{
-					wgpu::TexelCopyTextureInfo dst = {};
-					dst.texture = m_fbTexture;
-					dst.aspect  = wgpu::TextureAspect::All;
-					wgpu::TexelCopyBufferLayout layout = {};
-					layout.bytesPerRow  = fb_w * 4;
-					layout.rowsPerImage = fb_h;
-					wgpu::Extent3D ext = { fb_w, fb_h, 1 };
-					m_queue.WriteTexture(&dst, s_persist.data(), npix * 4, &layout, &ext);
-				}
+				wgpu::TexelCopyTextureInfo dst = {}; dst.texture = m_fbTexture; dst.aspect = wgpu::TextureAspect::All;
+				wgpu::TexelCopyBufferLayout layout = {}; layout.bytesPerRow = fb_w * 4; layout.rowsPerImage = fb_h;
+				wgpu::Extent3D ext = { fb_w, fb_h, 1 };
+				m_queue.WriteTexture(&dst, m_fbStaging.data(), npix * 4, &layout, &ext);
 				m_lastFlip = flip;
 			}
 		}
 
-		{ static int s_bd = 0; if (s_bd++ < 12 || (flip % 50u) == 0u) printf("[BLITDBG] flip=%llu haveFrame=%d fb=0x%x %ux%u sw=%ux%u mfb=%d\n", static_cast<unsigned long long>(flip), haveFrame?1:0, fb_addr, fb_w, fb_h, surfW, surfH, m_fbTexture?1:0); }
 		if (m_fbTexture)
 		{
-			// Phase-0 spike (2026-06-03): present via a REAL WGSL render pipeline (textured
-			// fullscreen triangle sampling m_fbTexture) instead of CopyTextureToTexture. Proves
-			// the full WebGPU graphics path works in our Dawn build — the basis for the VK port.
 			if (!m_blitPipeline)
 			{
 				static const char* kBlitWGSL = R"WGSL(
@@ -606,49 +1278,8 @@ struct VSOut { @builtin(position) pos : vec4<f32>, @location(0) uv : vec2<f32>, 
 				wgpu::SamplerDescriptor sd = {}; sd.magFilter = wgpu::FilterMode::Linear; sd.minFilter = wgpu::FilterMode::Linear;
 				sd.addressModeU = wgpu::AddressMode::ClampToEdge; sd.addressModeV = wgpu::AddressMode::ClampToEdge;
 				m_blitSampler = m_device.CreateSampler(&sd);
-				printf("[GSH_WebGPUJs] Phase-0 spike: real WGSL blit pipeline created (p=%d s=%d bgl=%d)\n", m_blitPipeline?1:0, m_blitSampler?1:0, m_blitBGL?1:0);
 			}
-	if (!m_geomPipeline && m_blitBGL)
-	{
-		static const char* kGeomWGSL = R"WGSL(
-	struct VSIn  { @location(0) pos : vec2<f32>, @location(1) uv : vec2<f32> };
-	struct VSOut { @builtin(position) pos : vec4<f32>, @location(0) uv : vec2<f32> };
-	@vertex fn vs_main(i : VSIn) -> VSOut { var o : VSOut; o.pos = vec4<f32>(i.pos, 0.0, 1.0); o.uv = i.uv; return o; }
-	@group(0) @binding(0) var samp : sampler;
-	@group(0) @binding(1) var tex  : texture_2d<f32>;
-	@fragment fn fs_main(v : VSOut) -> @location(0) vec4<f32> { let c = textureSample(tex, samp, v.uv); return c; }
-		)WGSL";
-		wgpu::ShaderSourceWGSL wgsl = {}; wgsl.code = kGeomWGSL;
-		wgpu::ShaderModuleDescriptor smd = {}; smd.nextInChain = &wgsl;
-		wgpu::ShaderModule mod = m_device.CreateShaderModule(&smd);
-		wgpu::PipelineLayoutDescriptor pld = {}; pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &m_blitBGL;
-		wgpu::PipelineLayout pl = m_device.CreatePipelineLayout(&pld);
-		wgpu::VertexAttribute attrs[2] = {};
-		attrs[0].format = wgpu::VertexFormat::Float32x2; attrs[0].offset = 0; attrs[0].shaderLocation = 0;
-		attrs[1].format = wgpu::VertexFormat::Float32x2; attrs[1].offset = 8; attrs[1].shaderLocation = 1;
-		wgpu::VertexBufferLayout vbl = {}; vbl.arrayStride = 16; vbl.attributeCount = 2; vbl.attributes = attrs;
-		wgpu::BlendState blend = {};
-		blend.color.srcFactor = wgpu::BlendFactor::SrcAlpha; blend.color.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha; blend.color.operation = wgpu::BlendOperation::Add;
-		blend.alpha.srcFactor = wgpu::BlendFactor::One;      blend.alpha.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha; blend.alpha.operation = wgpu::BlendOperation::Add;
-		wgpu::ColorTargetState cts = {}; cts.format = wgpu::TextureFormat::BGRA8Unorm; cts.blend = &blend; cts.writeMask = wgpu::ColorWriteMask::All;
-		wgpu::FragmentState fs = {}; fs.module = mod; fs.entryPoint = "fs_main"; fs.targetCount = 1; fs.targets = &cts;
-		wgpu::RenderPipelineDescriptor rpd = {}; rpd.layout = pl;
-		rpd.vertex.module = mod; rpd.vertex.entryPoint = "vs_main"; rpd.vertex.bufferCount = 1; rpd.vertex.buffers = &vbl;
-		rpd.primitive.topology = wgpu::PrimitiveTopology::TriangleList; rpd.multisample.count = 1; rpd.multisample.mask = 0xFFFFFFFFu;
-		rpd.fragment = &fs;
-		m_geomPipeline = m_device.CreateRenderPipeline(&rpd);
-		// a centered, half-size quad in clip space (pos.xy, uv.xy); UV Y flipped (texture top = clip +y)
-		// B2: a 2x2 grid (quadrants) each sampling the full splash — validates an N-quad command list
-		// (multiple positioned quads composited from one vertex buffer + one draw).
-		// production present: a fullscreen quad (clip [-1,1], uv [0,1] Y-flipped). Real RSX sprite draws
-		// will supply per-vertex pos/uv here once worker-side vertex extraction lands (gated on the menu).
-		const float quad[24] = { -1.f,-1.f,0.f,1.f,  1.f,-1.f,1.f,1.f,  -1.f,1.f,0.f,0.f,
-		                         -1.f,1.f,0.f,0.f,  1.f,-1.f,1.f,1.f,   1.f,1.f,1.f,0.f };
-		wgpu::BufferDescriptor bd = {}; bd.usage = wgpu::BufferUsage::Vertex | wgpu::BufferUsage::CopyDst; bd.size = sizeof(quad);
-		m_geomVbuf = m_device.CreateBuffer(&bd); m_queue.WriteBuffer(m_geomVbuf, 0, quad, sizeof(quad));
-		printf("[GSH_WebGPUJs] B-step1: geometry pipeline created (p=%d vbuf=%d)\n", m_geomPipeline?1:0, m_geomVbuf?1:0);
-	}
-			if (m_geomPipeline && m_geomVbuf && m_blitSampler && m_blitBGL)
+			if (m_blitPipeline && m_blitSampler && m_blitBGL)
 			{
 				wgpu::BindGroupEntry bge[2] = {};
 				bge[0].binding = 0; bge[0].sampler = m_blitSampler;
@@ -657,10 +1288,10 @@ struct VSOut { @builtin(position) pos : vec4<f32>, @location(0) uv : vec2<f32>, 
 				wgpu::BindGroup bg = m_device.CreateBindGroup(&bgd);
 				wgpu::RenderPassColorAttachment ca = {}; ca.view = surfaceTex.texture.CreateView();
 				ca.loadOp = wgpu::LoadOp::Clear; ca.storeOp = wgpu::StoreOp::Store;
-				ca.clearValue = { 0.0, 0.0, 0.0, 1.0 }; ca.depthSlice = wgpu::kDepthSliceUndefined;
+				ca.clearValue = {0.0, 0.0, 0.0, 1.0}; ca.depthSlice = wgpu::kDepthSliceUndefined;
 				wgpu::RenderPassDescriptor pd = {}; pd.colorAttachmentCount = 1; pd.colorAttachments = &ca;
 				wgpu::RenderPassEncoder pass = encoder.BeginRenderPass(&pd);
-				pass.SetPipeline(m_geomPipeline); pass.SetBindGroup(0, bg); pass.SetVertexBuffer(0, m_geomVbuf); pass.Draw(6); pass.End();
+				pass.SetPipeline(m_blitPipeline); pass.SetBindGroup(0, bg); pass.Draw(3); pass.End();
 				blitted = true;
 			}
 		}
@@ -668,17 +1299,12 @@ struct VSOut { @builtin(position) pos : vec4<f32>, @location(0) uv : vec2<f32>, 
 
 	if (!blitted)
 	{
-		// No real frame yet — present solid black (honest "nothing rendered").
-		// This deliberately replaces the old animated placeholder clear.
 		wgpu::TextureView view = surfaceTex.texture.CreateView();
 		if (!view) return false;
 		wgpu::RenderPassColorAttachment ca = {};
 		ca.view       = view;
 		ca.loadOp     = wgpu::LoadOp::Clear;
 		ca.storeOp    = wgpu::StoreOp::Store;
-		// M1a: real RSX-driven render-pass clear — use the game's last clear color (published by the
-		// worker's clear_surface) instead of hardcoded black. The record(worker)->replay(main) spine:
-		// an RSX clear becomes a real WebGPU render-pass clear on the device thread.
 		const uint32_t cc = g_webgpu_clear_color.load(std::memory_order_acquire);
 		ca.clearValue = { ((cc>>16)&0xFF)/255.0, ((cc>>8)&0xFF)/255.0, (cc&0xFF)/255.0, ((cc>>24)&0xFF)/255.0 };
 		ca.depthSlice = wgpu::kDepthSliceUndefined;
@@ -689,134 +1315,23 @@ struct VSOut { @builtin(position) pos : vec4<f32>, @location(0) uv : vec2<f32>, 
 		pass.End();
 	}
 
-	// Option-B step 1: positioned textured-quad pipeline (vertex buffer + alpha blend). Built lazily once
-	// the blit BGL exists; validated by drawing a synthetic positioned, semi-transparent quad over the frame.
-	// M3 PoC (2026-06-04): compile-validate the WGSL shader-interpreter — register file, data-driven
-	// opcode loop, dynamic register indexing, textureSampleLevel in a loop, storage-buffer instr stream.
-	// If this pipeline compiles, WGSL accepts the interpreter approach (M3's one real risk). One-shot.
-	// M3 (2026-06-04): WGSL RSX-shader interpreter — register file + data-driven opcode loop. Now
-	// EXECUTES a real program (TEX R0; MOVU R1=tint; MUL R0=R0*R1) to prove end-to-end, not just compile.
-	if (!m_interpTried && m_blitBGL)
-	{
-		m_interpTried = true;
-		static const char* kW = R"WGSL(
-struct VSOut { @builtin(position) pos : vec4<f32>, @location(0) uv : vec2<f32> };
-@vertex fn vs_main(@builtin(vertex_index) vid : u32) -> VSOut {
-  var c = array<vec2<f32>,3>(vec2<f32>(-1.,-1.), vec2<f32>(3.,-1.), vec2<f32>(-1.,3.));
-  let xy = c[vid]; var o : VSOut; o.pos = vec4<f32>(xy,0.,1.); o.uv = vec2<f32>((xy.x+1.)*.5,(1.-xy.y)*.5); return o; }
-@group(0) @binding(0) var samp : sampler;
-@group(0) @binding(1) var tex  : texture_2d<f32>;
-@group(0) @binding(2) var<storage, read> prog : array<vec4<u32>>;
-@group(0) @binding(3) var<uniform> uni : vec4<f32>;
-fn swap32(w : u32) -> u32 { return ((w & 0x00FF00FFu) << 8u) | ((w & 0xFF00FF00u) >> 8u); } // RSX FP word byte-swap (from_be32)
-fn cmp(v : vec4<f32>, i : u32) -> f32 { if (i==0u){return v.x;} if (i==1u){return v.y;} if (i==2u){return v.z;} return v.w; }
-fn rd_sw(v : vec4<f32>, sw : u32) -> vec4<f32> { return vec4<f32>(cmp(v,sw&3u), cmp(v,(sw>>2u)&3u), cmp(v,(sw>>4u)&3u), cmp(v,(sw>>6u)&3u)); }
-@fragment fn fs_main(v : VSOut) -> @location(0) vec4<f32> {
-  var R : array<vec4<f32>, 16>;
-  for (var k = 0u; k < 16u; k = k + 1u) { R[k] = vec4<f32>(0.); }
-  let n = arrayLength(&prog);
-  var pc = 0u;
-  for (var guard = 0u; guard < 65536u; guard = guard + 1u) { // bounded PC-driven loop (control flow)
-    if (pc >= n) { break; }
-    let ins = prog[pc];
-    let hex = swap32(ins.x);
-    let w0 = swap32(ins.y); let w1 = swap32(ins.z); let w2 = swap32(ins.w);
-    let op  = ((hex >> 24u) & 0x3Fu) | (((w1 >> 31u) & 1u) << 6u);
-    let dst = (hex >> 1u) & 0xFu;
-    let m   = vec4<bool>(((hex>>9u)&1u)!=0u, ((hex>>10u)&1u)!=0u, ((hex>>11u)&1u)!=0u, ((hex>>12u)&1u)!=0u);
-    let sat = ((hex >> 31u) & 1u) != 0u;
-    var v0 = rd_sw(R[(w0>>2u)&0xFu], (w0>>9u)&0xFFu); if(((w0>>17u)&1u)!=0u){v0=-v0;} if(((w0>>28u)&1u)!=0u){v0=abs(v0);}
-    var v1 = rd_sw(R[(w1>>2u)&0xFu], (w1>>9u)&0xFFu); if(((w1>>17u)&1u)!=0u){v1=-v1;} if(((w1>>18u)&1u)!=0u){v1=abs(v1);}
-    var v2 = rd_sw(R[(w2>>2u)&0xFu], (w2>>9u)&0xFFu); if(((w2>>17u)&1u)!=0u){v2=-v2;} if(((w2>>28u)&1u)!=0u){v2=abs(v2);}
-    var next = pc + 1u; var write = true; var r = vec4<f32>(0.);
-    switch op {                                                  // real RSX FP opcode values (FPOpcodes.h)
-      case 0x01u: { r = v0; }                                    // MOV
-      case 0x02u: { r = v0 * v1; }                               // MUL
-      case 0x03u: { r = v0 + v1; }                               // ADD
-      case 0x04u: { r = v0 * v1 + v2; }                          // MAD
-      case 0x05u: { r = vec4<f32>(dot(v0.xyz, v1.xyz)); }        // DP3
-      case 0x06u: { r = vec4<f32>(dot(v0, v1)); }                // DP4
-      case 0x08u: { r = min(v0, v1); }                           // MIN
-      case 0x09u: { r = max(v0, v1); }                           // MAX
-      case 0x0Au: { r = select(vec4<f32>(0.), vec4<f32>(1.), v0 <  v1); } // SLT
-      case 0x0Bu: { r = select(vec4<f32>(0.), vec4<f32>(1.), v0 >= v1); } // SGE
-      case 0x0Cu: { r = select(vec4<f32>(0.), vec4<f32>(1.), v0 <= v1); } // SLE
-      case 0x0Du: { r = select(vec4<f32>(0.), vec4<f32>(1.), v0 >  v1); } // SGT
-      case 0x0Eu: { r = select(vec4<f32>(0.), vec4<f32>(1.), v0 != v1); } // SNE
-      case 0x0Fu: { r = select(vec4<f32>(0.), vec4<f32>(1.), v0 == v1); } // SEQ
-      case 0x10u: { r = fract(v0); }                             // FRC
-      case 0x11u: { r = floor(v0); }                             // FLR
-      case 0x17u: { r = textureSampleLevel(tex, samp, v.uv, 0.); } // TEX
-      case 0x1Au: { r = vec4<f32>(1.0) / v0; }                   // RCP
-      case 0x1Bu: { r = inverseSqrt(v0); }                       // RSQ
-      case 0x1Cu: { r = exp2(v0); }                              // EX2
-      case 0x1Du: { r = log2(v0); }                              // LG2
-      case 0x1Fu: { r = mix(v2, v1, v0); }                       // LRP
-      case 0x22u: { r = cos(v0); }                               // COS
-      case 0x23u: { r = sin(v0); }                               // SIN
-      case 0x26u: { r = pow(v0, v1); }                           // POW
-      case 0x38u: { r = vec4<f32>(dot(v0.xy, v1.xy)); }          // DP2
-      case 0x39u: { r = vec4<f32>(normalize(v0.xyz), 1.0); }     // NRM
-      case 0x3Au: { r = v0 / v1; }                               // DIV
-      case 0x42u: { write = false; if (v0.x <= 0.0) { next = pc + ((w1 >> 16u) & 0xFFFFu); } } // IFE (branch)
-      default:    { r = v0 + uni * 0.0; }                        // NOP / unhandled (uni kept referenced)
-    }
-    if (write) { if (sat) { r = clamp(r, vec4<f32>(0.), vec4<f32>(1.)); } R[dst] = select(R[dst], r, m); }
-    pc = next;
-  }
-  return R[0]; }
-		)WGSL";
-		wgpu::ShaderSourceWGSL ws = {}; ws.code = kW; wgpu::ShaderModuleDescriptor smd = {}; smd.nextInChain = &ws;
-		wgpu::ShaderModule mod = m_device.CreateShaderModule(&smd);
-		wgpu::BindGroupLayoutEntry e[4] = {};
-		e[0].binding=0; e[0].visibility=wgpu::ShaderStage::Fragment; e[0].sampler.type=wgpu::SamplerBindingType::Filtering;
-		e[1].binding=1; e[1].visibility=wgpu::ShaderStage::Fragment; e[1].texture.sampleType=wgpu::TextureSampleType::Float; e[1].texture.viewDimension=wgpu::TextureViewDimension::e2D;
-		e[2].binding=2; e[2].visibility=wgpu::ShaderStage::Fragment; e[2].buffer.type=wgpu::BufferBindingType::ReadOnlyStorage;
-		e[3].binding=3; e[3].visibility=wgpu::ShaderStage::Fragment; e[3].buffer.type=wgpu::BufferBindingType::Uniform;
-		wgpu::BindGroupLayoutDescriptor bd={}; bd.entryCount=4; bd.entries=e; m_interpBGL=m_device.CreateBindGroupLayout(&bd);
-		wgpu::PipelineLayoutDescriptor pld={}; pld.bindGroupLayoutCount=1; pld.bindGroupLayouts=&m_interpBGL;
-		wgpu::PipelineLayout pl=m_device.CreatePipelineLayout(&pld);
-		wgpu::ColorTargetState cts={}; cts.format=wgpu::TextureFormat::BGRA8Unorm; cts.writeMask=wgpu::ColorWriteMask::All;
-		wgpu::FragmentState fs={}; fs.module=mod; fs.entryPoint="fs_main"; fs.targetCount=1; fs.targets=&cts;
-		wgpu::RenderPipelineDescriptor rpd={}; rpd.layout=pl; rpd.vertex.module=mod; rpd.vertex.entryPoint="vs_main";
-		rpd.primitive.topology=wgpu::PrimitiveTopology::TriangleList; rpd.multisample.count=1; rpd.multisample.mask=0xFFFFFFFFu; rpd.fragment=&fs;
-		m_interpPipeline=m_device.CreateRenderPipeline(&rpd);
-		const uint32_t prog[12]={0,0,0,0, 4,1,0,0, 1,0,0,1}; // TEX R0 ; MOVU R1=uni ; MUL R0=R0*R1
-		wgpu::BufferDescriptor ib={}; ib.usage=wgpu::BufferUsage::Storage|wgpu::BufferUsage::CopyDst; ib.size=sizeof(prog);
-		m_interpInstr=m_device.CreateBuffer(&ib); m_queue.WriteBuffer(m_interpInstr,0,prog,sizeof(prog));
-		const float tint[4]={0.35f,1.0f,0.35f,1.0f}; wgpu::BufferDescriptor ub={}; ub.usage=wgpu::BufferUsage::Uniform|wgpu::BufferUsage::CopyDst; ub.size=sizeof(tint);
-		m_interpUni=m_device.CreateBuffer(&ub); m_queue.WriteBuffer(m_interpUni,0,tint,sizeof(tint));
-		printf("[GSH_WebGPUJs] M3: interpreter pipeline+program+uniform created (p=%d)\n", m_interpPipeline?1:0);
-	}
-	// M3 dev-test: render the splash THROUGH the interpreter (tinted) to prove it executes. (off after validation)
-	static const bool s_m3_devtest = false; // M3 validated 2026-06-04 (interpreter executes); off for clean output
-	if (s_m3_devtest && m_interpPipeline && m_interpBGL && m_interpInstr && m_interpUni && m_fbTexture && m_blitSampler)
-	{
-		wgpu::BindGroupEntry b[4]={}; b[0].binding=0; b[0].sampler=m_blitSampler; b[1].binding=1; b[1].textureView=m_fbTexture.CreateView();
-		b[2].binding=2; b[2].buffer=m_interpInstr; b[2].size=wgpu::kWholeSize; b[3].binding=3; b[3].buffer=m_interpUni; b[3].size=wgpu::kWholeSize;
-		wgpu::BindGroupDescriptor bgd={}; bgd.layout=m_interpBGL; bgd.entryCount=4; bgd.entries=b; wgpu::BindGroup bg=m_device.CreateBindGroup(&bgd);
-		wgpu::RenderPassColorAttachment ca={}; ca.view=surfaceTex.texture.CreateView(); ca.loadOp=wgpu::LoadOp::Clear; ca.storeOp=wgpu::StoreOp::Store;
-		ca.clearValue={0.,0.,0.,1.}; ca.depthSlice=wgpu::kDepthSliceUndefined; wgpu::RenderPassDescriptor pd={}; pd.colorAttachmentCount=1; pd.colorAttachments=&ca;
-		wgpu::RenderPassEncoder pass=encoder.BeginRenderPass(&pd); pass.SetPipeline(m_interpPipeline); pass.SetBindGroup(0,bg); pass.Draw(3); pass.End();
-		static thread_local int sl=0; if (sl++<2) printf("[GSH_WebGPUJs] M3: splash rendered THROUGH the WGSL interpreter (TEX*tint) — interpreter executes end-to-end\n");
-	}
 	wgpu::CommandBuffer cmd = encoder.Finish();
 	m_queue.Submit(1, &cmd);
 
 	m_framesRendered++;
 	{
-		// Event-driven log: fire on ANY change of fb/flip/blit (so the first real
-		// framebuffer/flip is caught instantly), plus a sparse 1200-frame (~10s)
-		// heartbeat. This stops the per-second flood from rolling the SCALL/SEMBLOCK
-		// stall-trace out of the console ring buffer.
-		static thread_local unsigned s_pfb = 0xFFFFFFFFu; static thread_local unsigned long long s_pflip = ~0ull; static thread_local int s_pblit = -1;
+		static thread_local unsigned s_pfb = 0xFFFFFFFFu;
+		static thread_local unsigned long long s_pflip = ~0ull;
+		static thread_local int s_pblit = -1;
 		const bool changed = (fb_addr != s_pfb) || (static_cast<unsigned long long>(flip) != s_pflip) || ((blitted ? 1 : 0) != s_pblit);
 		if (changed || (m_framesRendered % 1200) == 1)
 		{
 			const double heapMiB = static_cast<double>(emscripten_get_heap_size()) / (1024.0 * 1024.0);
-			printf("[GSH_WebGPUJs] Render frame=%d booted=%d blit=%d fb=0x%x %ux%u flip=%llu heap=%.0fMiB%s\n",
+			printf("[GSH_WebGPUJs] Render frame=%d booted=%d blit=%d fb=0x%x %ux%u flip=%llu surfs=%zu fps=%zu texs=%zu pipes=%zu heap=%.0fMiB%s\n",
 			       m_framesRendered, m_booted ? 1 : 0, blitted ? 1 : 0,
-			       fb_addr, fb_w, fb_h, static_cast<unsigned long long>(flip), heapMiB, changed ? " <CHANGED>" : "");
+			       fb_addr, fb_w, fb_h, static_cast<unsigned long long>(flip),
+			       m_surfaces.size(), m_fpCache.size(), m_texCache.size(), m_rsxPipelines.size(),
+			       heapMiB, changed ? " <CHANGED>" : "");
 			s_pfb = fb_addr; s_pflip = static_cast<unsigned long long>(flip); s_pblit = blitted ? 1 : 0;
 		}
 	}

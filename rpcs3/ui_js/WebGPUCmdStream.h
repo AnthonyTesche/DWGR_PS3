@@ -8,11 +8,38 @@
 // and CGSH_WebGPUJs (browser main thread owning wgpu::Device).
 // Deliberately avoids RPCS3 headers so GSH_WebGPUJs stays lightweight.
 
+static constexpr uint32_t kWgpuMaxFragTextures = 4;
+
+enum class WgpuBlendMode : uint8_t
+{
+	Opaque = 0,
+	Alpha = 1,       // SrcAlpha, OneMinusSrcAlpha (Add)
+	Additive = 2,    // One / SrcAlpha, One (Add)
+	PremulAlpha = 3, // One, OneMinusSrcAlpha (Add)
+	Modulate = 4,    // DstColor, Zero (Add)
+};
+
+enum class WgpuCullMode : uint8_t
+{
+	None = 0,
+	Front = 1,
+	Back = 2,
+};
+
 struct WgpuVertex
 {
-	float pos[4]; // clip-space (x, y, z, w)
-	float uv[2];  // texture coordinates
-	float col[4]; // RGBA in [0, 1]
+	float pos[4];  // clip-space (x, y, z, w) -> @location(0)
+	float col0[4]; // RSX COL0 (dest[1])      -> @location(1)
+	float col1[4]; // RSX COL1 (dest[2])      -> @location(2)
+	float tc0[4];  // RSX TEX0 (dest[7])      -> @location(3)
+	float tc1[4];  // RSX TEX1 (dest[8])      -> @location(4)
+	float tc2[4];  // RSX TEX2 (dest[9])      -> @location(5)
+	float tc3[4];  // RSX TEX3 (dest[10])     -> @location(6)
+	float tc4[4];  // RSX TEX4 (dest[11])     -> @location(7)
+	float tc5[4];  // RSX TEX5 (dest[12])     -> @location(8)
+	float tc6[4];  // RSX TEX6 (dest[13])     -> @location(9)
+	float tc7[4];  // RSX TEX7 (dest[14])     -> @location(10)
+	float fogc[4]; // RSX FOGC (dest[5])      -> @location(11)
 };
 
 struct WgpuTextureData
@@ -23,23 +50,59 @@ struct WgpuTextureData
 	std::vector<uint8_t> rgba; // tightly packed RGBA8 (width * height * 4)
 };
 
+struct WgpuFragmentProgramData
+{
+	uint64_t hash = 0;
+	uint32_t shader_control = 0;
+	std::vector<uint32_t> words; // raw RSX FP ucode words (multiple of 4)
+};
+
 struct WgpuDrawCmd
 {
+	bool is_clear = false;
+	bool clear_color = false;
+	bool clear_depth = false;
+	float clear_rgba[4] = {0.f, 0.f, 0.f, 1.f};
+	float clear_depth_val = 1.0f;
+
+	// Target RSX color surface
+	uint32_t surface_addr = 0;
+	uint32_t surf_w = 0;
+	uint32_t surf_h = 0;
+
 	uint32_t first_vertex = 0;
 	uint32_t vertex_count = 0;
-	uint64_t tex_key = 0; // 0 => 1x1 white fallback texture
+
+	// Up to 4 bound fragment textures
+	uint64_t tex_key[kWgpuMaxFragTextures] = {0, 0, 0, 0};
+	uint32_t tex_rsx_addr[kWgpuMaxFragTextures] = {0, 0, 0, 0};
+	uint32_t tex_enabled_mask = 0;
+
+	// Active RSX fragment program (0 => textured fallback t0 * col0)
+	uint64_t fp_hash = 0;
+	uint32_t fp_shader_control = 0;
+
+	// Viewport
 	uint32_t vp_x = 0;
 	uint32_t vp_y = 0;
 	uint32_t vp_w = 0;
 	uint32_t vp_h = 0;
-	bool blend_enabled = false;
+
+	// Pipeline state
+	WgpuBlendMode blend_mode = WgpuBlendMode::Opaque;
+	WgpuCullMode cull_mode = WgpuCullMode::None;
 	bool depth_test = false;
 	bool depth_write = false;
+	uint8_t depth_func = 3; // 0=Never,1=Less,2=Equal,3=LessEqual,4=Greater,5=NotEqual,6=GreaterEqual,7=Always
+	bool alpha_test = false;
+	uint8_t alpha_func = 7;
+	float alpha_ref = 0.0f;
 };
 
 struct WgpuFrameCommands
 {
 	uint64_t flip_id = 0;
+	uint32_t flip_surface_addr = 0;
 	uint32_t surf_w = 0;
 	uint32_t surf_h = 0;
 	bool has_clear = false;
@@ -48,10 +111,12 @@ struct WgpuFrameCommands
 	std::vector<WgpuVertex> vertices;
 	std::vector<WgpuDrawCmd> draws;
 	std::vector<WgpuTextureData> textures;
+	std::vector<WgpuFragmentProgramData> frag_programs;
 
 	void Clear()
 	{
 		flip_id = 0;
+		flip_surface_addr = 0;
 		surf_w = 0;
 		surf_h = 0;
 		has_clear = false;
@@ -61,6 +126,7 @@ struct WgpuFrameCommands
 		vertices.clear();
 		draws.clear();
 		textures.clear();
+		frag_programs.clear();
 	}
 };
 

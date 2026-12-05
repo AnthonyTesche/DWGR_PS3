@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "WebGPUGSRender.h"
 #include "WebGPUCmdStream.h"
+#include "RSXVertexExec.h"
 #include "Emu/Memory/vm.h"
 #include "Emu/RSX/gcm_enums.h"
 #include "Emu/RSX/rsx_methods.h"
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -59,6 +61,11 @@ namespace
 		       (static_cast<u32>(p[2]) << 8) | static_cast<u32>(p[3]);
 	}
 
+	inline u32 fp_swap16(u32 w)
+	{
+		return ((w & 0x00FF00FFu) << 8u) | ((w & 0xFF00FF00u) >> 8u);
+	}
+
 	inline float half_to_float(u16 h)
 	{
 		const u32 sign = (h >> 15) & 1u;
@@ -88,6 +95,20 @@ namespace
 		float out;
 		std::memcpy(&out, &f, sizeof(out));
 		return out;
+	}
+
+	inline u8 float_to_unorm8(float v)
+	{
+		if (!std::isfinite(v)) return 0;
+		return static_cast<u8>(std::clamp(v, 0.f, 1.f) * 255.f + 0.5f);
+	}
+
+	u32 get_active_color_surface_addr()
+	{
+		const auto target = rsx::method_registers.surface_color_target();
+		if (target == rsx::surface_target::none) return 0u;
+		const u32 idx = (target == rsx::surface_target::surface_b) ? 1u : 0u;
+		return rsx::get_address(rsx::method_registers.surface_offset(idx), rsx::method_registers.surface_dma(idx));
 	}
 
 	void read_vertex_attr(const u8* ptr, rsx::vertex_base_type type, u8 count, float out[4],
@@ -130,6 +151,56 @@ namespace
 			out[3] = 1.0f;
 			break;
 		}
+		}
+	}
+
+	void read_register_vertex_attr(const rsx::register_vertex_data_info& info, float out[4])
+	{
+		out[0] = 0.f; out[1] = 0.f; out[2] = 0.f; out[3] = 1.f;
+		if (info.size == 0) return;
+		const u8 n = std::min<u8>(info.size, 4);
+		switch (info.type)
+		{
+		case rsx::vertex_base_type::f:
+			for (u8 i = 0; i < n; ++i)
+			{
+				float f;
+				std::memcpy(&f, &info.data[i], sizeof(f));
+				out[i] = f;
+			}
+			break;
+		case rsx::vertex_base_type::ub:
+		{
+			const u32 w = info.data[0];
+			if (n > 0) out[0] = ((w >> 0)  & 0xFFu) / 255.0f;
+			if (n > 1) out[1] = ((w >> 8)  & 0xFFu) / 255.0f;
+			if (n > 2) out[2] = ((w >> 16) & 0xFFu) / 255.0f;
+			if (n > 3) out[3] = ((w >> 24) & 0xFFu) / 255.0f;
+			break;
+		}
+		case rsx::vertex_base_type::s1:
+			for (u8 i = 0; i < n; ++i)
+			{
+				const u16 u = static_cast<u16>((info.data[i >> 1] >> ((i & 1) * 16)) & 0xFFFFu);
+				out[i] = std::max(-1.0f, static_cast<float>(static_cast<s16>(u)) / 32767.0f);
+			}
+			break;
+		case rsx::vertex_base_type::s32k:
+			for (u8 i = 0; i < n; ++i)
+			{
+				const u16 u = static_cast<u16>((info.data[i >> 1] >> ((i & 1) * 16)) & 0xFFFFu);
+				out[i] = static_cast<float>(static_cast<s16>(u));
+			}
+			break;
+		case rsx::vertex_base_type::sf:
+			for (u8 i = 0; i < n; ++i)
+			{
+				const u16 u = static_cast<u16>((info.data[i >> 1] >> ((i & 1) * 16)) & 0xFFFFu);
+				out[i] = half_to_float(u);
+			}
+			break;
+		default:
+			break;
 		}
 	}
 
@@ -181,18 +252,27 @@ namespace
 		}
 	}
 
-	// Decode bound fragment_textures[0] into an RGBA8 WgpuTextureData if supported.
-	// Returns the texture cache key (0 if untextured or unsupported).
-	uint64_t capture_bound_texture(WgpuFrameCommands& frame, std::unordered_set<uint64_t>& sent_keys)
+	// Decode bound fragment_textures[unit] into an RGBA8 WgpuTextureData if supported.
+	// Also returns the RSX address via `out_rsx_addr` so GSH_WebGPUJs can bind live RTTs.
+	uint64_t capture_bound_texture_unit(u32 unit, WgpuFrameCommands& frame,
+	                                    std::unordered_set<uint64_t>& sent_keys,
+	                                    u32& out_rsx_addr, bool& out_enabled)
 	{
-		const auto& tex = rsx::method_registers.fragment_textures[0];
+		out_rsx_addr = 0;
+		out_enabled = false;
+		if (unit >= rsx::method_registers.fragment_textures.size()) return 0;
+		const auto& tex = rsx::method_registers.fragment_textures[unit];
 		if (!tex.enabled()) return 0;
+		out_enabled = true;
+
 		const u32 tw = tex.width();
 		const u32 th = tex.height();
 		if (!tw || !th || tw > 4096u || th > 4096u || !tex.offset()) return 0;
 
 		const u32 taddr = rsx::get_address(tex.offset(), tex.location());
 		if (!taddr) return 0;
+		out_rsx_addr = taddr;
+
 		const u8* const tbase = static_cast<const u8*>(vm::base(taddr));
 		if (!tbase) return 0;
 
@@ -200,12 +280,22 @@ namespace
 		const u32 tbf  = tfmt & ~0x60u;
 		const bool tlin = (tfmt & 0x20u) != 0u;
 		const bool is_pow2 = (tw & (tw - 1u)) == 0u && (th & (th - 1u)) == 0u;
-		const bool supported =
-			(tbf == 0x85u || tbf == 0x82u || tbf == 0x83u || tbf == 0x81u || tbf == 0x86u || tbf == 0x87u || tbf == 0x88u) &&
-			(tlin || is_pow2 || tbf == 0x86u || tbf == 0x87u || tbf == 0x88u);
-		if (!supported) return 0;
+		const bool is_dxt = (tbf == 0x86u || tbf == 0x87u || tbf == 0x88u);
+		const bool supported_fmt =
+			is_dxt ||
+			tbf == 0x85u || // A8R8G8B8
+			tbf == 0x9Eu || // D8R8G8B8
+			tbf == 0x82u || // A1R5G5B5
+			tbf == 0x9Du || // D1R5G5B5
+			tbf == 0x83u || // A4R4G4B4
+			tbf == 0x84u || // R5G6B5
+			tbf == 0x81u || // B8
+			tbf == 0x8Bu || // G8B8
+			tbf == 0x9Fu || // X16
+			tbf == 0x9Au;   // W16_Z16_Y16_X16_FLOAT
+		if (!supported_fmt || (!tlin && !is_pow2 && !is_dxt)) return 0;
 
-		// Fast content fingerprint (addr + dims + fmt + 4 sampled words)
+		// Fast content fingerprint (addr + dims + fmt + sampled words)
 		uint64_t key = (static_cast<uint64_t>(taddr) << 32) ^ (static_cast<uint64_t>(tw) << 16) ^
 		               static_cast<uint64_t>(th) ^ (static_cast<uint64_t>(tfmt) << 24);
 		key ^= static_cast<uint64_t>(read_be_u32(tbase)) * 0x9E3779B97F4A7C15ull;
@@ -222,7 +312,7 @@ namespace
 		td.rgba.resize(static_cast<size_t>(tw) * th * 4u);
 
 		const u32 raw_pitch = tex.pitch();
-		if (tbf == 0x86u || tbf == 0x87u || tbf == 0x88u) // DXT1 / DXT3 / DXT5
+		if (is_dxt)
 		{
 			const u32 blk_bytes = (tbf == 0x86u) ? 8u : 16u;
 			const u32 bx_count = std::max(1u, (tw + 3u) >> 2);
@@ -279,7 +369,10 @@ namespace
 		}
 		else
 		{
-			const u32 bpp = (tbf == 0x85u) ? 4u : (tbf == 0x81u ? 1u : 2u);
+			u32 bpp = 2u;
+			if (tbf == 0x85u || tbf == 0x9Eu) bpp = 4u;
+			else if (tbf == 0x81u) bpp = 1u;
+			else if (tbf == 0x9Au) bpp = 8u;
 			const u32 tpitch = raw_pitch ? raw_pitch : tw * bpp;
 			for (u32 y = 0; y < th; ++y)
 			{
@@ -294,17 +387,45 @@ namespace
 					{
 						dst[0] = p[1]; dst[1] = p[2]; dst[2] = p[3]; dst[3] = p[0];
 					}
+					else if (tbf == 0x9Eu) // D8R8G8B8 BE -> RGB8 + A=255
+					{
+						dst[0] = p[1]; dst[1] = p[2]; dst[2] = p[3]; dst[3] = 255;
+					}
 					else if (tbf == 0x81u) // B8
 					{
 						dst[0] = dst[1] = dst[2] = p[0]; dst[3] = 255;
 					}
-					else if (tbf == 0x82u) // A1R5G5B5 BE
+					else if (tbf == 0x8Bu) // G8B8
+					{
+						dst[0] = p[0]; dst[1] = p[0]; dst[2] = p[1]; dst[3] = p[1];
+					}
+					else if (tbf == 0x9Fu) // X16
+					{
+						const u8 v = p[0]; // high byte of BE u16
+						dst[0] = dst[1] = dst[2] = v; dst[3] = 255;
+					}
+					else if (tbf == 0x9Au) // W16_Z16_Y16_X16_FLOAT (BE FP16 RGBA)
+					{
+						dst[0] = float_to_unorm8(half_to_float(read_be_u16(p + 0)));
+						dst[1] = float_to_unorm8(half_to_float(read_be_u16(p + 2)));
+						dst[2] = float_to_unorm8(half_to_float(read_be_u16(p + 4)));
+						dst[3] = float_to_unorm8(half_to_float(read_be_u16(p + 6)));
+					}
+					else if (tbf == 0x84u) // R5G6B5 BE
+					{
+						const u32 w16 = read_be_u16(p);
+						dst[0] = static_cast<u8>(((w16 >> 11) & 0x1Fu) << 3);
+						dst[1] = static_cast<u8>(((w16 >> 5)  & 0x3Fu) << 2);
+						dst[2] = static_cast<u8>((w16 & 0x1Fu) << 3);
+						dst[3] = 255;
+					}
+					else if (tbf == 0x82u || tbf == 0x9Du) // A1R5G5B5 / D1R5G5B5 BE
 					{
 						const u32 w16 = read_be_u16(p);
 						dst[0] = static_cast<u8>(((w16 >> 10) & 0x1Fu) << 3);
 						dst[1] = static_cast<u8>(((w16 >> 5)  & 0x1Fu) << 3);
 						dst[2] = static_cast<u8>((w16 & 0x1Fu) << 3);
-						dst[3] = (w16 & 0x8000u) ? 255 : 0;
+						dst[3] = (tbf == 0x9Du || (w16 & 0x8000u)) ? 255 : 0;
 					}
 					else // 0x83 A4R4G4B4 BE
 					{
@@ -320,6 +441,195 @@ namespace
 
 		frame.textures.push_back(std::move(td));
 		return key;
+	}
+
+	// Capture active RSX Fragment Program bytecode into `frame.frag_programs` (deduplicated by hash).
+	// Returns 0 if no valid fragment program is bound.
+	uint64_t capture_fragment_program(WgpuFrameCommands& frame, std::unordered_set<uint64_t>& sent_fp_hashes,
+	                                  u32& out_shader_control)
+	{
+		out_shader_control = rsx::method_registers.shader_control();
+		const auto [prog_off, prog_loc] = rsx::method_registers.shader_program_address();
+		const u32 fp_addr = rsx::get_address(prog_off, prog_loc);
+		if (!fp_addr) return 0;
+		const u32* fp_ptr = static_cast<const u32*>(vm::base(fp_addr));
+		if (!fp_ptr) return 0;
+
+		// Scan RSX FP instructions to determine bytecode length (in 16-byte instruction slots).
+		constexpr u32 kMaxFpInsts = 512u;
+		u32 ip = 0;
+		u32 max_branch_ip = 0;
+		bool found_end = false;
+		bool any_nonzero = false;
+
+		while (ip < kMaxFpInsts)
+		{
+			const u32 raw0 = fp_ptr[ip * 4u + 0u];
+			const u32 raw1 = fp_ptr[ip * 4u + 1u];
+			const u32 raw2 = fp_ptr[ip * 4u + 2u];
+			const u32 raw3 = fp_ptr[ip * 4u + 3u];
+			if (raw0 | raw1 | raw2 | raw3) any_nonzero = true;
+
+			const u32 w0 = fp_swap16(raw0);
+			const u32 w1 = fp_swap16(raw1);
+			const u32 w2 = fp_swap16(raw2);
+			const u32 w3 = fp_swap16(raw3);
+
+			const bool is_flow = ((w2 >> 31u) & 1u) != 0u;
+			const u32 op = (w0 >> 24u) & 0x3Fu;
+			const bool end_bit = (w0 & 1u) != 0u;
+
+			u32 inst_len = 1u;
+			if (is_flow)
+			{
+				const u32 fop = op | 0x40u;
+				if (fop == 0x42u) // IFE
+				{
+					const u32 t0 = w2 >> 2u;
+					const u32 t1 = w3 >> 2u;
+					if (t0 < kMaxFpInsts) max_branch_ip = std::max(max_branch_ip, t0);
+					if (t1 < kMaxFpInsts) max_branch_ip = std::max(max_branch_ip, t1);
+				}
+				else if (fop == 0x43u || fop == 0x44u) // LOOP / REP
+				{
+					const u32 t1 = w3 >> 2u;
+					if (t1 < kMaxFpInsts) max_branch_ip = std::max(max_branch_ip, t1);
+				}
+			}
+			else if (op != 0x00u && op != 0x3Du && op != 0x3Eu && op != 0x12u)
+			{
+				const bool has_const = ((w1 & 3u) == 2u) || ((w2 & 3u) == 2u) || ((w3 & 3u) == 2u);
+				if (has_const) inst_len = 2u;
+			}
+
+			ip += inst_len;
+			if (end_bit && !is_flow && ip > max_branch_ip)
+			{
+				found_end = true;
+				break;
+			}
+		}
+
+		if (!any_nonzero || !found_end || ip == 0) return 0;
+
+		const u32 word_count = ip * 4u;
+		// FNV-1a 64-bit hash over raw ucode words + shader_control
+		uint64_t hash = 14695981039346656037ull;
+		hash ^= static_cast<uint64_t>(out_shader_control);
+		hash *= 1099511628211ull;
+		for (u32 i = 0; i < word_count; ++i)
+		{
+			hash ^= static_cast<uint64_t>(fp_ptr[i]);
+			hash *= 1099511628211ull;
+		}
+		if (hash == 0) hash = 1;
+
+		if (!sent_fp_hashes.count(hash))
+		{
+			if (sent_fp_hashes.size() > 256) sent_fp_hashes.clear();
+			sent_fp_hashes.insert(hash);
+
+			WgpuFragmentProgramData fpd;
+			fpd.hash = hash;
+			fpd.shader_control = out_shader_control;
+			fpd.words.assign(fp_ptr, fp_ptr + word_count);
+			frame.frag_programs.push_back(std::move(fpd));
+		}
+		return hash;
+	}
+
+	WgpuBlendMode classify_blend_mode()
+	{
+		if (!rsx::method_registers.blend_enabled()) return WgpuBlendMode::Opaque;
+		const auto sf = rsx::method_registers.blend_func_sfactor_rgb();
+		const auto df = rsx::method_registers.blend_func_dfactor_rgb();
+		if (df == rsx::blend_factor::one) return WgpuBlendMode::Additive;
+		if (sf == rsx::blend_factor::one && df == rsx::blend_factor::one_minus_src_alpha) return WgpuBlendMode::PremulAlpha;
+		if (sf == rsx::blend_factor::dst_color && df == rsx::blend_factor::zero) return WgpuBlendMode::Modulate;
+		return WgpuBlendMode::Alpha;
+	}
+
+	WgpuCullMode classify_cull_mode()
+	{
+		if (!rsx::method_registers.cull_face_enabled()) return WgpuCullMode::None;
+		const auto cf = rsx::method_registers.cull_face_mode();
+		const bool ccw = (rsx::method_registers.front_face_mode() == rsx::front_face::ccw);
+		// WebGPU default frontFace is CCW. If RSX frontFace is CW, front and back swap.
+		if (cf == rsx::cull_face::back)  return ccw ? WgpuCullMode::Back  : WgpuCullMode::Front;
+		if (cf == rsx::cull_face::front) return ccw ? WgpuCullMode::Front : WgpuCullMode::Back;
+		return WgpuCullMode::None;
+	}
+
+	rsx_vp_cpu::ScaleOffset compute_scale_offset(u32 sw, u32 sh)
+	{
+		rsx_vp_cpu::ScaleOffset so{};
+		const float vsx = rsx::method_registers.viewport_scale_x();
+		const float vsy = rsx::method_registers.viewport_scale_y();
+		const float vsz = rsx::method_registers.viewport_scale_z();
+		const float vox = rsx::method_registers.viewport_offset_x();
+		const float voy = rsx::method_registers.viewport_offset_y();
+		const float voz = rsx::method_registers.viewport_offset_z();
+
+		const float hw = static_cast<float>(sw) * 0.5f;
+		const float hh = static_cast<float>(sh) * 0.5f;
+		if (hw > 0.f && hh > 0.f && (std::fabs(vsx) > 1e-6f || std::fabs(vsy) > 1e-6f))
+		{
+			so.sx = vsx / hw;
+			so.ox = (vox - hw) / hw;
+			// Flip Y for WebGPU NDC (+1 = top, -1 = bottom)
+			so.sy = -(vsy / hh);
+			so.oy = -((voy - hh) / hh);
+			so.sz = vsz;
+			so.oz = voz;
+		}
+		else
+		{
+			so.sx = 1.f; so.ox = 0.f;
+			so.sy = 1.f; so.oy = 0.f;
+			so.sz = 0.5f; so.oz = 0.5f;
+		}
+		return so;
+	}
+
+	void populate_draw_state(WgpuDrawCmd& cmd, WgpuFrameCommands& frame,
+	                         std::unordered_set<uint64_t>& sent_tex_keys,
+	                         std::unordered_set<uint64_t>& sent_fp_hashes,
+	                         u32 surf_addr, u32 sw, u32 sh, u32 first_v, u32 vcount)
+	{
+		cmd.is_clear = false;
+		cmd.surface_addr = surf_addr;
+		cmd.surf_w = sw;
+		cmd.surf_h = sh;
+		cmd.first_vertex = first_v;
+		cmd.vertex_count = vcount;
+
+		cmd.tex_enabled_mask = 0;
+		for (u32 u = 0; u < kWgpuMaxFragTextures; ++u)
+		{
+			u32 taddr = 0;
+			bool en = false;
+			cmd.tex_key[u] = capture_bound_texture_unit(u, frame, sent_tex_keys, taddr, en);
+			cmd.tex_rsx_addr[u] = taddr;
+			if (en) cmd.tex_enabled_mask |= (1u << u);
+		}
+
+		u32 fp_ctrl = 0;
+		cmd.fp_hash = capture_fragment_program(frame, sent_fp_hashes, fp_ctrl);
+		cmd.fp_shader_control = fp_ctrl;
+
+		cmd.vp_x = rsx::method_registers.viewport_origin_x();
+		cmd.vp_y = rsx::method_registers.viewport_origin_y();
+		cmd.vp_w = rsx::method_registers.viewport_width();
+		cmd.vp_h = rsx::method_registers.viewport_height();
+
+		cmd.blend_mode = classify_blend_mode();
+		cmd.cull_mode = classify_cull_mode();
+		cmd.depth_test = rsx::method_registers.depth_test_enabled();
+		cmd.depth_write = rsx::method_registers.depth_write_enabled();
+		cmd.depth_func = static_cast<u8>(static_cast<u32>(rsx::method_registers.depth_func()) & 7u);
+		cmd.alpha_test = rsx::method_registers.alpha_test_enabled();
+		cmd.alpha_func = static_cast<u8>(static_cast<u32>(rsx::method_registers.alpha_func()) & 7u);
+		cmd.alpha_ref = rsx::method_registers.alpha_ref();
 	}
 } // namespace
 
@@ -337,10 +647,14 @@ void WebGPUGSRender::end()
 {
 #ifdef __EMSCRIPTEN__
 	static thread_local std::unordered_set<uint64_t> s_sent_tex_keys;
+	static thread_local std::unordered_set<uint64_t> s_sent_fp_hashes;
+	static thread_local float s_vp_consts[512][4];
+
 	const auto& dc = rsx::method_registers.current_draw_clause;
 	const u32 total_elems = dc.empty() ? 0u : dc.debug_total_elements();
 	const u32 sw = rsx::method_registers.surface_clip_width();
 	const u32 sh = rsx::method_registers.surface_clip_height();
+	const u32 surf_addr = get_active_color_surface_addr();
 
 	g_webgpu_draw_count.fetch_add(1, std::memory_order_relaxed);
 	g_webgpu_last_prim.store(static_cast<u32>(dc.primitive), std::memory_order_relaxed);
@@ -349,29 +663,42 @@ void WebGPUGSRender::end()
 	g_webgpu_last_surf_w.store(sw, std::memory_order_relaxed);
 	g_webgpu_last_surf_h.store(sh, std::memory_order_relaxed);
 
-	if (!dc.empty() && total_elems > 0 && sw > 0 && sh > 0 &&
+	// Skip draws where both front and back faces are culled.
+	const bool cull_all = rsx::method_registers.cull_face_enabled() &&
+	                      rsx::method_registers.cull_face_mode() == rsx::cull_face::front_and_back;
+
+	constexpr size_t kMaxFrameVerts = 120000;
+
+	// Build RSX Vertex Program execution context for this draw.
+	auto build_vp_ctx = [&]() -> rsx_vp_cpu::ExecContext {
+		rsx_vp_cpu::ExecContext ctx{};
+		ctx.program = rsx::method_registers.transform_program.data();
+		ctx.start_pc = rsx::method_registers.transform_program_start();
+		ctx.has_valid_program = rsx_vp_cpu::is_valid_vp(ctx.program, ctx.start_pc);
+		if (ctx.has_valid_program)
+		{
+			for (u32 i = 0; i < 512u; ++i)
+			{
+				for (u32 c = 0; c < 4u; ++c)
+				{
+					std::memcpy(&s_vp_consts[i][c], &rsx::method_registers.transform_constants[i][c], sizeof(float));
+				}
+			}
+			ctx.constants = s_vp_consts;
+			ctx.branch_bits = rsx::method_registers.transform_branch_bits();
+			ctx.output_mask = rsx::method_registers.vertex_attrib_output_mask();
+			ctx.scale_offset = compute_scale_offset(sw, sh);
+		}
+		return ctx;
+	};
+
+	if (!cull_all && !dc.empty() && total_elems > 0 && sw > 0 && sh > 0 &&
 	    (dc.command == rsx::draw_command::array || dc.command == rsx::draw_command::indexed))
 	{
 		auto& frame = GetWebGPUCmdStream().Recording();
-		// Cap per-frame vertex budget so a huge scene doesn't exhaust WASM heap.
-		constexpr size_t kMaxFrameVerts = 200000;
 		if (frame.vertices.size() < kMaxFrameVerts)
 		{
 			if (frame.surf_w == 0) { frame.surf_w = sw; frame.surf_h = sh; }
-
-			const auto& a0 = rsx::method_registers.vertex_arrays_info[0];
-			const auto& a3 = rsx::method_registers.vertex_arrays_info[3];
-			// Find first valid texcoord attribute (prefer 8, then 9, 1, 2)
-			const int uv_candidates[4] = {8, 9, 1, 2};
-			int uv_slot = -1;
-			for (int c : uv_candidates)
-			{
-				if (rsx::method_registers.vertex_arrays_info[c].size() >= 2)
-				{
-					uv_slot = c;
-					break;
-				}
-			}
 
 			const u32 vbase = rsx::method_registers.vertex_data_base_offset();
 			const auto resolve_va = [&](u32 rawoff) -> const u8* {
@@ -379,28 +706,50 @@ void WebGPUGSRender::end()
 				return a ? static_cast<const u8*>(vm::base(a)) : nullptr;
 			};
 
-			const u8* const pbase = (a0.size() > 0) ? resolve_va(a0.offset()) : nullptr;
-			const u8* const cbase = (a3.size() > 0) ? resolve_va(a3.offset()) : nullptr;
-			const u8* const ubase = (uv_slot >= 0) ? resolve_va(rsx::method_registers.vertex_arrays_info[uv_slot].offset()) : nullptr;
-
-			if (pbase)
+			// Resolve all 16 vertex attribute streams + constant register attributes.
+			const u8* va_ptrs[16]{};
+			rsx_vp_cpu::Vec4 reg_defaults[16]{};
+			bool any_va = false;
+			for (u32 i = 0; i < 16u; ++i)
 			{
-				// Check transform_constants[0..3] for a valid 4x4 MVP / ortho matrix.
-				float mat[4][4];
-				bool has_mat = false;
-				for (int r = 0; r < 4; ++r)
+				const auto& ai = rsx::method_registers.vertex_arrays_info[i];
+				if (ai.size() > 0)
 				{
-					for (int c = 0; c < 4; ++c)
+					va_ptrs[i] = resolve_va(ai.offset());
+					if (va_ptrs[i]) any_va = true;
+				}
+				read_register_vertex_attr(rsx::method_registers.register_vertex_info[i], reg_defaults[i].v);
+			}
+
+			if (any_va)
+			{
+				const rsx_vp_cpu::ExecContext vp_ctx = build_vp_ctx();
+
+				// Fallback MVP matrix & UV slot if no valid VP is loaded.
+				float mat[4][4]{};
+				bool mat_valid = false;
+				int uv_slot = -1;
+				if (!vp_ctx.has_valid_program)
+				{
+					bool has_mat = false;
+					for (int r = 0; r < 4; ++r)
 					{
-						union { u32 u; float f; } cv;
-						cv.u = rsx::method_registers.transform_constants[r][c];
-						mat[r][c] = std::isfinite(cv.f) ? cv.f : 0.f;
-						if (mat[r][c] != 0.f) has_mat = true;
+						for (int c = 0; c < 4; ++c)
+						{
+							float f;
+							std::memcpy(&f, &rsx::method_registers.transform_constants[r][c], sizeof(f));
+							mat[r][c] = std::isfinite(f) ? f : 0.f;
+							if (mat[r][c] != 0.f) has_mat = true;
+						}
+					}
+					mat_valid = has_mat &&
+						(std::fabs(mat[0][0]) + std::fabs(mat[0][1]) + std::fabs(mat[0][2]) > 1e-7f) &&
+						(std::fabs(mat[1][0]) + std::fabs(mat[1][1]) + std::fabs(mat[1][2]) > 1e-7f);
+					for (int c : {8, 9, 1, 2})
+					{
+						if (rsx::method_registers.vertex_arrays_info[c].size() >= 2) { uv_slot = c; break; }
 					}
 				}
-				const bool mat_valid = has_mat &&
-					(std::fabs(mat[0][0]) + std::fabs(mat[0][1]) + std::fabs(mat[0][2]) > 1e-7f) &&
-					(std::fabs(mat[1][0]) + std::fabs(mat[1][1]) + std::fabs(mat[1][2]) > 1e-7f);
 
 				const u32 base_index = rsx::method_registers.vertex_data_base_index();
 				const bool is_indexed = (dc.command == rsx::draw_command::indexed);
@@ -410,56 +759,91 @@ void WebGPUGSRender::end()
 				const bool restart_en = is_indexed && rsx::method_registers.restart_index_enabled();
 				const u32 restart_idx = rsx::method_registers.restart_index();
 
+				// Per-draw vertex cache so indexed meshes only run the CPU VP once per unique vertex!
+				std::unordered_map<u32, WgpuVertex> vcache;
+				if (is_indexed) vcache.reserve(std::min<u32>(total_elems, 4096u));
+
 				auto fetch_vertex = [&](u32 vidx) -> WgpuVertex {
-					WgpuVertex v{};
-					float p[4], col[4], uv[4];
-					read_vertex_attr(pbase + static_cast<u64>(vidx) * a0.stride(), a0.type(), a0.size(), p, 0.f, 0.f, 0.f, 1.f);
-					if (cbase)
-						read_vertex_attr(cbase + static_cast<u64>(vidx) * a3.stride(), a3.type(), a3.size(), col, 1.f, 1.f, 1.f, 1.f);
-					else
-						col[0] = col[1] = col[2] = col[3] = 1.f;
-					if (ubase && uv_slot >= 0)
+					if (is_indexed)
 					{
-						const auto& au = rsx::method_registers.vertex_arrays_info[uv_slot];
-						read_vertex_attr(ubase + static_cast<u64>(vidx) * au.stride(), au.type(), au.size(), uv, 0.f, 0.f, 0.f, 0.f);
-					}
-					else
-					{
-						uv[0] = uv[1] = 0.f;
+						auto it = vcache.find(vidx);
+						if (it != vcache.end()) return it->second;
 					}
 
-					if (mat_valid)
+					WgpuVertex v{};
+					if (vp_ctx.has_valid_program)
 					{
-						float out[4];
-						for (int r = 0; r < 4; ++r)
-							out[r] = mat[r][0] * p[0] + mat[r][1] * p[1] + mat[r][2] * p[2] + mat[r][3] * p[3];
-						if (std::fabs(out[3]) > 1e-6f)
+						rsx_vp_cpu::Vec4 inputs[16];
+						for (u32 i = 0; i < 16u; ++i)
 						{
-							// Map GL/RSX Z [-w, w] into WebGPU Z [0, w] if negative.
-							if (out[2] < 0.f) out[2] = 0.5f * (out[2] + out[3]);
-							v.pos[0] = out[0]; v.pos[1] = out[1]; v.pos[2] = out[2]; v.pos[3] = out[3];
+							if (va_ptrs[i])
+							{
+								const auto& ai = rsx::method_registers.vertex_arrays_info[i];
+								const u32 freq = ai.frequency();
+								const u32 eff_idx = (freq > 1u) ? (vidx / freq) : vidx;
+								const u64 byte_off = static_cast<u64>(eff_idx) * ai.stride();
+								read_vertex_attr(va_ptrs[i] + byte_off, ai.type(), ai.size(), inputs[i].v, 0.f, 0.f, 0.f, 1.f);
+							}
+							else
+							{
+								inputs[i] = reg_defaults[i];
+							}
+						}
+						v = rsx_vp_cpu::execute_vertex(vp_ctx, inputs);
+					}
+					else
+					{
+						float p[4] = {0.f, 0.f, 0.f, 1.f};
+						float col[4] = {1.f, 1.f, 1.f, 1.f};
+						float uv[4] = {0.f, 0.f, 0.f, 1.f};
+						if (va_ptrs[0])
+						{
+							const auto& a0 = rsx::method_registers.vertex_arrays_info[0];
+							read_vertex_attr(va_ptrs[0] + static_cast<u64>(vidx) * a0.stride(), a0.type(), a0.size(), p, 0.f, 0.f, 0.f, 1.f);
+						}
+						if (va_ptrs[3])
+						{
+							const auto& a3 = rsx::method_registers.vertex_arrays_info[3];
+							read_vertex_attr(va_ptrs[3] + static_cast<u64>(vidx) * a3.stride(), a3.type(), a3.size(), col, 1.f, 1.f, 1.f, 1.f);
+						}
+						if (uv_slot >= 0 && va_ptrs[uv_slot])
+						{
+							const auto& au = rsx::method_registers.vertex_arrays_info[uv_slot];
+							read_vertex_attr(va_ptrs[uv_slot] + static_cast<u64>(vidx) * au.stride(), au.type(), au.size(), uv, 0.f, 0.f, 0.f, 1.f);
+						}
+						if (mat_valid)
+						{
+							float out[4];
+							for (int r = 0; r < 4; ++r)
+								out[r] = mat[r][0] * p[0] + mat[r][1] * p[1] + mat[r][2] * p[2] + mat[r][3] * p[3];
+							if (std::fabs(out[3]) > 1e-6f)
+							{
+								if (out[2] < 0.f) out[2] = 0.5f * (out[2] + out[3]);
+								std::memcpy(v.pos, out, 16);
+							}
+							else
+							{
+								v.pos[0] = p[0]; v.pos[1] = p[1]; v.pos[2] = 0.5f; v.pos[3] = 1.f;
+							}
+						}
+						else if (std::fabs(p[0]) > 2.0f || std::fabs(p[1]) > 2.0f)
+						{
+							v.pos[0] = (p[0] / static_cast<float>(sw)) * 2.0f - 1.0f;
+							v.pos[1] = 1.0f - (p[1] / static_cast<float>(sh)) * 2.0f;
+							v.pos[2] = std::clamp(p[2], 0.0f, 1.0f);
+							v.pos[3] = 1.0f;
 						}
 						else
 						{
-							v.pos[0] = p[0]; v.pos[1] = p[1]; v.pos[2] = 0.5f; v.pos[3] = 1.f;
+							v.pos[0] = p[0]; v.pos[1] = p[1];
+							v.pos[2] = std::clamp(p[2] * 0.5f + 0.5f, 0.0f, 1.0f);
+							v.pos[3] = (std::fabs(p[3]) > 1e-6f) ? p[3] : 1.0f;
 						}
+						std::memcpy(v.col0, col, 16);
+						std::memcpy(v.tc0, uv, 16);
 					}
-					else if (std::fabs(p[0]) > 2.0f || std::fabs(p[1]) > 2.0f)
-					{
-						// Screen-space coordinates -> NDC
-						v.pos[0] = (p[0] / static_cast<float>(sw)) * 2.0f - 1.0f;
-						v.pos[1] = 1.0f - (p[1] / static_cast<float>(sh)) * 2.0f;
-						v.pos[2] = std::clamp(p[2], 0.0f, 1.0f);
-						v.pos[3] = 1.0f;
-					}
-					else
-					{
-						v.pos[0] = p[0]; v.pos[1] = p[1];
-						v.pos[2] = std::clamp(p[2] * 0.5f + 0.5f, 0.0f, 1.0f);
-						v.pos[3] = (std::fabs(p[3]) > 1e-6f) ? p[3] : 1.0f;
-					}
-					v.uv[0] = uv[0]; v.uv[1] = uv[1];
-					v.col[0] = col[0]; v.col[1] = col[1]; v.col[2] = col[2]; v.col[3] = col[3];
+
+					if (is_indexed) vcache.emplace(vidx, v);
 					return v;
 				};
 
@@ -569,16 +953,158 @@ void WebGPUGSRender::end()
 				if (emitted >= 3)
 				{
 					WgpuDrawCmd cmd{};
-					cmd.first_vertex = first_out;
-					cmd.vertex_count = emitted;
-					cmd.tex_key = capture_bound_texture(frame, s_sent_tex_keys);
-					cmd.vp_x = rsx::method_registers.viewport_origin_x();
-					cmd.vp_y = rsx::method_registers.viewport_origin_y();
-					cmd.vp_w = rsx::method_registers.viewport_width();
-					cmd.vp_h = rsx::method_registers.viewport_height();
-					cmd.blend_enabled = rsx::method_registers.blend_enabled();
-					cmd.depth_test = rsx::method_registers.depth_test_enabled();
-					cmd.depth_write = rsx::method_registers.depth_write_enabled();
+					populate_draw_state(cmd, frame, s_sent_tex_keys, s_sent_fp_hashes,
+					                    surf_addr, sw, sh, first_out, emitted);
+					frame.draws.push_back(cmd);
+				}
+			}
+		}
+	}
+
+	if (!cull_all && !dc.empty() && dc.command == rsx::draw_command::inlined_array && sw > 0 && sh > 0)
+	{
+		const auto& words = dc.get_inline_vertex_array();
+		u32 word_offsets[rsx::limits::vertex_count]{};
+		u32 words_per_vert = 0;
+		for (u8 i = 0; i < rsx::limits::vertex_count; ++i)
+		{
+			const auto& vi = rsx::method_registers.vertex_arrays_info[i];
+			if (vi.size() == 0) continue;
+			word_offsets[i] = words_per_vert;
+			switch (vi.type())
+			{
+			case rsx::vertex_base_type::f:     words_per_vert += vi.size(); break;
+			case rsx::vertex_base_type::sf:
+			case rsx::vertex_base_type::s1:
+			case rsx::vertex_base_type::s32k:  words_per_vert += (vi.size() + 1u) / 2u; break;
+			default:                           words_per_vert += 1u; break;
+			}
+		}
+		const u32 nverts = words_per_vert ? static_cast<u32>(words.size() / words_per_vert) : 0u;
+		g_webgpu_last_verts.store(nverts, std::memory_order_relaxed);
+		if (nverts >= 3u)
+		{
+			auto& frame = GetWebGPUCmdStream().Recording();
+			if (frame.vertices.size() < kMaxFrameVerts)
+			{
+				if (frame.surf_w == 0) { frame.surf_w = sw; frame.surf_h = sh; }
+				const rsx_vp_cpu::ExecContext vp_ctx = build_vp_ctx();
+
+				rsx_vp_cpu::Vec4 reg_defaults[16]{};
+				for (u32 i = 0; i < 16u; ++i)
+					read_register_vertex_attr(rsx::method_registers.register_vertex_info[i], reg_defaults[i].v);
+
+				int uv_slot = -1;
+				for (int c : {8, 9, 1, 2})
+				{
+					if (rsx::method_registers.vertex_arrays_info[c].size() >= 2) { uv_slot = c; break; }
+				}
+
+				auto fetch_inline = [&](u32 idx) -> WgpuVertex {
+					const u32 base_w = idx * words_per_vert;
+					auto rd_attr = [&](int slot, float out[4], float d0, float d1, float d2, float d3) {
+						out[0] = d0; out[1] = d1; out[2] = d2; out[3] = d3;
+						if (slot < 0) return;
+						const auto& vi = rsx::method_registers.vertex_arrays_info[slot];
+						if (vi.size() == 0) return;
+						const u32 off = base_w + word_offsets[slot];
+						if (vi.type() == rsx::vertex_base_type::f)
+						{
+							for (u8 k = 0; k < std::min<u8>(vi.size(), 4) && off + k < words.size(); ++k)
+							{
+								std::memcpy(&out[k], &words[off + k], sizeof(float));
+							}
+						}
+						else if (vi.type() == rsx::vertex_base_type::ub && off < words.size())
+						{
+							const u32 w = words[off];
+							out[0] = ((w >> 24) & 0xFFu) / 255.0f;
+							out[1] = ((w >> 16) & 0xFFu) / 255.0f;
+							out[2] = ((w >> 8)  & 0xFFu) / 255.0f;
+							out[3] = (w & 0xFFu) / 255.0f;
+						}
+					};
+
+					if (vp_ctx.has_valid_program)
+					{
+						rsx_vp_cpu::Vec4 inputs[16];
+						for (int i = 0; i < 16; ++i)
+						{
+							if (rsx::method_registers.vertex_arrays_info[i].size() > 0)
+								rd_attr(i, inputs[i].v, 0.f, 0.f, 0.f, 1.f);
+							else
+								inputs[i] = reg_defaults[i];
+						}
+						return rsx_vp_cpu::execute_vertex(vp_ctx, inputs);
+					}
+
+					WgpuVertex v{};
+					float p[4], col[4], uv[4];
+					rd_attr(rsx::method_registers.vertex_arrays_info[0].size() > 0 ? 0 : -1, p, 0.f, 0.f, 0.f, 1.f);
+					rd_attr(rsx::method_registers.vertex_arrays_info[3].size() > 0 ? 3 : -1, col, 1.f, 1.f, 1.f, 1.f);
+					rd_attr(uv_slot, uv, 0.f, 0.f, 0.f, 1.f);
+					if (std::fabs(p[0]) > 2.0f || std::fabs(p[1]) > 2.0f)
+					{
+						v.pos[0] = (p[0] / static_cast<float>(sw)) * 2.0f - 1.0f;
+						v.pos[1] = 1.0f - (p[1] / static_cast<float>(sh)) * 2.0f;
+						v.pos[2] = std::clamp(p[2], 0.0f, 1.0f);
+						v.pos[3] = 1.0f;
+					}
+					else
+					{
+						v.pos[0] = p[0]; v.pos[1] = p[1];
+						v.pos[2] = std::clamp(p[2] * 0.5f + 0.5f, 0.0f, 1.0f);
+						v.pos[3] = (std::fabs(p[3]) > 1e-6f) ? p[3] : 1.0f;
+					}
+					std::memcpy(v.col0, col, 16);
+					std::memcpy(v.tc0, uv, 16);
+					return v;
+				};
+
+				const u32 first_out = static_cast<u32>(frame.vertices.size());
+				const u32 cap = std::min<u32>(nverts, 16384u);
+				if (dc.primitive == rsx::primitive_type::quads)
+				{
+					for (u32 i = 0; i + 3u < cap && frame.vertices.size() + 6 <= kMaxFrameVerts; i += 4u)
+					{
+						const WgpuVertex v0 = fetch_inline(i), v1 = fetch_inline(i + 1), v2 = fetch_inline(i + 2), v3 = fetch_inline(i + 3);
+						frame.vertices.push_back(v0); frame.vertices.push_back(v1); frame.vertices.push_back(v2);
+						frame.vertices.push_back(v0); frame.vertices.push_back(v2); frame.vertices.push_back(v3);
+					}
+				}
+				else if (dc.primitive == rsx::primitive_type::triangle_strip)
+				{
+					for (u32 i = 0; i + 2u < cap && frame.vertices.size() + 3 <= kMaxFrameVerts; ++i)
+					{
+						frame.vertices.push_back(fetch_inline(i));
+						frame.vertices.push_back(fetch_inline(i + (i & 1 ? 2 : 1)));
+						frame.vertices.push_back(fetch_inline(i + (i & 1 ? 1 : 2)));
+					}
+				}
+				else if (dc.primitive == rsx::primitive_type::triangle_fan || dc.primitive == rsx::primitive_type::polygon)
+				{
+					for (u32 i = 1u; i + 1u < cap && frame.vertices.size() + 3 <= kMaxFrameVerts; ++i)
+					{
+						frame.vertices.push_back(fetch_inline(0));
+						frame.vertices.push_back(fetch_inline(i));
+						frame.vertices.push_back(fetch_inline(i + 1));
+					}
+				}
+				else
+				{
+					for (u32 i = 0; i + 2u < cap && frame.vertices.size() + 3 <= kMaxFrameVerts; i += 3u)
+					{
+						frame.vertices.push_back(fetch_inline(i));
+						frame.vertices.push_back(fetch_inline(i + 1));
+						frame.vertices.push_back(fetch_inline(i + 2));
+					}
+				}
+				const u32 emitted = static_cast<u32>(frame.vertices.size()) - first_out;
+				if (emitted >= 3u)
+				{
+					WgpuDrawCmd cmd{};
+					populate_draw_state(cmd, frame, s_sent_tex_keys, s_sent_fp_hashes,
+					                    surf_addr, sw, sh, first_out, emitted);
 					frame.draws.push_back(cmd);
 				}
 			}
@@ -587,6 +1113,107 @@ void WebGPUGSRender::end()
 #endif
 	execute_nop_draw();
 	rsx::thread::end();
+}
+
+bool WebGPUGSRender::scaled_image_from_memory(const rsx::blit_src_info& src_info, const rsx::blit_dst_info& dst_info, bool /*interpolate*/)
+{
+#ifdef __EMSCRIPTEN__
+	if (!src_info.pixels || src_info.width == 0 || src_info.height == 0 || dst_info.clip_width == 0 || dst_info.clip_height == 0)
+	{
+		return false;
+	}
+	const u32 sw = src_info.width;
+	const u32 sh = src_info.height;
+	const u32 spitch = src_info.pitch ? src_info.pitch : sw * src_info.bpp;
+	if (src_info.bpp != 4 && src_info.bpp != 2)
+	{
+		return false;
+	}
+	// Copy to destination guest VRAM if available (linear 32-bit/16-bit)
+	if (dst_info.pixels && dst_info.bpp == src_info.bpp && !dst_info.swizzled)
+	{
+		const u32 copy_w = std::min<u32>(sw, dst_info.clip_width);
+		const u32 copy_h = std::min<u32>(sh, dst_info.clip_height);
+		const u32 dpitch = dst_info.pitch ? dst_info.pitch : dst_info.width * dst_info.bpp;
+		for (u32 y = 0; y < copy_h; ++y)
+		{
+			const u8* srow = src_info.pixels + static_cast<u64>(src_info.offset_y + y) * spitch + static_cast<u64>(src_info.offset_x) * src_info.bpp;
+			u8* drow = dst_info.pixels + static_cast<u64>(dst_info.offset_y + y) * dpitch + static_cast<u64>(dst_info.offset_x) * dst_info.bpp;
+			std::memcpy(drow, srow, static_cast<size_t>(copy_w) * src_info.bpp);
+		}
+	}
+	// Record a GPU textured quad targeting dst_info.rsx_address.
+	if (sw <= 4096u && sh <= 4096u)
+	{
+		auto& frame = GetWebGPUCmdStream().Recording();
+		const u32 dw = dst_info.width ? dst_info.width : sw;
+		const u32 dh = dst_info.height ? dst_info.height : sh;
+		if (frame.surf_w == 0) { frame.surf_w = dw; frame.surf_h = dh; }
+		static thread_local uint64_t s_blit_seq = 0x8000000000000000ull;
+		const uint64_t key = ++s_blit_seq;
+		WgpuTextureData td;
+		td.key = key;
+		td.width = sw;
+		td.height = sh;
+		td.rgba.resize(static_cast<size_t>(sw) * sh * 4u);
+		for (u32 y = 0; y < sh; ++y)
+		{
+			const u8* srow = src_info.pixels + static_cast<u64>(src_info.offset_y + y) * spitch + static_cast<u64>(src_info.offset_x) * src_info.bpp;
+			u8* drow = td.rgba.data() + static_cast<size_t>(y) * sw * 4u;
+			for (u32 x = 0; x < sw; ++x)
+			{
+				if (src_info.bpp == 4)
+				{
+					const u8* p = srow + x * 4u;
+					drow[x * 4 + 0] = p[1]; drow[x * 4 + 1] = p[2]; drow[x * 4 + 2] = p[3]; drow[x * 4 + 3] = 255;
+				}
+				else
+				{
+					const u32 w16 = read_be_u16(srow + x * 2u);
+					drow[x * 4 + 0] = static_cast<u8>(((w16 >> 11) & 0x1Fu) << 3);
+					drow[x * 4 + 1] = static_cast<u8>(((w16 >> 5)  & 0x3Fu) << 2);
+					drow[x * 4 + 2] = static_cast<u8>((w16 & 0x1Fu) << 3);
+					drow[x * 4 + 3] = 255;
+				}
+			}
+		}
+		frame.textures.push_back(std::move(td));
+		const float x0 = (static_cast<float>(dst_info.offset_x) / dw) * 2.0f - 1.0f;
+		const float x1 = (static_cast<float>(dst_info.offset_x + dst_info.clip_width) / dw) * 2.0f - 1.0f;
+		const float y0 = 1.0f - (static_cast<float>(dst_info.offset_y) / dh) * 2.0f;
+		const float y1 = 1.0f - (static_cast<float>(dst_info.offset_y + dst_info.clip_height) / dh) * 2.0f;
+		const u32 first_out = static_cast<u32>(frame.vertices.size());
+		auto make_blit_v = [](float x, float y, float u, float v) -> WgpuVertex {
+			WgpuVertex out{};
+			out.pos[0] = x; out.pos[1] = y; out.pos[2] = 0.f; out.pos[3] = 1.f;
+			out.col0[0] = out.col0[1] = out.col0[2] = out.col0[3] = 1.f;
+			out.tc0[0] = u; out.tc0[1] = v; out.tc0[2] = 0.f; out.tc0[3] = 1.f;
+			return out;
+		};
+		const WgpuVertex v0 = make_blit_v(x0, y0, 0.f, 0.f);
+		const WgpuVertex v1 = make_blit_v(x1, y0, 1.f, 0.f);
+		const WgpuVertex v2 = make_blit_v(x1, y1, 1.f, 1.f);
+		const WgpuVertex v3 = make_blit_v(x0, y1, 0.f, 1.f);
+		frame.vertices.push_back(v0); frame.vertices.push_back(v1); frame.vertices.push_back(v2);
+		frame.vertices.push_back(v0); frame.vertices.push_back(v2); frame.vertices.push_back(v3);
+
+		WgpuDrawCmd cmd{};
+		cmd.is_clear = false;
+		cmd.surface_addr = dst_info.rsx_address ? dst_info.rsx_address : get_active_color_surface_addr();
+		cmd.surf_w = dw;
+		cmd.surf_h = dh;
+		cmd.first_vertex = first_out;
+		cmd.vertex_count = 6;
+		cmd.tex_key[0] = key;
+		cmd.tex_enabled_mask = 1u;
+		cmd.fp_hash = 0; // simple textured fallback
+		cmd.vp_w = dw; cmd.vp_h = dh;
+		frame.draws.push_back(cmd);
+		g_webgpu_draw_count.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+#endif
+	return false;
 }
 
 void WebGPUGSRender::clear_surface(u32 arg)
@@ -609,6 +1236,7 @@ void WebGPUGSRender::clear_surface(u32 arg)
 	auto& frame = GetWebGPUCmdStream().Recording();
 	const u32 w = rsx::method_registers.surface_clip_width();
 	const u32 h = rsx::method_registers.surface_clip_height();
+	const u32 surf_addr = get_active_color_surface_addr();
 	if (w > 0 && h > 0 && frame.surf_w == 0)
 	{
 		frame.surf_w = w;
@@ -620,11 +1248,29 @@ void WebGPUGSRender::clear_surface(u32 arg)
 		frame.clear_rgba[0] = static_cast<float>(r) / 255.0f;
 		frame.clear_rgba[1] = static_cast<float>(g) / 255.0f;
 		frame.clear_rgba[2] = static_cast<float>(b) / 255.0f;
-		frame.clear_rgba[3] = 1.0f;
+		frame.clear_rgba[3] = static_cast<float>(a) / 255.0f;
 	}
 	if (clear_z)
 	{
 		frame.clear_depth = true;
+	}
+
+	// Record an in-order per-surface clear command so multi-pass RTT clears execute on the exact target!
+	if (w > 0 && h > 0)
+	{
+		WgpuDrawCmd cmd{};
+		cmd.is_clear = true;
+		cmd.clear_color = clear_col;
+		cmd.clear_depth = clear_z;
+		cmd.clear_rgba[0] = static_cast<float>(r) / 255.0f;
+		cmd.clear_rgba[1] = static_cast<float>(g) / 255.0f;
+		cmd.clear_rgba[2] = static_cast<float>(b) / 255.0f;
+		cmd.clear_rgba[3] = static_cast<float>(a) / 255.0f;
+		cmd.clear_depth_val = 1.0f;
+		cmd.surface_addr = surf_addr;
+		cmd.surf_w = w;
+		cmd.surf_h = h;
+		frame.draws.push_back(cmd);
 	}
 
 	g_webgpu_clear_count.fetch_add(1, std::memory_order_relaxed);
@@ -650,6 +1296,7 @@ void WebGPUGSRender::flip(const rsx::display_flip_info_t& info)
 		g_webgpu_fb_addr.store(addr, std::memory_order_release);
 
 		auto& frame = GetWebGPUCmdStream().Recording();
+		frame.flip_surface_addr = addr;
 		if (w > 0 && h > 0)
 		{
 			frame.surf_w = w;

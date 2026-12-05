@@ -38,6 +38,7 @@ private:
 	void end() override;
 	void flip(const rsx::display_flip_info_t& info) override;
 	void clear_surface(u32 arg) override;
+	bool scaled_image_from_memory(const rsx::blit_src_info& src_info, const rsx::blit_dst_info& dst_info, bool interpolate) override;
 };
 
 // Visible to GSH_WebGPUJs / Main.cpp — read-only from the browser side.
