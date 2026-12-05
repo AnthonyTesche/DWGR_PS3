@@ -492,9 +492,13 @@ namespace
 	// Capture active RSX Fragment Program bytecode into `frame.frag_programs` (deduplicated by hash).
 	// Returns 0 if no valid fragment program is bound.
 	uint64_t capture_fragment_program(WgpuFrameCommands& frame, std::unordered_set<uint64_t>& sent_fp_hashes,
-	                                  u32& out_shader_control)
+	                                  u32& out_shader_control, u32& out_inst_count,
+	                                  u32& out_tex_sample_mask, u32& out_output_mask)
 	{
 		out_shader_control = rsx::method_registers.shader_control();
+		out_inst_count = 0;
+		out_tex_sample_mask = 0;
+		out_output_mask = 0;
 		const auto [prog_off, prog_loc] = rsx::method_registers.shader_program_address();
 		const u32 fp_addr = safe_rsx_addr(prog_off, prog_loc, 16u);
 		if (!fp_addr) return 0;
@@ -525,6 +529,18 @@ namespace
 			const bool is_flow = ((w2 >> 31u) & 1u) != 0u;
 			const u32 op = (w0 >> 24u) & 0x3Fu;
 			const bool end_bit = (w0 & 1u) != 0u;
+			if (!is_flow && (op == 0x17u || op == 0x18u || op == 0x19u || op == 0x2Fu || op == 0x31u))
+			{
+				const u32 unit = (w0 >> 17u) & 0xFu;
+				out_tex_sample_mask |= 1u << unit;
+			}
+			if (!is_flow && op != 0x00u && op != 0x3Du && op != 0x3Eu && op != 0x12u &&
+				((w0 >> 30u) & 1u) == 0u && ((w0 >> 1u) & 0x3Fu) == 0u)
+			{
+				const u32 components = (w0 >> 9u) & 0xFu;
+				const u32 precision_bit = ((w0 >> 7u) & 1u) ? 4u : 0u;
+				out_output_mask |= components << precision_bit;
+			}
 
 			u32 inst_len = 1u;
 			if (is_flow)
@@ -581,6 +597,7 @@ namespace
 		}
 
 		if (!any_nonzero || !found_end || ip == 0) return 0;
+		out_inst_count = ip;
 
 		const u32 word_count = ip * 4u;
 		// FNV-1a 64-bit hash over raw ucode words + shader_control
@@ -723,7 +740,8 @@ namespace
 		}
 
 		u32 fp_ctrl = 0;
-		cmd.fp_hash = capture_fragment_program(frame, sent_fp_hashes, fp_ctrl);
+		cmd.fp_hash = capture_fragment_program(frame, sent_fp_hashes, fp_ctrl,
+			cmd.fp_inst_count, cmd.fp_tex_sample_mask, cmd.fp_output_mask);
 		cmd.fp_shader_control = fp_ctrl;
 
 		cmd.vp_x = rsx::method_registers.viewport_origin_x();

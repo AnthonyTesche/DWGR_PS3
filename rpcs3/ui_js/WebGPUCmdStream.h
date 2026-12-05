@@ -94,6 +94,9 @@ struct WgpuDrawCmd
 	// Active RSX fragment program (0 => textured fallback t0 * col0)
 	uint64_t fp_hash = 0;
 	uint32_t fp_shader_control = 0;
+	uint32_t fp_inst_count = 0;
+	uint32_t fp_tex_sample_mask = 0;
+	uint32_t fp_output_mask = 0;
 
 	// Viewport
 	uint32_t vp_x = 0;

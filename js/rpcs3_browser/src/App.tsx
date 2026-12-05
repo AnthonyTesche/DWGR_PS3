@@ -253,9 +253,9 @@ function LoadingGauge() {
           const samples = ppuState.match(/samples=(\d+)/)?.[1] || '';
           const contentFrames = Number(ppuThreads.match(/\bcf=(\d+)/)?.[1] || 0);
           const wgpMatch = ppuThreads.match(/WGP\[[^\]]+\]/);
-          const wgpFields = wgpMatch?.[0].match(/pres=(\S+).*?\bdr=(\d+) cl=(\d+) v=(\d+).*?\btx=(\d+) rtt=(\d+).*?raw=([0-9a-f/]+).*?\bfp=([0-9a-f]+) blit=(\d+) gpu=(\d+) src=([0-9a-f]+)/i);
+          const wgpFields = wgpMatch?.[0].match(/pres=(\S+).*?\bdr=(\d+) cl=(\d+) v=(\d+).*?\btx=(\d+) rtt=(\d+).*?raw=([0-9a-f/]+).*?\bfp=([0-9a-f]+) fc=([0-9a-f]+) fn=(\d+) ft=([0-9a-f]+) fo=([0-9a-f]+) blit=(\d+) gpu=(\d+) src=([0-9a-f]+)/i);
           setRenderDetail(wgpFields
-            ? `RSX blit=${wgpFields[9]} surface=0x${wgpFields[11]} draws=${wgpFields[2]} clears=${wgpFields[3]} verts=${wgpFields[4]} texOk=${wgpFields[5]} rtt=${wgpFields[6]} regs=${wgpFields[7]} fp=${wgpFields[8]}`
+            ? `RSX blit=${wgpFields[13]} surface=0x${wgpFields[15]} draws=${wgpFields[2]} clears=${wgpFields[3]} verts=${wgpFields[4]} texOk=${wgpFields[5]} regs=${wgpFields[7]} FP=${wgpFields[8]} samples=0x${wgpFields[11]} R0=0x${wgpFields[12]} ctrl=0x${wgpFields[9]} ins=${wgpFields[10]}`
             : wgpMatch?.[0].slice(0, 180) || '');
           const cvEl = document.getElementById('outputCanvas');
           if (cvEl) {

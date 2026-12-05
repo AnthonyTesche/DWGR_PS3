@@ -22,7 +22,7 @@
 #include <emscripten/val.h>
 #include <emscripten/html5.h>
 
-extern "C" char g_webgpu_frame_diag[640];
+extern "C" char g_webgpu_frame_diag[768];
 #include "../Emu/Memory/vm.h"
 #ifdef __EMSCRIPTEN__
 namespace vm

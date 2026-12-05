@@ -25,7 +25,7 @@ extern std::atomic<uint32_t> g_webgpu_tex_w;
 extern std::atomic<uint32_t> g_webgpu_tex_h;
 extern std::atomic<uint32_t> g_webgpu_tex_pitch;
 extern std::atomic<uint64_t> g_webgpu_tex_flip;
-extern "C" char g_webgpu_frame_diag[640] = "";
+extern "C" char g_webgpu_frame_diag[768] = "";
 
 namespace
 {
@@ -1200,7 +1200,7 @@ bool CGSH_WebGPUJs::Render()
 			char pbuf[384] = "p=-";
 			if (presentCmd)
 			{
-				std::snprintf(pbuf, sizeof(pbuf), "p=%u/%u/%u c=%u b=%u a=%u tm=%x sk=%x(u%u %ux%u@%x f%x raw=%x/%x/%x/%x) t0=%x/%x/%x/%x@%u/%u/%u/%u t1=%x/%x/%x/%x@%u/%u/%u/%u t2=%x/%x/%x/%x@%u/%u/%u/%u fp=%llx",
+				std::snprintf(pbuf, sizeof(pbuf), "p=%u/%u/%u c=%u b=%u a=%u tm=%x sk=%x(u%u %ux%u@%x f%x raw=%x/%x/%x/%x) t0=%x/%x/%x/%x@%u/%u/%u/%u t1=%x/%x/%x/%x@%u/%u/%u/%u t2=%x/%x/%x/%x@%u/%u/%u/%u fp=%llx fc=%x fn=%u ft=%x fo=%x",
 					presentCmd->depth_test ? 1u : 0u, presentCmd->depth_write ? 1u : 0u,
 					presentCmd->depth_func, static_cast<unsigned>(presentCmd->cull_mode),
 					static_cast<unsigned>(presentCmd->blend_mode), presentCmd->alpha_test ? 1u : 0u,
@@ -1215,7 +1215,9 @@ bool CGSH_WebGPUJs::Render()
 					presentCmd->tex_debug_write_seq[1][0], presentCmd->tex_debug_write_seq[1][1], presentCmd->tex_debug_write_seq[1][2], presentCmd->tex_debug_write_seq[1][3],
 					presentCmd->tex_debug_raw[2][0], presentCmd->tex_debug_raw[2][1], presentCmd->tex_debug_raw[2][2], presentCmd->tex_debug_raw[2][3],
 					presentCmd->tex_debug_write_seq[2][0], presentCmd->tex_debug_write_seq[2][1], presentCmd->tex_debug_write_seq[2][2], presentCmd->tex_debug_write_seq[2][3],
-					static_cast<unsigned long long>(presentCmd->fp_hash & 0xFFFFull));
+					static_cast<unsigned long long>(presentCmd->fp_hash & 0xFFFFull),
+					presentCmd->fp_shader_control, presentCmd->fp_inst_count,
+					presentCmd->fp_tex_sample_mask, presentCmd->fp_output_mask);
 			}
 			std::snprintf(g_webgpu_frame_diag, sizeof(g_webgpu_frame_diag),
 				"WGP[pres=%x flip=%x last=%x ns=%zu dr=%u cl=%u v=%zu fp=%u/%u(h=%u) tx=%u rtt=%u s0=%x:%u s1=%x:%u s2=%x:%u %s %s]",
