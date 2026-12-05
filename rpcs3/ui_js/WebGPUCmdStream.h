@@ -79,6 +79,15 @@ struct WgpuDrawCmd
 	uint32_t tex_enabled_mask = 0;
 	uint32_t tex_all_enabled_mask = 0;
 	uint32_t tex_skip_fmt = 0;
+	uint32_t tex_skip_unit = 0xFFFFFFFFu;
+	uint32_t tex_skip_width = 0;
+	uint32_t tex_skip_height = 0;
+	uint32_t tex_skip_offset = 0;
+	uint32_t tex_skip_format = 0;
+	uint32_t tex_skip_raw_control0 = 0;
+	uint32_t tex_skip_raw_format = 0;
+	uint32_t tex_skip_raw_rect = 0;
+	uint32_t tex_skip_raw_offset = 0;
 
 	// Active RSX fragment program (0 => textured fallback t0 * col0)
 	uint64_t fp_hash = 0;

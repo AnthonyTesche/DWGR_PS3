@@ -302,7 +302,8 @@ namespace
 		const u32 rect_reg = rsx::method_registers.registers[NV4097_SET_TEXTURE_IMAGE_RECT + (unit * 8u)];
 		const u32 tw = (rect_reg >> 16u) & 0xFFFFu;
 		const u32 th = (dim_raw == 1u) ? 1u : (rect_reg & 0xFFFFu);
-		if (!tw || !th || tw > 4096u || th > 4096u || !tex.offset()) { out_skip_fmt = 0x200u; return 0; }
+		if (!tw || !th || tw > 4096u || th > 4096u) { out_skip_fmt = 0x201u; return 0; }
+		if (!tex.offset()) { out_skip_fmt = 0x202u; return 0; }
 
 		const u32 taddr = safe_rsx_addr(tex.offset(), tex.location(), 16u);
 		if (!taddr) { out_skip_fmt = 0x300u; return 0; }
@@ -687,7 +688,22 @@ namespace
 			cmd.tex_key[u] = capture_bound_texture_unit(u, frame, sent_tex_keys, taddr, en, skip);
 			cmd.tex_rsx_addr[u] = taddr;
 			if (en) cmd.tex_enabled_mask |= (1u << u);
-			if (skip && !cmd.tex_skip_fmt) cmd.tex_skip_fmt = skip;
+			if (skip && !cmd.tex_skip_fmt)
+			{
+				cmd.tex_skip_fmt = skip | (u << 16u);
+				cmd.tex_skip_unit = u;
+				cmd.tex_skip_width = (rsx::method_registers.registers[NV4097_SET_TEXTURE_IMAGE_RECT + (u * 8u)] >> 16u) & 0xFFFFu;
+				const u32 skip_fmt_reg = rsx::method_registers.registers[NV4097_SET_TEXTURE_FORMAT + (u * 8u)];
+				const u32 skip_dim = std::clamp((skip_fmt_reg >> 4u) & 0xFu, 1u, 3u);
+				const u32 skip_rect = rsx::method_registers.registers[NV4097_SET_TEXTURE_IMAGE_RECT + (u * 8u)];
+				cmd.tex_skip_height = (skip_dim == 1u) ? 1u : (skip_rect & 0xFFFFu);
+				cmd.tex_skip_offset = static_cast<u32>(rsx::method_registers.fragment_textures[u].offset());
+				cmd.tex_skip_format = rsx::method_registers.fragment_textures[u].format();
+				cmd.tex_skip_raw_control0 = rsx::method_registers.registers[NV4097_SET_TEXTURE_CONTROL0 + (u * 8u)];
+				cmd.tex_skip_raw_format = skip_fmt_reg;
+				cmd.tex_skip_raw_rect = skip_rect;
+				cmd.tex_skip_raw_offset = rsx::method_registers.registers[NV4097_SET_TEXTURE_OFFSET + (u * 8u)];
+			}
 		}
 
 		u32 fp_ctrl = 0;

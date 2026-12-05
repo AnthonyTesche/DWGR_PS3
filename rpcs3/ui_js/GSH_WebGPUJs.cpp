@@ -25,7 +25,7 @@ extern std::atomic<uint32_t> g_webgpu_tex_w;
 extern std::atomic<uint32_t> g_webgpu_tex_h;
 extern std::atomic<uint32_t> g_webgpu_tex_pitch;
 extern std::atomic<uint64_t> g_webgpu_tex_flip;
-extern "C" char g_webgpu_frame_diag[384] = "";
+extern "C" char g_webgpu_frame_diag[512] = "";
 
 namespace
 {
@@ -1197,14 +1197,18 @@ bool CGSH_WebGPUJs::Render()
 					v2.pos[0] * iw2, v2.pos[1] * iw2, v2.pos[2] * iw2,
 					v0.col0[0], v0.col0[1], v0.col0[2], v0.col0[3]);
 			}
-			char pbuf[112] = "p=-";
+			char pbuf[224] = "p=-";
 			if (presentCmd)
 			{
-				std::snprintf(pbuf, sizeof(pbuf), "p=%u/%u/%u c=%u b=%u a=%u tm=%x sk=%x fp=%llx",
+				std::snprintf(pbuf, sizeof(pbuf), "p=%u/%u/%u c=%u b=%u a=%u tm=%x sk=%x[u%u %ux%u@%x f%x raw=%x/%x/%x/%x] fp=%llx",
 					presentCmd->depth_test ? 1u : 0u, presentCmd->depth_write ? 1u : 0u,
 					presentCmd->depth_func, static_cast<unsigned>(presentCmd->cull_mode),
 					static_cast<unsigned>(presentCmd->blend_mode), presentCmd->alpha_test ? 1u : 0u,
 					presentCmd->tex_all_enabled_mask, presentCmd->tex_skip_fmt,
+					presentCmd->tex_skip_unit, presentCmd->tex_skip_width, presentCmd->tex_skip_height,
+					presentCmd->tex_skip_offset, presentCmd->tex_skip_format,
+					presentCmd->tex_skip_raw_control0, presentCmd->tex_skip_raw_format,
+					presentCmd->tex_skip_raw_rect, presentCmd->tex_skip_raw_offset,
 					static_cast<unsigned long long>(presentCmd->fp_hash & 0xFFFFull));
 			}
 			std::snprintf(g_webgpu_frame_diag, sizeof(g_webgpu_frame_diag),
