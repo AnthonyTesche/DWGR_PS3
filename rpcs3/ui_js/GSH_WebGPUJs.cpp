@@ -1420,6 +1420,17 @@ struct VSOut { @builtin(position) pos : vec4<f32>, @location(0) uv : vec2<f32>, 
 		pass.End();
 	}
 
+	if (g_webgpu_frame_diag[0])
+	{
+		const size_t len = std::strlen(g_webgpu_frame_diag);
+		if (len > 0 && len < sizeof(g_webgpu_frame_diag) && g_webgpu_frame_diag[len - 1] == ']' &&
+			std::strstr(g_webgpu_frame_diag, " blit=") == nullptr)
+		{
+			std::snprintf(g_webgpu_frame_diag + len - 1, sizeof(g_webgpu_frame_diag) - len + 1,
+				" blit=%u gpu=%u src=%x]", blitted ? 1u : 0u, m_hasGpuFrame ? 1u : 0u, m_presentSurface);
+		}
+	}
+
 	wgpu::CommandBuffer cmd = encoder.Finish();
 	m_queue.Submit(1, &cmd);
 

@@ -223,7 +223,8 @@ function LoadingGauge() {
   const [runtimeError, setRuntimeError] = useState('');
   const [elapsed, setElapsed] = useState(0);
   const [lastProgressAt, setLastProgressAt] = useState<number>(Date.now());
-  const activityRef = useRef({ progress: 0, reads: '', files: '', samples: '' });
+  const activityRef = useRef({ progress: 0, reads: '', files: '', samples: '', contentFrames: 0 });
+  const [renderDetail, setRenderDetail] = useState('');
   const [done, setDone] = useState(false);
   const [unmount, setUnmount] = useState(false);
   const startRef = useRef<number>(Date.now());
@@ -244,33 +245,37 @@ function LoadingGauge() {
           const ppuThreads = Rpcs3Module.getBootPpuThreads?.() || '';
           const discStatus = Rpcs3Module.discImageDevice?.getStatus?.() || '';
           const progressDetail = ppuCia || next >= 84
-            ? `PPU principal ${ppuState} · threads ${ppuThreads}`
+            ? `PPU principal ativa · PC 0x${ppuState.match(/\bCIA=0x([0-9a-f]+)/i)?.[1] || Number(ppuCia).toString(16)}`
             : detail;
           setNativeDetail(discStatus ? `${progressDetail} · disco ${discStatus}` : progressDetail);
           const reads = discStatus.match(/read #(\d+)/i)?.[1] || '';
           const files = ppuThreads.match(/fs\(#(\d+)/)?.[1] || ppuState.match(/fs\(#(\d+)/)?.[1] || '';
           const samples = ppuState.match(/samples=(\d+)/)?.[1] || '';
           const contentFrames = Number(ppuThreads.match(/\bcf=(\d+)/)?.[1] || 0);
+          const wgpMatch = ppuThreads.match(/WGP\[[^\]]+\]/);
+          const wgpFields = wgpMatch?.[0].match(/pres=(\S+).*?\bdr=(\d+) cl=(\d+) v=(\d+).*?\btx=(\d+) rtt=(\d+).*?raw=([0-9a-f/]+).*?\bfp=([0-9a-f]+) blit=(\d+) gpu=(\d+) src=([0-9a-f]+)/i);
+          setRenderDetail(wgpFields
+            ? `RSX blit=${wgpFields[9]} surface=0x${wgpFields[11]} draws=${wgpFields[2]} clears=${wgpFields[3]} verts=${wgpFields[4]} texOk=${wgpFields[5]} rtt=${wgpFields[6]} regs=${wgpFields[7]} fp=${wgpFields[8]}`
+            : wgpMatch?.[0].slice(0, 180) || '');
           const cvEl = document.getElementById('outputCanvas');
           if (cvEl) {
-            const wgpMatch = ppuThreads.match(/WGP\[[^\]]+\]/);
             if (wgpMatch) cvEl.setAttribute('data-wgp', wgpMatch[0]);
             const lv2Match = ppuThreads.match(/lv2\[[^\]]+\]/);
             if (lv2Match) cvEl.setAttribute('data-lv2', lv2Match[0]);
             cvEl.setAttribute('data-samples', samples);
           }
-          if (contentFrames >= 1) setDone(true);
           const previous = activityRef.current;
           let activity = '';
           if (next !== previous.progress) activity = `Marco RPCS3 ${next}`;
           else if (reads && reads !== previous.reads) activity = `Lendo blocos do disco (#${reads})`;
           else if (files && files !== previous.files) activity = `Acessando arquivos do jogo (#${files})`;
+          else if (contentFrames > previous.contentFrames) activity = `Renderizando quadro (${contentFrames} enviados)`;
           else if (samples && samples !== previous.samples) activity = `PPU em execução (${samples} amostras)`;
           if (activity) {
             setLastProgressAt(Date.now());
             setActivityDetail(activity);
           }
-          activityRef.current = { progress: next, reads, files, samples };
+          activityRef.current = { progress: next, reads, files, samples, contentFrames };
         }
       } catch { /* Runtime errors are surfaced through the boot action state. */ }
       setElapsed(Math.floor((Date.now() - startRef.current) / 1000));
@@ -280,20 +285,14 @@ function LoadingGauge() {
     return () => window.clearInterval(id);
   }, []);
 
-  // End loading only when the SCENE VISUALLY STABILIZES — not at the first content
-  // frame. The title screen cycles violently between different biome renders for
-  // minutes while loading (the real "flashy" the user sees). getContentFrames /
-  // color-variance can't detect it (every cycling scene is high-variance), so we
-  // sample the canvas directly and watch frame-to-frame DIFFERENCE: large while
-  // cycling, near-zero once it settles. Hide the gauge after it holds steady.
+  // A clear color or one splash draw is not a loaded scene. Require repeated guest
+  // draws and a canvas with visible color variation before hiding the loader.
   useEffect(() => {
     if (done) return;
     const start = startRef.current;
     const W = 32, H = 18;
     const tmp = document.createElement('canvas'); tmp.width = W; tmp.height = H;
     const ctx = tmp.getContext('2d', { willReadFrequently: true });
-    let prev: Uint8ClampedArray | null = null;
-    let steady = 0;
     const id = setInterval(() => {
       const elapsed = (Date.now() - start) / 1000;
       const cv = document.getElementById('outputCanvas') as HTMLCanvasElement | null;
@@ -304,19 +303,20 @@ function LoadingGauge() {
       let sum = 0;
       let maxVal = 0;
       let nonBlack = 0;
+      const colors = new Set<number>();
       for (let i = 0; i < cur.length; i += 4) {
         const r = cur[i], g = cur[i + 1], b = cur[i + 2];
         sum += r + g + b;
+        colors.add(((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4));
         const m = r > g ? (r > b ? r : b) : (g > b ? g : b);
         if (m > maxVal) maxVal = m;
         if (r + g + b >= 24) nonBlack++;
       }
       const mean = sum / (W * H * 3);
-      (window as any).__dwg3CanvasStats = { mean: Number(mean.toFixed(2)), maxVal, nonBlack, elapsed: Math.floor(elapsed) };
-      if (mean < 1.5 && nonBlack < 4) { steady = 0; prev = cur; return; } // still black/booting
-      steady++;
-      prev = cur;
-      if (steady >= 2) setDone(true);
+      const contentFrames = activityRef.current.contentFrames;
+      const colorCount = colors.size;
+      (window as any).__dwg3CanvasStats = { mean: Number(mean.toFixed(2)), maxVal, nonBlack, colorCount, contentFrames, elapsed: Math.floor(elapsed) };
+      if (mean > 1.5 && nonBlack >= 8 && colorCount >= 8 && contentFrames >= 60) setDone(true);
     }, 220);
     return () => clearInterval(id);
   }, [done]);
@@ -359,7 +359,7 @@ function LoadingGauge() {
       <div className="loading-gauge__heading">
         <div className="loading-gauge__spinner" aria-hidden="true" />
         <div>
-          <div className="loading-gauge__label">{error ? 'Não foi possível iniciar o jogo' : done ? 'Jogo pronto' : 'Carregando jogo'}</div>
+          <div className="loading-gauge__label">{error ? 'Não foi possível iniciar o jogo' : done ? 'Cena renderizada' : 'Carregando jogo'}</div>
           <div className="loading-gauge__elapsed">{error ? 'Verifique o log para mais detalhes' : `Tempo decorrido ${timeLabel}`}</div>
         </div>
       </div>
@@ -378,6 +378,7 @@ function LoadingGauge() {
           <span>{progressLabel}</span><span>{phaseLabel}</span>
         </div>
         <div className="loading-gauge__activity"><span className={`loading-gauge__activity-dot${stalledSeconds > 30 ? ' loading-gauge__activity-dot--stalled' : ''}`} />{activityLabel}</div>
+        {renderDetail && <div className="loading-gauge__render" aria-live="polite">{renderDetail}</div>}
       </>}
       </div>
     </>

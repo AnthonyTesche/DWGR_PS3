@@ -120,8 +120,8 @@ canvas {
   background: rgba(255, 255, 255, 0.18);
 }
 
-/* Loading gauge — shown over the blank canvas while the PS3 boots and the game
-   loads, until the first frame renders. Matches the FPS pill / boot panel
+/* Loading gauge — shown while the PS3 boots and the game loads, until a varied
+   scene has arrived through repeated guest draws. Matches the FPS pill / boot panel
    language: translucent dark capsule, backdrop blur, tabular figures. */
 .loading-gauge {
   position: fixed;
@@ -280,6 +280,14 @@ canvas {
   background: #fbbf24;
   box-shadow: 0 0 10px rgba(251, 191, 36, 0.6);
   animation: none;
+}
+
+.loading-gauge__render {
+  max-height: 5.5em;
+  overflow: hidden;
+  color: rgba(255, 255, 255, 0.62);
+  font: 10px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-wrap: anywhere;
 }
 
 @keyframes loading-gauge-pulse {
