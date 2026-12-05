@@ -1305,10 +1305,6 @@ namespace vm
 		// Check if memory area is already mapped
 		for (u32 i = addr / 4096; i <= (addr + size - 1) / 4096; i++)
 		{
-#ifdef __EMSCRIPTEN__
-			g_wasm_alloc_scan_pages.fetch_add(1, std::memory_order_relaxed);
-			g_wasm_alloc_scan_addr.store(i * 4096, std::memory_order_relaxed);
-#endif
 			if (g_pages[i])
 			{
 				return false;

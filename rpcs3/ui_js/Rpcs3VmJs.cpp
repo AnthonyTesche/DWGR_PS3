@@ -255,7 +255,7 @@ void CRpcs3VmJs::CreateVM()
 	g_cfg.core.ppu_decoder.set(ppu_decoder_type::_static);   // No LLVM JIT (doesn't compile under emcc anyway)
 	g_cfg.core.spu_decoder.set(spu_decoder_type::_static);   // Same for SPU
 	g_cfg.core.llvm_precompilation.set(false);               // Skip per-game LLVM precompile cache
-	g_cfg.core.max_spurs_threads.set(1);                     // Fewer SPU worker threads — each eats a pthread + stack
+	g_cfg.core.max_spurs_threads.set(2);                     // 2 SPURS SPUs — avoids 6-SPU idle-spin contention while allowing parallel tasks
 	// Force libsre.sprx (the SPURS runtime) to LLE. RPCS3's HLE SPURS is removed
 	// from this build (no RegisterHleFunction), so the empty stub SPU-kernel image
 	// can't actually run — the game's SPURS tasks (cellSpursCreateTask/...) never

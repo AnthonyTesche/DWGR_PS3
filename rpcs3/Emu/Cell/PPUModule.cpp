@@ -2748,9 +2748,15 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 			"\nVisit https://rpcs3.net/ for Quickstart Guide and more information.");
 	}
 #else
-	// Browser builds execute RPCS3's HLE modules; native firmware PRX loading
-	// depends on host facilities that are not available in the WebAssembly VM.
+	// Keep liblv2 HLE in browser builds, but load real LLE libsre.sprx (SPURS)
+	// from installed PS3UPDAT.PUP firmware so SPURS Tasksets/JobChains
+	// (e.g. Drakengard 3 Spurs2 Zlib & PhysX) execute the real Sony SPU kernel
+	// instead of RPCS3's incomplete HLE cellSpursSpu.
 	load_libs.clear();
+	if (fs::is_file(lle_dir + "libsre.sprx"))
+	{
+		load_libs.emplace("libsre.sprx");
+	}
 #endif
 	#if defined(__EMSCRIPTEN__)
 	g_boot_progress.store(239941);

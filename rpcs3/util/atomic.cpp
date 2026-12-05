@@ -54,6 +54,10 @@ static bool has_waitv()
 #ifdef __linux__
 #include <pthread.h>
 #endif
+#ifdef __EMSCRIPTEN__
+#include <emscripten/threading.h>
+#include <cmath>
+#endif
 
 #include "asm.hpp"
 #include "endian.hpp"
@@ -943,6 +947,23 @@ atomic_wait_engine::wait(const void* data, u32 old_value, u64 timeout, atomic_wa
 	ext_size = 0;
 #endif
 
+#ifdef __EMSCRIPTEN__
+	// Fast path for single-address waits on Emscripten: use native WebAssembly
+	// memory.atomic.wait32 directly instead of USE_STD condvar/mutex + s_cond_list,
+	// avoiding condvar hangs/lost wakeups and 16-byte atomic contention.
+	if ((!ext || !ext->data) && !s_tls_one_time_wait_cb && !emscripten_is_main_browser_thread())
+	{
+		if (!s_tls_wait_cb(data, 0, 0))
+		{
+			return;
+		}
+		const double max_wait_ms = (timeout + 1) ? (static_cast<double>(timeout) / 1'000'000.0) : INFINITY;
+		emscripten_futex_wait(const_cast<void*>(data), old_value, max_wait_ms);
+		s_tls_wait_cb(data, -1, 0);
+		return;
+	}
+#endif
+
 	if (!s_tls_wait_cb(data, 0, 0))
 	{
 		return;
@@ -1281,6 +1302,9 @@ void atomic_wait_engine::notify_one(const void* data)
 		return;
 	}
 #endif
+#ifdef __EMSCRIPTEN__
+	emscripten_futex_wake(const_cast<void*>(data), 1);
+#endif
 	const uptr iptr = reinterpret_cast<uptr>(data);
 
 	root_info::slot_search(iptr, [&](u32 cond_id)
@@ -1303,6 +1327,9 @@ atomic_wait_engine::notify_all(const void* data)
 		futex(const_cast<void*>(data), FUTEX_WAKE_PRIVATE, INT_MAX);
 		return;
 	}
+#endif
+#ifdef __EMSCRIPTEN__
+	emscripten_futex_wake(const_cast<void*>(data), INT_MAX);
 #endif
 	const uptr iptr = reinterpret_cast<uptr>(data);
 

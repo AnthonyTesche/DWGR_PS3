@@ -2161,6 +2161,11 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 
 	auto wait_for = [&](u64 timeout)
 	{
+#ifdef __EMSCRIPTEN__
+		// wasm lost-wakeup guard: cap each sleep slice to 15ms so cpu_flag::signal
+		// is observed promptly even if a condvar wakeup is missed on long scaled timeouts.
+		timeout = std::min<u64>(timeout, 15000);
+#endif
 		thread_ctrl::wait_on(state, old_state, timeout);
 	};
 
