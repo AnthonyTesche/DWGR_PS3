@@ -463,6 +463,45 @@ function App() {
     }
   };
 
+  useEffect(() => {
+    let rafId = 0;
+    const pollGamepad = () => {
+      if (Rpcs3Module && typeof Rpcs3Module.setGamepadState === 'function' && navigator.getGamepads) {
+        const pads = navigator.getGamepads();
+        const gp = pads && (pads[0] || Array.from(pads).find(Boolean));
+        if (gp) {
+          const b = (i: number) => Boolean(gp.buttons[i]?.pressed);
+          let d1 = 0, d2 = 0;
+          if (b(8)) d1 |= 0x01; // SELECT
+          if (b(10)) d1 |= 0x02; // L3
+          if (b(11)) d1 |= 0x04; // R3
+          if (b(9)) d1 |= 0x08; // START
+          if (b(12)) d1 |= 0x10; // UP
+          if (b(15)) d1 |= 0x20; // RIGHT
+          if (b(13)) d1 |= 0x40; // DOWN
+          if (b(14)) d1 |= 0x80; // LEFT
+          if (b(6)) d2 |= 0x01; // L2
+          if (b(7)) d2 |= 0x02; // R2
+          if (b(4)) d2 |= 0x04; // L1
+          if (b(5)) d2 |= 0x08; // R1
+          if (b(3)) d2 |= 0x10; // TRIANGLE
+          if (b(1)) d2 |= 0x20; // CIRCLE
+          if (b(0)) d2 |= 0x40; // CROSS
+          if (b(2)) d2 |= 0x80; // SQUARE
+          const axis = (i: number) => {
+            const v = gp.axes[i] ?? 0;
+            const dead = Math.abs(v) < 0.12 ? 0 : v;
+            return Math.max(0, Math.min(255, Math.round((dead + 1) * 127.5)));
+          };
+          Rpcs3Module.setGamepadState(d1, d2, axis(0), axis(1), axis(2), axis(3));
+        }
+      }
+      rafId = requestAnimationFrame(pollGamepad);
+    };
+    rafId = requestAnimationFrame(pollGamepad);
+    return () => cancelAnimationFrame(rafId);
+  }, []);
+
   const onBootXmb = () => {
     // No file — try the XMB. The C++ side will refuse if no firmware is
     // installed, but it's a handy smoke test for the init path.

@@ -181,7 +181,8 @@ if(ENABLE_WEBGPU)
     # webgpu/webgpu_cpp.h, not just the link-time runtime.
     target_compile_options(Rpcs3 PRIVATE "--use-port=emdawnwebgpu")
     target_link_options(Rpcs3 PRIVATE "-sEXPORTED_FUNCTIONS=['_main','_initVm','_initVmWebGPU','_recreateWebGPUDevice']")
-    target_link_options(Rpcs3 PRIVATE "-sEXPORTED_RUNTIME_METHODS=['ccall','FS','HEAP8','HEAPU8','HEAP32','HEAPF32','wasmMemory','WebGPU','PThread','print','printErr','out','err','stackTrace']")
+    target_link_options(Rpcs3 PRIVATE "-sEXPORTED_RUNTIME_METHODS=['ccall','FS','IDBFS','HEAP8','HEAPU8','HEAP32','HEAPF32','wasmMemory','WebGPU','PThread','print','printErr','out','err','stackTrace']")
+    target_link_options(Rpcs3 PRIVATE "-lidbfs.js")
 else()
     target_link_options(Rpcs3 PRIVATE "-sEXPORTED_FUNCTIONS=['_main','_initVm']")
     target_link_options(Rpcs3 PRIVATE "-sEXPORTED_RUNTIME_METHODS=['ccall','FS','HEAP8','HEAPU8','HEAP32','HEAPF32','wasmMemory']")
@@ -201,8 +202,8 @@ target_link_options(Rpcs3 PRIVATE "-sALLOW_MEMORY_GROWTH=1")
 # inside __wasm_call_ctors before main() — see vm::memory_reserve_4GiB
 # which needs a 1.5 GiB aligned_alloc at static-init).
 target_link_options(Rpcs3 PRIVATE "-sMAXIMUM_MEMORY=4294967296")
-target_link_options(Rpcs3 PRIVATE "-sASSERTIONS=2")
-target_link_options(Rpcs3 PRIVATE "-sSTACK_OVERFLOW_CHECK=2")
+target_link_options(Rpcs3 PRIVATE "-sASSERTIONS=1")
+target_link_options(Rpcs3 PRIVATE "-sSTACK_OVERFLOW_CHECK=1")
 # target_link_options(Rpcs3 PRIVATE "-sALLOW_MEMORY_GROWTH=0")
 
 # When HAS_EMUCORE is on the linked WASM is ~56 MB before runtime

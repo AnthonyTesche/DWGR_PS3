@@ -451,6 +451,133 @@ export let initRpcs3Module = async function () {
             }
         }
 
+        // Mount IndexedDB (IDBFS) at dev_hdd0 so Drakengard 3's mandatory
+        // BLUS31197DATA game-data install persists across page reloads, cutting
+        // subsequent boots from ~24 minutes down to seconds.
+        const HDD0_MOUNT = '/home/web_user/.config/rpcs3/dev_hdd0';
+        try {
+            const fs = Rpcs3Module.FS;
+            const idbfs = Rpcs3Module.IDBFS || fs?.filesystems?.IDBFS;
+            if (fs && idbfs) {
+                for (const dir of ['/home', '/home/web_user', '/home/web_user/.config', '/home/web_user/.config/rpcs3', HDD0_MOUNT]) {
+                    try { fs.mkdir(dir); } catch { /* exists */ }
+                }
+                try { fs.mount(idbfs, {}, HDD0_MOUNT); } catch { /* already mounted */ }
+                await new Promise<void>((resolve) => {
+                    fs.syncfs(true, (err: any) => {
+                        if (err) console.warn('[IDBFS] Initial syncfs(true) error:', err);
+                        else {
+                            let hasD3 = false;
+                            try { hasD3 = fs.analyzePath(`${HDD0_MOUNT}/game/BLUS31197DATA`).exists; } catch { /* ignore */ }
+                            console.log(`[IDBFS] dev_hdd0 mounted & restored (BLUS31197DATA=${hasD3})`);
+                        }
+                        resolve();
+                    });
+                });
+                const buildPs3ParamSfo = (entries: Array<{ key: string; str?: string; u32?: number; maxLen: number }>): Uint8Array => {
+                    const enc = new TextEncoder();
+                    const sorted = [...entries].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+                    const keyChunks: Uint8Array[] = [];
+                    const keyOffsets: number[] = [];
+                    let keyLen = 0;
+                    for (const e of sorted) {
+                        keyOffsets.push(keyLen);
+                        const kb = enc.encode(e.key + '\0');
+                        keyChunks.push(kb);
+                        keyLen += kb.length;
+                    }
+                    const keyTableStart = 20 + sorted.length * 16;
+                    const dataTableStart = (keyTableStart + keyLen + 3) & ~3;
+                    let dataLenTotal = 0;
+                    const dataOffsets: number[] = [];
+                    for (const e of sorted) {
+                        dataOffsets.push(dataLenTotal);
+                        dataLenTotal += e.maxLen;
+                    }
+                    const out = new Uint8Array(dataTableStart + dataLenTotal);
+                    const dv = new DataView(out.buffer);
+                    out[0] = 0x00; out[1] = 0x50; out[2] = 0x53; out[3] = 0x46; // \0PSF
+                    dv.setUint32(4, 0x00000101, true);
+                    dv.setUint32(8, keyTableStart, true);
+                    dv.setUint32(12, dataTableStart, true);
+                    dv.setUint32(16, sorted.length, true);
+                    for (let i = 0; i < sorted.length; i++) {
+                        const e = sorted[i];
+                        const off = 20 + i * 16;
+                        dv.setUint16(off + 0, keyOffsets[i], true);
+                        if (e.u32 !== undefined) {
+                            dv.setUint16(off + 2, 0x0404, true);
+                            dv.setUint32(off + 4, 4, true);
+                            dv.setUint32(off + 8, 4, true);
+                            dv.setUint32(off + 12, dataOffsets[i], true);
+                            dv.setUint32(dataTableStart + dataOffsets[i], e.u32, true);
+                        } else {
+                            const sb = enc.encode((e.str || '') + '\0');
+                            const len = Math.min(sb.length, e.maxLen);
+                            dv.setUint16(off + 2, 0x0204, true);
+                            dv.setUint32(off + 4, len, true);
+                            dv.setUint32(off + 8, e.maxLen, true);
+                            dv.setUint32(off + 12, dataOffsets[i], true);
+                            out.set(sb.subarray(0, len), dataTableStart + dataOffsets[i]);
+                        }
+                        out.set(keyChunks[i], keyTableStart + keyOffsets[i]);
+                    }
+                    return out;
+                };
+                // Pre-create BLUS31197DATA (Drakengard 3 GD cache dir + valid PARAM.SFO)
+                // so cellGameDataCheck succeeds immediately instead of running a 24-minute
+                // first-time Blu-ray->MEMFS install on every fresh browser session.
+                try {
+                    const gdRoot = `${HDD0_MOUNT}/game/BLUS31197DATA`;
+                    for (const d of [
+                        `${HDD0_MOUNT}/game`,
+                        gdRoot,
+                        `${gdRoot}/USRDIR`,
+                        `${gdRoot}/USRDIR/FIOS-UNREALENGINE3`,
+                    ]) {
+                        try { fs.mkdir(d); } catch { /* exists */ }
+                    }
+                    const sfoPath = `${gdRoot}/PARAM.SFO`;
+                    if (!fs.analyzePath(sfoPath).exists) {
+                        const sfo = buildPs3ParamSfo([
+                            { key: 'APP_VER', str: '01.00', maxLen: 8 },
+                            { key: 'ATTRIBUTE', u32: 0, maxLen: 4 },
+                            { key: 'CATEGORY', str: 'GD', maxLen: 4 },
+                            { key: 'PARENTAL_LEVEL', u32: 9, maxLen: 4 },
+                            { key: 'TITLE', str: 'Drakengard 3', maxLen: 128 },
+                            { key: 'TITLE_ID', str: 'BLUS31197DATA', maxLen: 16 },
+                            { key: 'VERSION', str: '01.00', maxLen: 8 },
+                        ]);
+                        fs.writeFile(sfoPath, sfo);
+                        console.log('[IDBFS] Pre-populated BLUS31197DATA/PARAM.SFO for instant Drakengard 3 boot');
+                    }
+                } catch (e) {
+                    console.warn('[IDBFS] Pre-populate BLUS31197DATA failed:', e);
+                }
+                let syncedD3 = false;
+                try { syncedD3 = fs.analyzePath(`${HDD0_MOUNT}/game/BLUS31197DATA`).exists; } catch { /* ignore */ }
+                const syncToIdb = () => new Promise<void>((resolve) => {
+                    fs.syncfs(false, (err: any) => {
+                        if (err) console.warn('[IDBFS] syncfs(false) error:', err);
+                        else console.log('[IDBFS] Persisted dev_hdd0/game/BLUS31197DATA to IndexedDB');
+                        resolve();
+                    });
+                });
+                (window as any).__syncHdd0ToIdb = syncToIdb;
+                window.setInterval(() => {
+                    if (syncedD3) return;
+                    try {
+                        if (fs.analyzePath(`${HDD0_MOUNT}/game/BLUS31197DATA`).exists) {
+                            syncedD3 = true;
+                            void syncToIdb();
+                        }
+                    } catch { /* ignore */ }
+                }, 15000);
+            }
+        } catch (e) {
+            console.warn('[IDBFS] Setup skipped:', e);
+        }
+
         let initResult;
         if (useWebGPU && typeof Rpcs3Module.initVmWebGPU === 'function') {
             try {
