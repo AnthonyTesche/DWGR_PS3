@@ -24,6 +24,15 @@
 
 LOG_CHANNEL(cellGame);
 
+// Browser boot probe for the synchronous game-data HLE path.
+std::atomic<u32> g_wasm_game_data_stage{0};
+std::atomic<u32> g_wasm_game_data_type{0};
+std::atomic<u32> g_wasm_game_data_result{0};
+std::atomic<u32> g_wasm_game_data_calls{0};
+std::atomic<u32> g_wasm_lv2_sleep_stage{0};
+std::atomic<u32> g_wasm_lv2_sleep_timeout{0};
+std::atomic<u32> g_wasm_lv2_sleep_thread{0};
+
 vm::gvar<CellHddGameStatGet> g_stat_get;
 vm::gvar<CellHddGameStatSet> g_stat_set;
 vm::gvar<CellHddGameSystemFileParam> g_file_param;
@@ -391,16 +400,42 @@ extern void lv2_sleep(u64 timeout, ppu_thread* ppu = nullptr)
 		return;
 	}
 
+#ifdef __EMSCRIPTEN__
+	g_wasm_lv2_sleep_timeout.store(static_cast<u32>(timeout), std::memory_order_relaxed);
+	g_wasm_lv2_sleep_thread.store(ppu->id, std::memory_order_relaxed);
+	g_wasm_lv2_sleep_stage.store(1, std::memory_order_relaxed);
+#endif
+
 	const bool had_wait = ppu->state.test_and_set(cpu_flag::wait);
 
 	lv2_obj::sleep(*ppu);
+#ifdef __EMSCRIPTEN__
+	g_wasm_lv2_sleep_stage.store(2, std::memory_order_relaxed);
+#endif
 	lv2_obj::wait_timeout(timeout);
+#ifdef __EMSCRIPTEN__
+	g_wasm_lv2_sleep_stage.store(3, std::memory_order_relaxed);
+#endif
 	ppu->check_state();
+#ifdef __EMSCRIPTEN__
+	g_wasm_lv2_sleep_stage.store(4, std::memory_order_relaxed);
+#endif
 
 	if (had_wait)
 	{
 		ppu->state += cpu_flag::wait;
 	}
+}
+
+static u64 cell_game_host_delay(u64 timeout)
+{
+#ifdef __EMSCRIPTEN__
+	// These HLE calls model slow console storage with artificial delays. Keep a
+	// brief yield in the browser build without making startup wait minutes.
+	return std::min<u64>(timeout, 1'000);
+#else
+	return timeout;
+#endif
 }
 
 error_code cellHddGameCheck(ppu_thread& ppu, u32 version, vm::cptr<char> dirName, u32 errDialog, vm::ptr<CellHddGameStatCallback> funcStat, u32 container)
@@ -863,10 +898,16 @@ error_code cellGamePatchCheck(vm::ptr<CellGameContentSize> size, vm::ptr<void> r
 
 error_code cellGameDataCheck(u32 type, vm::cptr<char> dirName, vm::ptr<CellGameContentSize> size)
 {
+	g_wasm_game_data_calls.fetch_add(1, std::memory_order_relaxed);
+	g_wasm_game_data_type.store(type, std::memory_order_relaxed);
+	g_wasm_game_data_stage.store(1, std::memory_order_relaxed);
+	g_wasm_game_data_result.store(0, std::memory_order_relaxed);
 	cellGame.warning("cellGameDataCheck(type=%d, dirName=%s, size=*0x%x)", type, dirName, size);
 
 	if ((type - 1) >= 3 || (type != CELL_GAME_GAMETYPE_DISC && !dirName))
 	{
+		g_wasm_game_data_stage.store(2, std::memory_order_relaxed);
+		g_wasm_game_data_result.store(CELL_GAME_ERROR_PARAM, std::memory_order_relaxed);
 		return {CELL_GAME_ERROR_PARAM, type};
 	}
 
@@ -884,18 +925,25 @@ error_code cellGameDataCheck(u32 type, vm::cptr<char> dirName, vm::ptr<CellGameC
 	auto& perm = g_fxo->get<content_permission>();
 
 	auto init = acquire_lock(perm.init);
+	g_wasm_game_data_stage.store(3, std::memory_order_relaxed);
 
 	if (!init)
 	{
+		g_wasm_game_data_stage.store(4, std::memory_order_relaxed);
 		lv2_sleep(300);
+		g_wasm_game_data_result.store(CELL_GAME_ERROR_BUSY, std::memory_order_relaxed);
+		g_wasm_game_data_stage.store(8, std::memory_order_relaxed);
 		return CELL_GAME_ERROR_BUSY;
 	}
 
 	// This function is incredibly slow, slower for DISC type and even if the game/disc data does not exist
 	// Null size does not change it
-	lv2_sleep(type == CELL_GAME_GAMETYPE_DISC ? 300000 : 120000);
+	g_wasm_game_data_stage.store(4, std::memory_order_relaxed);
+	lv2_sleep(cell_game_host_delay(type == CELL_GAME_GAMETYPE_DISC ? 300000 : 120000));
+	g_wasm_game_data_stage.store(5, std::memory_order_relaxed);
 
 	auto [sfo, psf_error] = psf::load(vfs::get(dir + "/PARAM.SFO"));
+	g_wasm_game_data_stage.store(6, std::memory_order_relaxed);
 
 	if (const std::string_view cat = psf::get_string(sfo, "CATEGORY"); [&]()
 	{
@@ -932,11 +980,15 @@ error_code cellGameDataCheck(u32 type, vm::cptr<char> dirName, vm::ptr<CellGameC
 	if (sfo.empty())
 	{
 		cellGame.warning("cellGameDataCheck(): directory '%s' not found", dir);
+		g_wasm_game_data_result.store(CELL_GAME_RET_NONE, std::memory_order_relaxed);
+		g_wasm_game_data_stage.store(8, std::memory_order_relaxed);
 		return not_an_error(CELL_GAME_RET_NONE);
 	}
 
 	perm.exists = true;
 	perm.sfo = std::move(sfo);
+	g_wasm_game_data_result.store(CELL_OK, std::memory_order_relaxed);
+	g_wasm_game_data_stage.store(8, std::memory_order_relaxed);
 	return CELL_OK;
 }
 
@@ -1035,7 +1087,8 @@ error_code cellGameContentPermit(ppu_thread& ppu, vm::ptr<char[CELL_GAME_PATH_MA
 	}
 
 	// This function is very slow by nature
-	lv2_sleep(utils::sub_saturate<u64>(!perm.temp.empty() || perm.can_create ? 200000 : 2000, get_guest_system_time() - start_sleep), &ppu);
+	const u64 delay = cell_game_host_delay(utils::sub_saturate<u64>(!perm.temp.empty() || perm.can_create ? 200000 : 2000, get_guest_system_time() - start_sleep));
+	lv2_sleep(delay, &ppu);
 
 	// Cleanup
 	perm.reset();

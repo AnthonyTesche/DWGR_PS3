@@ -1330,6 +1330,15 @@ thread_local DECLARE(lv2_obj::g_to_awake);
 
 // Scheduler queue for timeouts (wait until -> thread)
 static std::deque<std::pair<u64, class cpu_thread*>> g_waiting;
+#ifdef __EMSCRIPTEN__
+std::atomic<u32> g_wasm_lv2_timeout_queued{0};
+std::atomic<u32> g_wasm_lv2_timeout_fired{0};
+std::atomic<u32> g_wasm_lv2_timeout_thread{0};
+std::atomic<u32> g_wasm_lv2_wait_stage{0};
+std::atomic<u32> g_wasm_lv2_wait_requested{0};
+std::atomic<u32> g_wasm_lv2_wait_passed{0};
+std::atomic<u32> g_wasm_lv2_wait_attempts{0};
+#endif
 
 // Threads which must call lv2_obj::sleep before the scheduler starts
 static std::deque<class cpu_thread*> g_to_sleep;
@@ -1601,6 +1610,13 @@ bool lv2_obj::sleep_unlocked(cpu_thread& thread, u64 timeout, u64 current_time)
 			if (it == end || it->first > wait_until)
 			{
 				g_waiting.emplace(it, wait_until, &thread);
+#ifdef __EMSCRIPTEN__
+				if (thread.get_class() == thread_class::ppu)
+				{
+					g_wasm_lv2_timeout_queued.fetch_add(1, std::memory_order_relaxed);
+					g_wasm_lv2_timeout_thread.store(thread.id, std::memory_order_relaxed);
+				}
+#endif
 				break;
 			}
 		}
@@ -1916,6 +1932,10 @@ void lv2_obj::schedule_all(u64 current_time)
 		{
 			const auto target = pair->second;
 			g_waiting.pop_front();
+#ifdef __EMSCRIPTEN__
+			if (target->get_class() == thread_class::ppu)
+				g_wasm_lv2_timeout_fired.fetch_add(1, std::memory_order_relaxed);
+#endif
 
 			if (target != cpu_thread::get_current())
 			{
@@ -2124,6 +2144,17 @@ waitpkg_func static void __tpause(u32 cycles, u32 cstate)
 
 bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep)
 {
+#ifdef __EMSCRIPTEN__
+	const ppu_thread* wasm_wait_ppu = cpu_thread::get_current<ppu_thread>();
+	const bool wasm_wait_track = wasm_wait_ppu && wasm_wait_ppu->id == 0x1000000;
+	if (wasm_wait_track)
+	{
+		g_wasm_lv2_wait_requested.store(static_cast<u32>(std::min<u64>(usec, umax)), std::memory_order_relaxed);
+		g_wasm_lv2_wait_passed.store(0, std::memory_order_relaxed);
+		g_wasm_lv2_wait_attempts.store(0, std::memory_order_relaxed);
+		g_wasm_lv2_wait_stage.store(1, std::memory_order_relaxed);
+	}
+#endif
 	static_assert(u64{umax} / max_timeout >= 100, "max timeout is not valid for scaling");
 
 	const u64 start_time = get_system_time();
@@ -2205,7 +2236,20 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 
 		if (g_cfg.core.sleep_timers_accuracy < (is_usleep ? sleep_timers_accuracy_level::_usleep : sleep_timers_accuracy_level::_all_timers))
 		{
+#ifdef __EMSCRIPTEN__
+			if (wasm_wait_track)
+			{
+				g_wasm_lv2_wait_stage.store(2, std::memory_order_relaxed);
+				g_wasm_lv2_wait_attempts.fetch_add(1, std::memory_order_relaxed);
+			}
+#endif
 			wait_for(remaining);
+#ifdef __EMSCRIPTEN__
+			if (wasm_wait_track)
+			{
+				g_wasm_lv2_wait_stage.store(3, std::memory_order_relaxed);
+			}
+#endif
 		}
 		else
 		{
@@ -2214,6 +2258,12 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 #ifdef __linux__
 				// With timerslack set low, Linux is precise for all values above
 				wait_for(remaining);
+#ifdef __EMSCRIPTEN__
+				if (wasm_wait_track)
+				{
+					g_wasm_lv2_wait_stage.store(3, std::memory_order_relaxed);
+				}
+#endif
 #else
 				// Wait on multiple of min quantum for large durations to avoid overloading low thread cpus
 				wait_for(remaining - (remaining % host_min_quantum));
@@ -2243,7 +2293,19 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 		}
 
 		passed = get_system_time() - start_time;
+#ifdef __EMSCRIPTEN__
+		if (wasm_wait_track)
+		{
+			g_wasm_lv2_wait_passed.store(static_cast<u32>(std::min<u64>(passed, umax)), std::memory_order_relaxed);
+		}
+#endif
 	}
+#ifdef __EMSCRIPTEN__
+	if (wasm_wait_track)
+	{
+		g_wasm_lv2_wait_stage.store(4, std::memory_order_relaxed);
+	}
+#endif
 
 	return true;
 }

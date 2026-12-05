@@ -67,6 +67,20 @@ extern std::atomic<std::uint32_t> g_wasm_rsx_context_result;
 extern std::atomic<std::uint32_t> g_wasm_rsx_context_addr;
 extern std::atomic<std::uint32_t> g_wasm_rsx_context_thread;
 extern std::atomic<std::uint32_t> g_wasm_rsx_context_calls;
+extern std::atomic<std::uint32_t> g_wasm_game_data_stage;
+extern std::atomic<std::uint32_t> g_wasm_game_data_type;
+extern std::atomic<std::uint32_t> g_wasm_game_data_result;
+extern std::atomic<std::uint32_t> g_wasm_game_data_calls;
+extern std::atomic<std::uint32_t> g_wasm_lv2_timeout_queued;
+extern std::atomic<std::uint32_t> g_wasm_lv2_timeout_fired;
+extern std::atomic<std::uint32_t> g_wasm_lv2_timeout_thread;
+extern std::atomic<std::uint32_t> g_wasm_lv2_sleep_stage;
+extern std::atomic<std::uint32_t> g_wasm_lv2_sleep_timeout;
+extern std::atomic<std::uint32_t> g_wasm_lv2_sleep_thread;
+extern std::atomic<std::uint32_t> g_wasm_lv2_wait_stage;
+extern std::atomic<std::uint32_t> g_wasm_lv2_wait_requested;
+extern std::atomic<std::uint32_t> g_wasm_lv2_wait_passed;
+extern std::atomic<std::uint32_t> g_wasm_lv2_wait_attempts;
 extern std::atomic<std::uint32_t> g_boot_main_worker_stage;
 extern std::atomic<std::uint32_t> g_boot_ppu_thread_pc[16];
 extern std::atomic<std::uint32_t> g_boot_ppu_thread_created[16];
@@ -470,7 +484,7 @@ namespace
 		const bool r3_readable = r3 < 0xfffffffdu && vm::check_addr(r3, vm::page_readable) && vm::check_addr(r3 + 2, vm::page_readable);
 		const u16 r3_first = r3_readable ? reinterpret_cast<be_t<u16>*>(vm::base(r3))->value() : 0;
 		const u16 r3_wait = r3_readable ? reinterpret_cast<be_t<u16>*>(vm::base(r3 + 2))->value() : 0;
-	std::size_t used = std::snprintf(state, sizeof(state), "samples=%u scan=%u@%08x br=%u:%08x>%08x heap0=%08x first=%x:%x/%x/%x@%x stackFree=%u ma=%u/%x/%x/%x/%x@%u vmwalk=%u@%x vmst=%u/%llx/%llx gcm=%u/%x/t%x/c%u rsxctx=%u/%x/%x/t%x/c%u firstDispatch=%x:%u tid=%x pc=%x last=%x op=%x vmBase=%08x CIA=0x%x opcode=0x%08x LR=0x%x r3=0x%x r3mem=%04x/%04x r4=0x%x r5=0x%x r11=0x%x r31=0x%x mem=%08x/%08x/%08x [",
+	std::size_t used = std::snprintf(state, sizeof(state), "samples=%u scan=%u@%08x br=%u:%08x>%08x heap0=%08x first=%x:%x/%x/%x@%x stackFree=%u ma=%u/%x/%x/%x/%x@%u vmwalk=%u@%x vmst=%u/%llx/%llx gcm=%u/%x/t%x/c%u rsxctx=%u/%x/%x/t%x/c%u gd=%u/%u/%x/c%u lv2to=%u/%u/t%x slp=%u/%u/t%x wt=%u/%u/%u/a%u firstDispatch=%x:%u tid=%x pc=%x last=%x op=%x vmBase=%08x CIA=0x%x opcode=0x%08x LR=0x%x r3=0x%x r3mem=%04x/%04x r4=0x%x r5=0x%x r11=0x%x r31=0x%x mem=%08x/%08x/%08x [",
 			g_boot_main_ppu_samples.load(std::memory_order_relaxed),
 			g_boot_main_scan_count.load(std::memory_order_relaxed),
 			g_boot_main_scan_r3.load(std::memory_order_relaxed),
@@ -487,8 +501,12 @@ namespace
 			g_wasm_gcm_init_stage.load(std::memory_order_relaxed), g_wasm_gcm_init_result.load(std::memory_order_relaxed),
 			g_wasm_gcm_init_thread.load(std::memory_order_relaxed), g_wasm_gcm_init_calls.load(std::memory_order_relaxed),
 			g_wasm_rsx_context_stage.load(std::memory_order_relaxed), g_wasm_rsx_context_result.load(std::memory_order_relaxed), g_wasm_rsx_context_addr.load(std::memory_order_relaxed), g_wasm_rsx_context_thread.load(std::memory_order_relaxed), g_wasm_rsx_context_calls.load(std::memory_order_relaxed),
+			g_wasm_game_data_stage.load(std::memory_order_relaxed), g_wasm_game_data_type.load(std::memory_order_relaxed), g_wasm_game_data_result.load(std::memory_order_relaxed), g_wasm_game_data_calls.load(std::memory_order_relaxed),
+			g_wasm_lv2_timeout_queued.load(std::memory_order_relaxed), g_wasm_lv2_timeout_fired.load(std::memory_order_relaxed), g_wasm_lv2_timeout_thread.load(std::memory_order_relaxed),
+			g_wasm_lv2_sleep_stage.load(std::memory_order_relaxed), g_wasm_lv2_sleep_timeout.load(std::memory_order_relaxed), g_wasm_lv2_sleep_thread.load(std::memory_order_relaxed),
+			g_wasm_lv2_wait_stage.load(std::memory_order_relaxed), g_wasm_lv2_wait_requested.load(std::memory_order_relaxed), g_wasm_lv2_wait_passed.load(std::memory_order_relaxed), g_wasm_lv2_wait_attempts.load(std::memory_order_relaxed),
 #else
-			0u, 0u, 0u, 0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+			0u, 0u, 0u, 0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
 #endif
 			g_boot_heap0_dispatch_cia.load(std::memory_order_relaxed), g_boot_heap0_dispatch_number.load(std::memory_order_relaxed), g_boot_heap0_dispatch_tid.load(std::memory_order_relaxed), g_boot_heap0_dispatch_ppc.load(std::memory_order_relaxed), g_boot_heap0_dispatch_prev.load(std::memory_order_relaxed), g_boot_heap0_dispatch_block.load(std::memory_order_relaxed), static_cast<u32>(reinterpret_cast<std::uintptr_t>(vm::g_base_addr)),
 			cia,
