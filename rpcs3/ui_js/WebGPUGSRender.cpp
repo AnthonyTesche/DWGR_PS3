@@ -103,12 +103,44 @@ namespace
 		return static_cast<u8>(std::clamp(v, 0.f, 1.f) * 255.f + 0.5f);
 	}
 
+	// Non-throwing, bounds-checked RSX address resolver for WASM (-fno-exceptions).
+	// rsx::get_address() calls fmt::throw_exception() (which lowers to `unreachable`
+	// and kills the RSX worker thread) if a stale/unused attribute, texture, or shader
+	// register holds an unmapped offset.
+	u32 safe_rsx_addr(u32 offset, u32 location, u32 min_bytes = 4u)
+	{
+		const auto* render = rsx::get_current_renderer();
+		if (!render) return 0u;
+		u32 ea = 0u;
+		switch (location)
+		{
+		case CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER:
+		case CELL_GCM_LOCATION_LOCAL:
+			if (offset < render->local_mem_size && render->local_mem_size - offset >= min_bytes)
+				ea = rsx::constants::local_mem_base + offset;
+			break;
+		case CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER:
+		case CELL_GCM_LOCATION_MAIN:
+		{
+			const u32 mapped = (offset < render->main_mem_size) ? render->iomap_table.get_addr(offset) : u32{umax};
+			if (mapped != u32{umax} && render->main_mem_size - offset >= min_bytes)
+				ea = mapped;
+			break;
+		}
+		default:
+			break;
+		}
+		if (!ea || !vm::check_addr(ea, vm::page_readable, min_bytes))
+			return 0u;
+		return ea;
+	}
+
 	u32 get_active_color_surface_addr()
 	{
 		const auto target = rsx::method_registers.surface_color_target();
 		if (target == rsx::surface_target::none) return 0u;
 		const u32 idx = (target == rsx::surface_target::surface_b) ? 1u : 0u;
-		return rsx::get_address(rsx::method_registers.surface_offset(idx), rsx::method_registers.surface_dma(idx));
+		return safe_rsx_addr(rsx::method_registers.surface_offset(idx), rsx::method_registers.surface_dma(idx), 4u);
 	}
 
 	void read_vertex_attr(const u8* ptr, rsx::vertex_base_type type, u8 count, float out[4],
@@ -256,7 +288,7 @@ namespace
 	// Also returns the RSX address via `out_rsx_addr` so GSH_WebGPUJs can bind live RTTs.
 	uint64_t capture_bound_texture_unit(u32 unit, WgpuFrameCommands& frame,
 	                                    std::unordered_set<uint64_t>& sent_keys,
-	                                    u32& out_rsx_addr, bool& out_enabled)
+	                                    u32& out_rsx_addr, bool& out_enabled, u32& out_skip_fmt)
 	{
 		out_rsx_addr = 0;
 		out_enabled = false;
@@ -265,16 +297,19 @@ namespace
 		if (!tex.enabled()) return 0;
 		out_enabled = true;
 
-		const u32 tw = tex.width();
-		const u32 th = tex.height();
-		if (!tw || !th || tw > 4096u || th > 4096u || !tex.offset()) return 0;
+		const u32 fmt_reg = rsx::method_registers.registers[NV4097_SET_TEXTURE_FORMAT + (unit * 8u)];
+		const u32 dim_raw = std::clamp((fmt_reg >> 4u) & 0xFu, 1u, 3u);
+		const u32 rect_reg = rsx::method_registers.registers[NV4097_SET_TEXTURE_IMAGE_RECT + (unit * 8u)];
+		const u32 tw = (rect_reg >> 16u) & 0xFFFFu;
+		const u32 th = (dim_raw == 1u) ? 1u : (rect_reg & 0xFFFFu);
+		if (!tw || !th || tw > 4096u || th > 4096u || !tex.offset()) { out_skip_fmt = 0x200u; return 0; }
 
-		const u32 taddr = rsx::get_address(tex.offset(), tex.location());
-		if (!taddr) return 0;
+		const u32 taddr = safe_rsx_addr(tex.offset(), tex.location(), 16u);
+		if (!taddr) { out_skip_fmt = 0x300u; return 0; }
 		out_rsx_addr = taddr;
 
 		const u8* const tbase = static_cast<const u8*>(vm::base(taddr));
-		if (!tbase) return 0;
+		if (!tbase) { out_skip_fmt = 0x400u; return 0; }
 
 		const u32 tfmt = tex.format();
 		const u32 tbf  = tfmt & ~0x60u;
@@ -293,7 +328,7 @@ namespace
 			tbf == 0x8Bu || // G8B8
 			tbf == 0x9Fu || // X16
 			tbf == 0x9Au;   // W16_Z16_Y16_X16_FLOAT
-		if (!supported_fmt || (!tlin && !is_pow2 && !is_dxt)) return 0;
+		if (!supported_fmt || (!tlin && !is_pow2 && !is_dxt)) { out_skip_fmt = (0x500u | tfmt); return 0; }
 
 		// Fast content fingerprint (addr + dims + fmt + sampled words)
 		uint64_t key = (static_cast<uint64_t>(taddr) << 32) ^ (static_cast<uint64_t>(tw) << 16) ^
@@ -318,6 +353,8 @@ namespace
 			const u32 bx_count = std::max(1u, (tw + 3u) >> 2);
 			const u32 by_count = std::max(1u, (th + 3u) >> 2);
 			const u32 tpitch = raw_pitch ? raw_pitch : bx_count * blk_bytes;
+			const u64 max_need = (by_count > 0 ? static_cast<u64>(by_count - 1u) * tpitch : 0ull) + static_cast<u64>(bx_count) * blk_bytes;
+			if (max_need > 0x10000000ull || !vm::check_addr(taddr, vm::page_readable, static_cast<u32>(max_need))) return 0;
 			for (u32 by = 0; by < by_count; ++by)
 			{
 				for (u32 bx = 0; bx < bx_count; ++bx)
@@ -374,6 +411,10 @@ namespace
 			else if (tbf == 0x81u) bpp = 1u;
 			else if (tbf == 0x9Au) bpp = 8u;
 			const u32 tpitch = raw_pitch ? raw_pitch : tw * bpp;
+			const u64 max_need = tlin
+				? ((th > 0 ? static_cast<u64>(th - 1u) * tpitch : 0ull) + static_cast<u64>(tw) * bpp)
+				: (static_cast<u64>(tw) * th * bpp);
+			if (max_need > 0x10000000ull || !vm::check_addr(taddr, vm::page_readable, static_cast<u32>(max_need))) return 0;
 			for (u32 y = 0; y < th; ++y)
 			{
 				u8* dst_row = td.rgba.data() + static_cast<size_t>(y) * tw * 4u;
@@ -450,7 +491,7 @@ namespace
 	{
 		out_shader_control = rsx::method_registers.shader_control();
 		const auto [prog_off, prog_loc] = rsx::method_registers.shader_program_address();
-		const u32 fp_addr = rsx::get_address(prog_off, prog_loc);
+		const u32 fp_addr = safe_rsx_addr(prog_off, prog_loc, 16u);
 		if (!fp_addr) return 0;
 		const u32* fp_ptr = static_cast<const u32*>(vm::base(fp_addr));
 		if (!fp_ptr) return 0;
@@ -464,6 +505,7 @@ namespace
 
 		while (ip < kMaxFpInsts)
 		{
+			if (!vm::check_addr(fp_addr + ip * 16u, vm::page_readable, 16u)) break;
 			const u32 raw0 = fp_ptr[ip * 4u + 0u];
 			const u32 raw1 = fp_ptr[ip * 4u + 1u];
 			const u32 raw2 = fp_ptr[ip * 4u + 2u];
@@ -498,7 +540,30 @@ namespace
 			}
 			else if (op != 0x00u && op != 0x3Du && op != 0x3Eu && op != 0x12u)
 			{
-				const bool has_const = ((w1 & 3u) == 2u) || ((w2 & 3u) == 2u) || ((w3 & 3u) == 2u);
+				// Only inspect source operands actually used by this opcode;
+				// unused w2/w3 fields may hold arbitrary bits (including 2).
+				u32 nsrc = 2u;
+				switch (op)
+				{
+				case 0x01u: case 0x10u: case 0x11u: case 0x13u: case 0x14u:
+				case 0x15u: case 0x16u: case 0x17u: case 0x18u: case 0x1Au:
+				case 0x1Bu: case 0x1Cu: case 0x1Du: case 0x1Eu: case 0x20u:
+				case 0x21u: case 0x22u: case 0x23u: case 0x24u: case 0x25u:
+				case 0x27u: case 0x28u: case 0x29u: case 0x2Au: case 0x2Cu:
+				case 0x2Du: case 0x39u:
+					nsrc = 1u;
+					break;
+				case 0x04u: case 0x19u: case 0x1Fu: case 0x2Eu:
+					nsrc = 3u;
+					break;
+				default:
+					nsrc = 2u;
+					break;
+				}
+				const bool has_const =
+					((w1 & 3u) == 2u) ||
+					(nsrc >= 2u && (w2 & 3u) == 2u) ||
+					(nsrc >= 3u && (w3 & 3u) == 2u);
 				if (has_const) inst_len = 2u;
 			}
 
@@ -541,22 +606,22 @@ namespace
 	WgpuBlendMode classify_blend_mode()
 	{
 		if (!rsx::method_registers.blend_enabled()) return WgpuBlendMode::Opaque;
-		const auto sf = rsx::method_registers.blend_func_sfactor_rgb();
-		const auto df = rsx::method_registers.blend_func_dfactor_rgb();
-		if (df == rsx::blend_factor::one) return WgpuBlendMode::Additive;
-		if (sf == rsx::blend_factor::one && df == rsx::blend_factor::one_minus_src_alpha) return WgpuBlendMode::PremulAlpha;
-		if (sf == rsx::blend_factor::dst_color && df == rsx::blend_factor::zero) return WgpuBlendMode::Modulate;
+		const u32 sf = rsx::method_registers.registers[NV4097_SET_BLEND_FUNC_SFACTOR] & 0xFFFFu;
+		const u32 df = rsx::method_registers.registers[NV4097_SET_BLEND_FUNC_DFACTOR] & 0xFFFFu;
+		if (df == CELL_GCM_ONE) return WgpuBlendMode::Additive;
+		if (sf == CELL_GCM_ONE && df == CELL_GCM_ONE_MINUS_SRC_ALPHA) return WgpuBlendMode::PremulAlpha;
+		if (sf == CELL_GCM_DST_COLOR && df == CELL_GCM_ZERO) return WgpuBlendMode::Modulate;
 		return WgpuBlendMode::Alpha;
 	}
 
 	WgpuCullMode classify_cull_mode()
 	{
 		if (!rsx::method_registers.cull_face_enabled()) return WgpuCullMode::None;
-		const auto cf = rsx::method_registers.cull_face_mode();
-		const bool ccw = (rsx::method_registers.front_face_mode() == rsx::front_face::ccw);
+		const u32 cf = rsx::method_registers.registers[NV4097_SET_CULL_FACE];
+		const bool ccw = (rsx::method_registers.registers[NV4097_SET_FRONT_FACE] == CELL_GCM_CCW);
 		// WebGPU default frontFace is CCW. If RSX frontFace is CW, front and back swap.
-		if (cf == rsx::cull_face::back)  return ccw ? WgpuCullMode::Back  : WgpuCullMode::Front;
-		if (cf == rsx::cull_face::front) return ccw ? WgpuCullMode::Front : WgpuCullMode::Back;
+		if (cf == CELL_GCM_BACK)  return ccw ? WgpuCullMode::Back  : WgpuCullMode::Front;
+		if (cf == CELL_GCM_FRONT) return ccw ? WgpuCullMode::Front : WgpuCullMode::Back;
 		return WgpuCullMode::None;
 	}
 
@@ -604,13 +669,22 @@ namespace
 		cmd.vertex_count = vcount;
 
 		cmd.tex_enabled_mask = 0;
+		cmd.tex_all_enabled_mask = 0;
+		cmd.tex_skip_fmt = 0;
+		for (u32 u = 0; u < 16u && u < rsx::method_registers.fragment_textures.size(); ++u)
+		{
+			if (rsx::method_registers.fragment_textures[u].enabled())
+				cmd.tex_all_enabled_mask |= (1u << u);
+		}
 		for (u32 u = 0; u < kWgpuMaxFragTextures; ++u)
 		{
 			u32 taddr = 0;
 			bool en = false;
-			cmd.tex_key[u] = capture_bound_texture_unit(u, frame, sent_tex_keys, taddr, en);
+			u32 skip = 0;
+			cmd.tex_key[u] = capture_bound_texture_unit(u, frame, sent_tex_keys, taddr, en, skip);
 			cmd.tex_rsx_addr[u] = taddr;
 			if (en) cmd.tex_enabled_mask |= (1u << u);
+			if (skip && !cmd.tex_skip_fmt) cmd.tex_skip_fmt = skip;
 		}
 
 		u32 fp_ctrl = 0;
@@ -626,9 +700,9 @@ namespace
 		cmd.cull_mode = classify_cull_mode();
 		cmd.depth_test = rsx::method_registers.depth_test_enabled();
 		cmd.depth_write = rsx::method_registers.depth_write_enabled();
-		cmd.depth_func = static_cast<u8>(static_cast<u32>(rsx::method_registers.depth_func()) & 7u);
+		cmd.depth_func = static_cast<u8>(rsx::method_registers.registers[NV4097_SET_DEPTH_FUNC] & 7u);
 		cmd.alpha_test = rsx::method_registers.alpha_test_enabled();
-		cmd.alpha_func = static_cast<u8>(static_cast<u32>(rsx::method_registers.alpha_func()) & 7u);
+		cmd.alpha_func = static_cast<u8>(rsx::method_registers.registers[NV4097_SET_ALPHA_FUNC] & 7u);
 		cmd.alpha_ref = rsx::method_registers.alpha_ref();
 	}
 } // namespace
@@ -665,7 +739,7 @@ void WebGPUGSRender::end()
 
 	// Skip draws where both front and back faces are culled.
 	const bool cull_all = rsx::method_registers.cull_face_enabled() &&
-	                      rsx::method_registers.cull_face_mode() == rsx::cull_face::front_and_back;
+	                      rsx::method_registers.registers[NV4097_SET_CULL_FACE] == CELL_GCM_FRONT_AND_BACK;
 
 	constexpr size_t kMaxFrameVerts = 120000;
 
@@ -701,12 +775,12 @@ void WebGPUGSRender::end()
 			if (frame.surf_w == 0) { frame.surf_w = sw; frame.surf_h = sh; }
 
 			const u32 vbase = rsx::method_registers.vertex_data_base_offset();
-			const auto resolve_va = [&](u32 rawoff) -> const u8* {
-				const u32 a = rsx::get_address(rsx::get_vertex_offset_from_base(vbase, rawoff & 0x7FFFFFFFu), rawoff >> 31);
-				return a ? static_cast<const u8*>(vm::base(a)) : nullptr;
+			const auto resolve_va_addr = [&](u32 rawoff) -> u32 {
+				return safe_rsx_addr(rsx::get_vertex_offset_from_base(vbase, rawoff & 0x7FFFFFFFu), rawoff >> 31, 4u);
 			};
 
 			// Resolve all 16 vertex attribute streams + constant register attributes.
+			u32 va_addrs[16]{};
 			const u8* va_ptrs[16]{};
 			rsx_vp_cpu::Vec4 reg_defaults[16]{};
 			bool any_va = false;
@@ -715,7 +789,8 @@ void WebGPUGSRender::end()
 				const auto& ai = rsx::method_registers.vertex_arrays_info[i];
 				if (ai.size() > 0)
 				{
-					va_ptrs[i] = resolve_va(ai.offset());
+					va_addrs[i] = resolve_va_addr(ai.offset());
+					va_ptrs[i] = va_addrs[i] ? static_cast<const u8*>(vm::base(va_addrs[i])) : nullptr;
 					if (va_ptrs[i]) any_va = true;
 				}
 				read_register_vertex_attr(rsx::method_registers.register_vertex_info[i], reg_defaults[i].v);
@@ -754,7 +829,7 @@ void WebGPUGSRender::end()
 				const u32 base_index = rsx::method_registers.vertex_data_base_index();
 				const bool is_indexed = (dc.command == rsx::draw_command::indexed);
 				const bool idx_u16 = (rsx::method_registers.index_type() == rsx::index_array_type::u16);
-				const u32 idx_addr = is_indexed ? rsx::get_address(rsx::method_registers.index_array_address(), rsx::method_registers.index_array_location()) : 0u;
+				const u32 idx_addr = is_indexed ? safe_rsx_addr(rsx::method_registers.index_array_address(), rsx::method_registers.index_array_location(), 4u) : 0u;
 				const u8* const ibase = idx_addr ? static_cast<const u8*>(vm::base(idx_addr)) : nullptr;
 				const bool restart_en = is_indexed && rsx::method_registers.restart_index_enabled();
 				const u32 restart_idx = rsx::method_registers.restart_index();
@@ -782,7 +857,10 @@ void WebGPUGSRender::end()
 								const u32 freq = ai.frequency();
 								const u32 eff_idx = (freq > 1u) ? (vidx / freq) : vidx;
 								const u64 byte_off = static_cast<u64>(eff_idx) * ai.stride();
-								read_vertex_attr(va_ptrs[i] + byte_off, ai.type(), ai.size(), inputs[i].v, 0.f, 0.f, 0.f, 1.f);
+								if (byte_off < 0x10000000ull && vm::check_addr(va_addrs[i] + static_cast<u32>(byte_off), vm::page_readable, 16u))
+									read_vertex_attr(va_ptrs[i] + byte_off, ai.type(), ai.size(), inputs[i].v, 0.f, 0.f, 0.f, 1.f);
+								else
+									inputs[i] = reg_defaults[i];
 							}
 							else
 							{
@@ -799,17 +877,23 @@ void WebGPUGSRender::end()
 						if (va_ptrs[0])
 						{
 							const auto& a0 = rsx::method_registers.vertex_arrays_info[0];
-							read_vertex_attr(va_ptrs[0] + static_cast<u64>(vidx) * a0.stride(), a0.type(), a0.size(), p, 0.f, 0.f, 0.f, 1.f);
+							const u64 bo0 = static_cast<u64>(vidx) * a0.stride();
+							if (bo0 < 0x10000000ull && vm::check_addr(va_addrs[0] + static_cast<u32>(bo0), vm::page_readable, 16u))
+								read_vertex_attr(va_ptrs[0] + bo0, a0.type(), a0.size(), p, 0.f, 0.f, 0.f, 1.f);
 						}
 						if (va_ptrs[3])
 						{
 							const auto& a3 = rsx::method_registers.vertex_arrays_info[3];
-							read_vertex_attr(va_ptrs[3] + static_cast<u64>(vidx) * a3.stride(), a3.type(), a3.size(), col, 1.f, 1.f, 1.f, 1.f);
+							const u64 bo3 = static_cast<u64>(vidx) * a3.stride();
+							if (bo3 < 0x10000000ull && vm::check_addr(va_addrs[3] + static_cast<u32>(bo3), vm::page_readable, 16u))
+								read_vertex_attr(va_ptrs[3] + bo3, a3.type(), a3.size(), col, 1.f, 1.f, 1.f, 1.f);
 						}
 						if (uv_slot >= 0 && va_ptrs[uv_slot])
 						{
 							const auto& au = rsx::method_registers.vertex_arrays_info[uv_slot];
-							read_vertex_attr(va_ptrs[uv_slot] + static_cast<u64>(vidx) * au.stride(), au.type(), au.size(), uv, 0.f, 0.f, 0.f, 1.f);
+							const u64 bou = static_cast<u64>(vidx) * au.stride();
+							if (bou < 0x10000000ull && vm::check_addr(va_addrs[uv_slot] + static_cast<u32>(bou), vm::page_readable, 16u))
+								read_vertex_attr(va_ptrs[uv_slot] + bou, au.type(), au.size(), uv, 0.f, 0.f, 0.f, 1.f);
 						}
 						if (mat_valid)
 						{
@@ -931,9 +1015,11 @@ void WebGPUGSRender::end()
 						{
 							if (!ibase) break;
 							const u32 elem = range.first + k;
+							const u64 ioff = static_cast<u64>(elem) * (idx_u16 ? 2u : 4u);
+							if (ioff >= 0x10000000ull || !vm::check_addr(idx_addr + static_cast<u32>(ioff), vm::page_readable, idx_u16 ? 2u : 4u)) break;
 							const u32 idx = idx_u16
-								? static_cast<u32>(read_be_u16(ibase + static_cast<u64>(elem) * 2u))
-								: read_be_u32(ibase + static_cast<u64>(elem) * 4u);
+								? static_cast<u32>(read_be_u16(ibase + ioff))
+								: read_be_u32(ibase + ioff);
 							if (restart_en && idx == restart_idx)
 							{
 								flush_seq();
@@ -1266,7 +1352,12 @@ void WebGPUGSRender::clear_surface(u32 arg)
 		cmd.clear_rgba[1] = static_cast<float>(g) / 255.0f;
 		cmd.clear_rgba[2] = static_cast<float>(b) / 255.0f;
 		cmd.clear_rgba[3] = static_cast<float>(a) / 255.0f;
-		cmd.clear_depth_val = 1.0f;
+		const u32 surf_fmt_raw = rsx::method_registers.registers[NV4097_SET_SURFACE_FORMAT];
+		const bool is_z24 = (((surf_fmt_raw >> 5u) & 7u) != 1u);
+		const u32 zclear_raw = rsx::method_registers.z_clear_value(is_z24);
+		cmd.clear_depth_val = is_z24
+			? std::clamp(static_cast<float>(zclear_raw) / 16777215.0f, 0.0f, 1.0f)
+			: std::clamp(static_cast<float>(zclear_raw & 0xFFFFu) / 65535.0f, 0.0f, 1.0f);
 		cmd.surface_addr = surf_addr;
 		cmd.surf_w = w;
 		cmd.surf_h = h;
@@ -1287,7 +1378,7 @@ void WebGPUGSRender::flip(const rsx::display_flip_info_t& info)
 		const u32 h         = db.height;
 		const u32 raw_pitch = db.pitch;
 		const u32 pitch = raw_pitch ? raw_pitch : w * 4;
-		const u32 addr  = rsx::get_address(off, CELL_GCM_LOCATION_LOCAL);
+		const u32 addr  = safe_rsx_addr(off, CELL_GCM_LOCATION_LOCAL, 4u);
 		const u64 host  = addr ? reinterpret_cast<uintptr_t>(vm::base(addr)) : 0;
 		g_webgpu_fb_pitch.store(pitch, std::memory_order_relaxed);
 		g_webgpu_fb_width.store(w, std::memory_order_relaxed);

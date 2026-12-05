@@ -8,7 +8,7 @@
 // and CGSH_WebGPUJs (browser main thread owning wgpu::Device).
 // Deliberately avoids RPCS3 headers so GSH_WebGPUJs stays lightweight.
 
-static constexpr uint32_t kWgpuMaxFragTextures = 4;
+static constexpr uint32_t kWgpuMaxFragTextures = 8;
 
 enum class WgpuBlendMode : uint8_t
 {
@@ -73,10 +73,12 @@ struct WgpuDrawCmd
 	uint32_t first_vertex = 0;
 	uint32_t vertex_count = 0;
 
-	// Up to 4 bound fragment textures
-	uint64_t tex_key[kWgpuMaxFragTextures] = {0, 0, 0, 0};
-	uint32_t tex_rsx_addr[kWgpuMaxFragTextures] = {0, 0, 0, 0};
+	// Up to 8 bound fragment textures
+	uint64_t tex_key[kWgpuMaxFragTextures] = {};
+	uint32_t tex_rsx_addr[kWgpuMaxFragTextures] = {};
 	uint32_t tex_enabled_mask = 0;
+	uint32_t tex_all_enabled_mask = 0;
+	uint32_t tex_skip_fmt = 0;
 
 	// Active RSX fragment program (0 => textured fallback t0 * col0)
 	uint64_t fp_hash = 0;

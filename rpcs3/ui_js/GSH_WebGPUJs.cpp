@@ -25,6 +25,7 @@ extern std::atomic<uint32_t> g_webgpu_tex_w;
 extern std::atomic<uint32_t> g_webgpu_tex_h;
 extern std::atomic<uint32_t> g_webgpu_tex_pitch;
 extern std::atomic<uint64_t> g_webgpu_tex_flip;
+extern "C" char g_webgpu_frame_diag[384] = "";
 
 namespace
 {
@@ -193,8 +194,12 @@ struct DrawUniforms {
 @group(0) @binding(2) var tex1 : texture_2d<f32>;
 @group(0) @binding(3) var tex2 : texture_2d<f32>;
 @group(0) @binding(4) var tex3 : texture_2d<f32>;
-@group(0) @binding(5) var<storage, read> prog : array<vec4<u32>>;
-@group(0) @binding(6) var<uniform> uni : DrawUniforms;
+@group(0) @binding(5) var tex4 : texture_2d<f32>;
+@group(0) @binding(6) var tex5 : texture_2d<f32>;
+@group(0) @binding(7) var tex6 : texture_2d<f32>;
+@group(0) @binding(8) var tex7 : texture_2d<f32>;
+@group(0) @binding(9) var<storage, read> prog : array<vec4<u32>>;
+@group(0) @binding(10) var<uniform> uni : DrawUniforms;
 
 fn swap16(w : u32) -> u32 {
   return ((w & 0x00FF00FFu) << 8u) | ((w & 0xFF00FF00u) >> 8u);
@@ -223,6 +228,10 @@ fn sample_unit(unit : u32, uv : vec2<f32>, lod : f32) -> vec4<f32> {
     case 1u: { return textureSampleLevel(tex1, samp, uv, lod); }
     case 2u: { return textureSampleLevel(tex2, samp, uv, lod); }
     case 3u: { return textureSampleLevel(tex3, samp, uv, lod); }
+    case 4u: { return textureSampleLevel(tex4, samp, uv, lod); }
+    case 5u: { return textureSampleLevel(tex5, samp, uv, lod); }
+    case 6u: { return textureSampleLevel(tex6, samp, uv, lod); }
+    case 7u: { return textureSampleLevel(tex7, samp, uv, lod); }
     default: { return vec4<f32>(1.0); }
   }
 }
@@ -274,12 +283,12 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
     let t = textureSampleLevel(tex0, samp, v.tc0.xy, 0.0);
     out_col = t * v.col0;
   } else {
-    var R32 : array<vec4<f32>, 32>;
+    var R32 : array<vec4<f32>, 48>;
     var R16 : array<vec4<f32>, 48>;
     var cc  : array<vec4<f32>, 2>;
     cc[0] = vec4<f32>(0.0);
     cc[1] = vec4<f32>(0.0);
-    for (var k = 0u; k < 16u; k = k + 1u) {
+    for (var k = 0u; k < 24u; k = k + 1u) {
       R32[k] = vec4<f32>(0.0);
       R16[k] = vec4<f32>(0.0);
     }
@@ -387,10 +396,21 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
         continue;
       }
 
-      // Decode inline constant once if any source uses RSX_FP_REGISTER_TYPE_CONSTANT (2)
+      // Determine how many source operands this opcode actually reads.
+      // Unused w2/w3 fields may hold arbitrary bits (including type==2), which must NOT advance ip by 2!
+      var nsrc : u32 = 2u;
+      switch op {
+        case 0x01u, 0x10u, 0x11u, 0x13u, 0x14u, 0x15u, 0x16u, 0x17u, 0x18u,
+             0x1Au, 0x1Bu, 0x1Cu, 0x1Du, 0x1Eu, 0x20u, 0x21u, 0x22u, 0x23u,
+             0x24u, 0x25u, 0x27u, 0x28u, 0x29u, 0x2Au, 0x2Cu, 0x2Du, 0x39u: { nsrc = 1u; }
+        case 0x04u, 0x19u, 0x1Fu, 0x2Eu: { nsrc = 3u; }
+        default: { nsrc = 2u; }
+      }
+
+      // Decode inline constant only if a USED source uses RSX_FP_REGISTER_TYPE_CONSTANT (2)
       let t0 = w1 & 3u;
-      let t1 = w2 & 3u;
-      let t2 = w3 & 3u;
+      let t1 = select(3u, w2 & 3u, nsrc >= 2u);
+      let t2 = select(3u, w3 & 3u, nsrc >= 3u);
       var inline_const = vec4<f32>(0.0);
       if (t0 == 2u || t1 == 2u || t2 == 2u) {
         inst_len = 2u;
@@ -429,7 +449,7 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
       var s0 = vec4<f32>(0.0);
       if (t0 == 0u) {
         let idx = (w1 >> 2u) & 0x3Fu;
-        s0 = select(R32[min(idx, 31u)], R16[min(idx, 47u)], ((w1 >> 8u) & 1u) != 0u);
+        s0 = select(R32[min(idx, 47u)], R16[min(idx, 47u)], ((w1 >> 8u) & 1u) != 0u);
       } else if (t0 == 1u) {
         s0 = in_val;
       } else if (t0 == 2u) {
@@ -443,7 +463,7 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
       var s1 = vec4<f32>(0.0);
       if (t1 == 0u) {
         let idx = (w2 >> 2u) & 0x3Fu;
-        s1 = select(R32[min(idx, 31u)], R16[min(idx, 47u)], ((w2 >> 8u) & 1u) != 0u);
+        s1 = select(R32[min(idx, 47u)], R16[min(idx, 47u)], ((w2 >> 8u) & 1u) != 0u);
       } else if (t1 == 1u) {
         s1 = in_val;
       } else if (t1 == 2u) {
@@ -457,7 +477,7 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
       var s2 = vec4<f32>(0.0);
       if (t2 == 0u) {
         let idx = (w3 >> 2u) & 0x3Fu;
-        s2 = select(R32[min(idx, 31u)], R16[min(idx, 47u)], ((w3 >> 8u) & 1u) != 0u);
+        s2 = select(R32[min(idx, 47u)], R16[min(idx, 47u)], ((w3 >> 8u) & 1u) != 0u);
       } else if (t2 == 1u) {
         s2 = in_val;
       } else if (t2 == 2u) {
@@ -526,6 +546,14 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
           let len2 = dot(s0.xyz, s0.xyz);
           res = vec4<f32>(s0.xyz * inverseSqrt(max(len2, 1e-12)), 1.0);
         }
+        case 0x13u: { res = vec4<f32>(bitcast<f32>(pack4x8snorm(s0))); }         // PK4
+        case 0x14u: { res = unpack4x8snorm(bitcast<u32>(s0.x)); }                // UP4
+        case 0x24u: { res = vec4<f32>(bitcast<f32>(pack2x16float(s0.xy))); }     // PK2
+        case 0x25u: { res = unpack2x16float(bitcast<u32>(s0.x)).xyxy; }          // UP2
+        case 0x27u, 0x2Cu: { res = vec4<f32>(bitcast<f32>(pack4x8unorm(s0))); }  // PKB / PKG
+        case 0x28u, 0x2Du: { res = unpack4x8unorm(bitcast<u32>(s0.x)); }         // UPB / UPG
+        case 0x29u: { res = vec4<f32>(bitcast<f32>(pack2x16snorm(s0.xy))); }     // PK16
+        case 0x2Au: { res = unpack2x16snorm(bitcast<u32>(s0.x)).xyxy; }          // UP16
         case 0x3Au: { res = s0 / vec4<f32>(select(s1.x, 1e-6, abs(s1.x) < 1e-6)); } // DIV
         case 0x3Bu: { res = s0 * inverseSqrt(max(abs(s1.x), 1e-12)); }              // DIVSQ
         default:    { res = s0; }
@@ -558,7 +586,7 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
           let di = min(dst_reg, 47u);
           R16[di] = select(R16[di], dst_val, wmask);
         } else {
-          let di = min(dst_reg, 31u);
+          let di = min(dst_reg, 47u);
           R32[di] = select(R32[di], dst_val, wmask);
         }
       }
@@ -569,8 +597,14 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
 
     if ((uni.flags & 2u) != 0u) {
       out_col = R16[0];
+      if (out_col.x == 0.0 && out_col.y == 0.0 && out_col.z == 0.0 && out_col.w == 0.0) {
+        out_col = R32[0];
+      }
     } else {
       out_col = R32[0];
+      if (out_col.x == 0.0 && out_col.y == 0.0 && out_col.z == 0.0 && out_col.w == 0.0) {
+        out_col = R16[0];
+      }
     }
   }
 
@@ -590,7 +624,7 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
 	smd.nextInChain = &wgsl;
 	m_rsxShaderMod = m_device.CreateShaderModule(&smd);
 
-	wgpu::BindGroupLayoutEntry bgle[7] = {};
+	wgpu::BindGroupLayoutEntry bgle[11] = {};
 	bgle[0].binding = 0; bgle[0].visibility = wgpu::ShaderStage::Fragment; bgle[0].sampler.type = wgpu::SamplerBindingType::Filtering;
 	for (uint32_t i = 0; i < kWgpuMaxFragTextures; ++i)
 	{
@@ -599,13 +633,13 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
 		bgle[1 + i].texture.sampleType = wgpu::TextureSampleType::Float;
 		bgle[1 + i].texture.viewDimension = wgpu::TextureViewDimension::e2D;
 	}
-	bgle[5].binding = 5; bgle[5].visibility = wgpu::ShaderStage::Fragment; bgle[5].buffer.type = wgpu::BufferBindingType::ReadOnlyStorage;
-	bgle[6].binding = 6; bgle[6].visibility = wgpu::ShaderStage::Fragment; bgle[6].buffer.type = wgpu::BufferBindingType::Uniform;
-	bgle[6].buffer.hasDynamicOffset = true;
-	bgle[6].buffer.minBindingSize = sizeof(DrawUniformsGPU);
+	bgle[9].binding = 9; bgle[9].visibility = wgpu::ShaderStage::Fragment; bgle[9].buffer.type = wgpu::BufferBindingType::ReadOnlyStorage;
+	bgle[10].binding = 10; bgle[10].visibility = wgpu::ShaderStage::Fragment; bgle[10].buffer.type = wgpu::BufferBindingType::Uniform;
+	bgle[10].buffer.hasDynamicOffset = true;
+	bgle[10].buffer.minBindingSize = sizeof(DrawUniformsGPU);
 
 	wgpu::BindGroupLayoutDescriptor bgld = {};
-	bgld.entryCount = 7;
+	bgld.entryCount = 11;
 	bgld.entries = bgle;
 	m_rsxBGL = m_device.CreateBindGroupLayout(&bgld);
 
@@ -801,7 +835,7 @@ bool CGSH_WebGPUJs::Render()
 		const uint64_t flipNow = g_webgpu_flip_count.load(std::memory_order_acquire);
 		const bool firstFrame  = (m_framesRendered == 0);
 		const bool flipped     = (flipNow != m_lastDrawnFlip);
-		const bool keepAlive   = (m_framesRendered % 30) == 0;
+		const bool keepAlive   = m_hasGpuFrame ? ((m_framesRendered % 2) == 0) : ((m_framesRendered % 30) == 0);
 		if (!firstFrame && !flipped && !keepAlive)
 		{
 			m_framesRendered++;
@@ -1030,8 +1064,8 @@ bool CGSH_WebGPUJs::Render()
 				wgpu::RenderPipeline pipe = GetOrCreateRsxPipeline(cmd);
 				if (!pipe) continue;
 
-				// Build BindGroup for this draw: sampler + 4 textures (RTT-aware!) + FP buffer + dynamic uniform.
-				wgpu::BindGroupEntry bge[7] = {};
+				// Build BindGroup for this draw: sampler + 8 textures (RTT-aware!) + FP buffer + dynamic uniform.
+				wgpu::BindGroupEntry bge[11] = {};
 				bge[0].binding = 0;
 				bge[0].sampler = m_rsxSampler;
 				for (uint32_t u = 0; u < kWgpuMaxFragTextures; ++u)
@@ -1067,18 +1101,18 @@ bool CGSH_WebGPUJs::Render()
 					auto fit = m_fpCache.find(cmd.fp_hash);
 					if (fit != m_fpCache.end() && fit->second.buf) fpBuf = fit->second.buf;
 				}
-				bge[5].binding = 5;
-				bge[5].buffer = fpBuf;
-				bge[5].size = wgpu::kWholeSize;
+				bge[9].binding = 9;
+				bge[9].buffer = fpBuf;
+				bge[9].size = wgpu::kWholeSize;
 
-				bge[6].binding = 6;
-				bge[6].buffer = m_drawUniBuf;
-				bge[6].offset = 0;
-				bge[6].size = sizeof(DrawUniformsGPU);
+				bge[10].binding = 10;
+				bge[10].buffer = m_drawUniBuf;
+				bge[10].offset = 0;
+				bge[10].size = sizeof(DrawUniformsGPU);
 
 				wgpu::BindGroupDescriptor bgd = {};
 				bgd.layout = m_rsxBGL;
-				bgd.entryCount = 7;
+				bgd.entryCount = 11;
 				bgd.entries = bge;
 				wgpu::BindGroup bg = m_device.CreateBindGroup(&bgd);
 				if (!bg) continue;
@@ -1118,6 +1152,55 @@ bool CGSH_WebGPUJs::Render()
 			{
 				m_presentSurface = m_lastDrawnSurface;
 			}
+
+			// Compact frame telemetry for diagnosing rendering pipeline.
+			uint32_t clrCnt = 0, fpOk = 0, fp16Cnt = 0, texOk = 0, rttBindCnt = 0;
+			const WgpuDrawCmd* sampleCmd = nullptr;
+			uint32_t sampleSurf = 0;
+			uint32_t uniqueSurfs[4]{};
+			uint32_t uniqueSurfDraws[4]{};
+			uint32_t nUnique = 0;
+			for (const auto& c : m_activeFrame.draws)
+			{
+				uint32_t slot = nUnique;
+				for (uint32_t k = 0; k < nUnique; ++k) { if (uniqueSurfs[k] == c.surface_addr) { slot = k; break; } }
+				if (slot == nUnique && nUnique < 4) { uniqueSurfs[nUnique] = c.surface_addr; uniqueSurfDraws[nUnique] = 0; nUnique++; }
+				if (c.is_clear) { clrCnt++; continue; }
+				if (slot < 4) uniqueSurfDraws[slot]++;
+				if (!sampleCmd && c.vertex_count >= 3) { sampleCmd = &c; sampleSurf = c.surface_addr; }
+				if (c.fp_hash != 0 && m_fpCache.count(c.fp_hash)) { fpOk++; if ((c.fp_shader_control & 0x40u) == 0u) fp16Cnt++; }
+				for (uint32_t u = 0; u < kWgpuMaxFragTextures; ++u)
+				{
+					if (c.tex_rsx_addr[u] != 0 && c.tex_rsx_addr[u] != c.surface_addr && m_surfaces.count(c.tex_rsx_addr[u])) rttBindCnt++;
+					if (c.tex_key[u] != 0 && m_texCache.count(c.tex_key[u])) texOk++;
+				}
+			}
+			char vbuf[160] = "-";
+			if (sampleCmd && sampleCmd->first_vertex + 2 < m_activeFrame.vertices.size())
+			{
+				const auto& v0 = m_activeFrame.vertices[sampleCmd->first_vertex];
+				const auto& v1 = m_activeFrame.vertices[sampleCmd->first_vertex + 1];
+				const auto& v2 = m_activeFrame.vertices[sampleCmd->first_vertex + 2];
+				const float iw = (std::fabs(v0.pos[3]) > 1e-6f) ? (1.0f / v0.pos[3]) : 1.0f;
+				const float iw2 = (std::fabs(v2.pos[3]) > 1e-6f) ? (1.0f / v2.pos[3]) : 1.0f;
+				std::snprintf(vbuf, sizeof(vbuf),
+					"s=%x(%ux%u) tm=%x sk=%x d=%u/%u/%u c=%u b=%u a=%u fp=%llx p0=(%.1f,%.1f,%.1f) p2=(%.1f,%.1f,%.1f) col=(%.1f,%.1f,%.1f,%.1f)",
+					sampleSurf, sampleCmd->surf_w, sampleCmd->surf_h,
+					sampleCmd->tex_all_enabled_mask, sampleCmd->tex_skip_fmt,
+					sampleCmd->depth_test ? 1u : 0u, sampleCmd->depth_write ? 1u : 0u, sampleCmd->depth_func,
+					static_cast<unsigned>(sampleCmd->cull_mode), static_cast<unsigned>(sampleCmd->blend_mode),
+					sampleCmd->alpha_test ? 1u : 0u,
+					static_cast<unsigned long long>(sampleCmd->fp_hash & 0xFFFFull),
+					v0.pos[0] * iw, v0.pos[1] * iw, v0.pos[2] * iw,
+					v2.pos[0] * iw2, v2.pos[1] * iw2, v2.pos[2] * iw2,
+					v0.col0[0], v0.col0[1], v0.col0[2], v0.col0[3]);
+			}
+			std::snprintf(g_webgpu_frame_diag, sizeof(g_webgpu_frame_diag),
+				"WGP[pres=%x flip=%x last=%x ns=%zu dr=%u cl=%u v=%zu fp=%u/%u(h=%u) tx=%u rtt=%u s0=%x:%u s1=%x:%u s2=%x:%u %s]",
+				m_presentSurface, m_activeFrame.flip_surface_addr, m_lastDrawnSurface, m_surfaces.size(),
+				drawCount, clrCnt, m_activeFrame.vertices.size(), fpOk, drawCount, fp16Cnt, texOk, rttBindCnt,
+				uniqueSurfs[0], uniqueSurfDraws[0], uniqueSurfs[1], uniqueSurfDraws[1], uniqueSurfs[2], uniqueSurfDraws[2],
+				vbuf);
 		}
 	}
 

@@ -22,6 +22,7 @@
 #include <emscripten/val.h>
 #include <emscripten/html5.h>
 
+extern "C" char g_webgpu_frame_diag[384];
 #include "../Emu/Memory/vm.h"
 #ifdef __EMSCRIPTEN__
 namespace vm
@@ -646,16 +647,23 @@ namespace
 				g_boot_last_tty);
 			live_snapshot += lv2diag;
 		}
-		for (u32 i = 0; i < 16; i++)
+		if (g_webgpu_frame_diag[0])
+		{
+			live_snapshot += " ";
+			live_snapshot += g_webgpu_frame_diag;
+		}
+		for (u32 i = 0; i < 24; i++)
 		{
 			if (auto* ppu = idm::check_unlocked<named_thread<ppu_thread>>(0x01000000u + i))
 			{
 				const char* cur_fn = ppu->current_function ? ppu->current_function : "-";
 				const char* last_fn = ppu->last_function ? ppu->last_function : "-";
+				const u32 pc = ppu->get_pc();
+				const u32 lr32 = static_cast<u32>(ppu->lr) & ~3u;
 				char diag[256]{};
 				std::snprintf(diag, sizeof(diag), " PPU#%u st=%x a=%u pc=%x lr=%x r11=%u q=%u n=%u fn=%s(%s)",
-					i, static_cast<u32>(+ppu->state.load()), ppu->ack_suspend ? 1u : 0u, ppu->get_pc(),
-					static_cast<u32>(ppu->lr), static_cast<u32>(ppu->gpr[11]),
+					i, static_cast<u32>(+ppu->state.load()), ppu->ack_suspend ? 1u : 0u, pc,
+					lr32, static_cast<u32>(ppu->gpr[11]),
 					ppu->cmd_queue.size(), ppu->cmd_notify.load(), cur_fn, last_fn);
 				live_snapshot += diag;
 			}
