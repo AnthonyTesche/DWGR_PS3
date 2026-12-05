@@ -459,6 +459,10 @@ export let initRpcs3Module = async function () {
             const fs = Rpcs3Module.FS;
             const idbfs = Rpcs3Module.IDBFS || fs?.filesystems?.IDBFS;
             if (fs && idbfs) {
+                const gameDataPath = `${HDD0_MOUNT}/game/BLUS31197DATA`;
+                const gameDataExists = () => {
+                    try { fs.stat(gameDataPath); return true; } catch { return false; }
+                };
                 for (const dir of ['/home', '/home/web_user', '/home/web_user/.config', '/home/web_user/.config/rpcs3', HDD0_MOUNT]) {
                     try { fs.mkdir(dir); } catch { /* exists */ }
                 }
@@ -467,8 +471,7 @@ export let initRpcs3Module = async function () {
                     fs.syncfs(true, (err: any) => {
                         if (err) console.warn('[IDBFS] Initial syncfs(true) error:', err);
                         else {
-                            let hasD3 = false;
-                            try { hasD3 = fs.analyzePath(`${HDD0_MOUNT}/game/BLUS31197DATA`).exists; } catch { /* ignore */ }
+                            const hasD3 = gameDataExists();
                             console.log(`[IDBFS] dev_hdd0 mounted & restored (BLUS31197DATA=${hasD3})`);
                         }
                         resolve();
@@ -554,25 +557,24 @@ export let initRpcs3Module = async function () {
                 } catch (e) {
                     console.warn('[IDBFS] Pre-populate BLUS31197DATA failed:', e);
                 }
-                let syncedD3 = false;
-                try { syncedD3 = fs.analyzePath(`${HDD0_MOUNT}/game/BLUS31197DATA`).exists; } catch { /* ignore */ }
-                const syncToIdb = () => new Promise<void>((resolve) => {
+                let syncInFlight = false;
+                const syncToIdb = () => {
+                    if (syncInFlight) return;
+                    syncInFlight = true;
                     fs.syncfs(false, (err: any) => {
+                        syncInFlight = false;
                         if (err) console.warn('[IDBFS] syncfs(false) error:', err);
-                        else console.log('[IDBFS] Persisted dev_hdd0/game/BLUS31197DATA to IndexedDB');
-                        resolve();
+                        else console.debug('[IDBFS] Persisted dev_hdd0/game snapshot to IndexedDB');
                     });
-                });
+                };
                 (window as any).__syncHdd0ToIdb = syncToIdb;
+                // The game-data directory and PARAM.SFO were just pre-created
+                // above, so detecting existence here would incorrectly skip the
+                // first save. Persist the seed now and checkpoint later writes.
+                syncToIdb();
                 window.setInterval(() => {
-                    if (syncedD3) return;
-                    try {
-                        if (fs.analyzePath(`${HDD0_MOUNT}/game/BLUS31197DATA`).exists) {
-                            syncedD3 = true;
-                            void syncToIdb();
-                        }
-                    } catch { /* ignore */ }
-                }, 15000);
+                    if (gameDataExists()) syncToIdb();
+                }, 60000);
             }
         } catch (e) {
             console.warn('[IDBFS] Setup skipped:', e);
