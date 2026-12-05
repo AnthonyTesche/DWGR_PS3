@@ -248,8 +248,18 @@ function LoadingGauge() {
             : detail;
           setNativeDetail(discStatus ? `${progressDetail} · disco ${discStatus}` : progressDetail);
           const reads = discStatus.match(/read #(\d+)/i)?.[1] || '';
-          const files = ppuState.match(/fs\(#(\d+)/)?.[1] || '';
+          const files = ppuThreads.match(/fs\(#(\d+)/)?.[1] || ppuState.match(/fs\(#(\d+)/)?.[1] || '';
           const samples = ppuState.match(/samples=(\d+)/)?.[1] || '';
+          const contentFrames = Number(ppuThreads.match(/\bcf=(\d+)/)?.[1] || 0);
+          const cvEl = document.getElementById('outputCanvas');
+          if (cvEl) {
+            const wgpMatch = ppuThreads.match(/WGP\[[^\]]+\]/);
+            if (wgpMatch) cvEl.setAttribute('data-wgp', wgpMatch[0]);
+            const lv2Match = ppuThreads.match(/lv2\[[^\]]+\]/);
+            if (lv2Match) cvEl.setAttribute('data-lv2', lv2Match[0]);
+            cvEl.setAttribute('data-samples', samples);
+          }
+          if (contentFrames >= 1) setDone(true);
           const previous = activityRef.current;
           let activity = '';
           if (next !== previous.progress) activity = `Marco RPCS3 ${next}`;
@@ -291,17 +301,22 @@ function LoadingGauge() {
       let cur: Uint8ClampedArray;
       try { ctx.drawImage(cv, 0, 0, W, H); cur = ctx.getImageData(0, 0, W, H).data; }
       catch { return; }
-      let sum = 0; for (let i = 0; i < cur.length; i += 4) sum += cur[i] + cur[i + 1] + cur[i + 2];
-      const mean = sum / (W * H * 3);
-      if (mean < 8) { steady = 0; prev = cur; return; } // still black/booting
-      if (prev) {
-        let diff = 0;
-        for (let i = 0; i < cur.length; i += 4) diff += Math.abs(cur[i] - prev[i]) + Math.abs(cur[i + 1] - prev[i + 1]) + Math.abs(cur[i + 2] - prev[i + 2]);
-        const avg = diff / (W * H * 3);
-        if (avg < 6) steady++; else steady = 0; // settled scene vs biome-cycling
+      let sum = 0;
+      let maxVal = 0;
+      let nonBlack = 0;
+      for (let i = 0; i < cur.length; i += 4) {
+        const r = cur[i], g = cur[i + 1], b = cur[i + 2];
+        sum += r + g + b;
+        const m = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        if (m > maxVal) maxVal = m;
+        if (r + g + b >= 24) nonBlack++;
       }
+      const mean = sum / (W * H * 3);
+      (window as any).__dwg3CanvasStats = { mean: Number(mean.toFixed(2)), maxVal, nonBlack, elapsed: Math.floor(elapsed) };
+      if (mean < 1.5 && nonBlack < 4) { steady = 0; prev = cur; return; } // still black/booting
+      steady++;
       prev = cur;
-      if (steady >= 3) setDone(true);
+      if (steady >= 2) setDone(true);
     }, 220);
     return () => clearInterval(id);
   }, [done]);
