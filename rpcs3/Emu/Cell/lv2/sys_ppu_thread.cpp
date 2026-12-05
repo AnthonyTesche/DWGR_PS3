@@ -30,6 +30,8 @@ extern std::atomic<u32> g_boot_ppu_thread_creator[16];
 extern std::atomic<u32> g_boot_ppu_thread_create_cia[16];
 extern std::atomic<u32> g_boot_ppu_thread_create_lr[16];
 extern std::atomic<u32> g_boot_ppu_thread_arg[16];
+extern std::atomic<u32> g_boot_main_ppu_join_caller;
+extern std::atomic<u32> g_boot_main_ppu_join_target;
 #endif
 
 // Simple structure to cleanup previous thread, because can't remove its own thread
@@ -194,6 +196,14 @@ s32 sys_ppu_thread_yield(ppu_thread& ppu)
 error_code sys_ppu_thread_join(ppu_thread& ppu, u32 thread_id, vm::ptr<u64> vptr)
 {
 	lv2_obj::prepare_for_sleep(ppu);
+
+#if defined(__EMSCRIPTEN__)
+	if (ppu.id == 0x01000000u)
+	{
+		g_boot_main_ppu_join_caller.store(ppu.id, std::memory_order_relaxed);
+		g_boot_main_ppu_join_target.store(thread_id, std::memory_order_relaxed);
+	}
+#endif
 
 	sys_ppu_thread.trace("sys_ppu_thread_join(thread_id=0x%x, vptr=*0x%x)", thread_id, vptr);
 

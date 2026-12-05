@@ -52,6 +52,8 @@ extern std::atomic<std::uint32_t> g_boot_main_ppu_r5;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_r31;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_r11;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_r1;
+extern std::atomic<std::uint32_t> g_boot_main_ppu_join_caller;
+extern std::atomic<std::uint32_t> g_boot_main_ppu_join_target;
 extern std::atomic<std::uint32_t> g_boot_sysmem_alloc_phase;
 extern std::atomic<std::uint32_t> g_boot_sysmem_alloc_size;
 extern std::atomic<std::uint32_t> g_boot_sysmem_alloc_flags;
@@ -518,6 +520,30 @@ namespace
 			vm::check_addr(r31, vm::page_readable) ? reinterpret_cast<be_t<u32>*>(vm::base(r31))->value() : 0,
 			vm::check_addr(r31 + 0x6c, vm::page_readable) ? reinterpret_cast<be_t<u32>*>(vm::base(r31 + 0x6c))->value() : 0,
 			vm::check_addr(r31 + 0x78, vm::page_readable) ? reinterpret_cast<be_t<u32>*>(vm::base(r31 + 0x78))->value() : 0);
+		const u32 join_target_id = g_boot_main_ppu_join_target.load(std::memory_order_relaxed);
+		if (join_target_id)
+		{
+			if (auto* join_target = idm::check_unlocked<named_thread<ppu_thread>>(join_target_id))
+			{
+				char join_diag[128]{};
+				std::snprintf(join_diag, sizeof(join_diag), " join=%x>%x targetPc=%x state=%x entry=%x joiner=%x",
+					g_boot_main_ppu_join_caller.load(std::memory_order_relaxed), join_target_id,
+					join_target->get_pc(), static_cast<u32>(+join_target->state.load()),
+					static_cast<u32>(join_target->entry_func.addr), static_cast<u32>(join_target->joiner.load()));
+				if (used < sizeof(state))
+				{
+					used += std::snprintf(state + used, sizeof(state) - used, "%s", join_diag);
+				}
+			}
+			else
+			{
+				if (used < sizeof(state))
+				{
+					used += std::snprintf(state + used, sizeof(state) - used, " join=%x>%x target=absent",
+						g_boot_main_ppu_join_caller.load(std::memory_order_relaxed), join_target_id);
+				}
+			}
+		}
 		for (int offset = -64; offset <= 32 && used + 16 < sizeof(state); offset += 4)
 		{
 			const std::uint32_t addr = cia + static_cast<std::uint32_t>(offset);
