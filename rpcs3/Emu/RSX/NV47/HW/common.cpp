@@ -7,6 +7,11 @@
 #define RSX(ctx) ctx->rsxthr
 #define REGS(ctx) (&rsx::method_registers)
 
+#if defined(__EMSCRIPTEN__)
+extern std::atomic<u32> g_wasm_texture_write_counter;
+extern std::atomic<u32> g_wasm_texture_write_seq[48];
+#endif
+
 namespace rsx
 {
 	namespace util
@@ -62,8 +67,24 @@ namespace rsx
 			return vm::cast(get_address(offset, static_cast<u32>(report_dma)));
 		}
 
-		void set_fragment_texture_dirty_bit(rsx::context* ctx, u32 arg, u32 index)
+		void set_fragment_texture_dirty_bit(rsx::context* ctx, u32 reg, u32 arg, u32 index)
 		{
+			#if defined(__EMSCRIPTEN__)
+			if (index < 3)
+			{
+				u32 field = 4;
+				if (reg == NV4097_SET_TEXTURE_CONTROL0 + index * 8) field = 0;
+				else if (reg == NV4097_SET_TEXTURE_FORMAT + index * 8) field = 1;
+				else if (reg == NV4097_SET_TEXTURE_IMAGE_RECT + index * 8) field = 2;
+				else if (reg == NV4097_SET_TEXTURE_OFFSET + index * 8) field = 3;
+				if (field < 4)
+				{
+					const u32 seq = g_wasm_texture_write_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+					g_wasm_texture_write_seq[index * 4 + field].store(seq, std::memory_order_relaxed);
+				}
+			}
+			#endif
+
 			if (REGS(ctx)->latch == arg && !is_volatile_TIU(ctx, index))
 			{
 				return;

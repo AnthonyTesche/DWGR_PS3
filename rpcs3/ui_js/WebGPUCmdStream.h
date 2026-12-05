@@ -88,6 +88,8 @@ struct WgpuDrawCmd
 	uint32_t tex_skip_raw_format = 0;
 	uint32_t tex_skip_raw_rect = 0;
 	uint32_t tex_skip_raw_offset = 0;
+	uint32_t tex_debug_raw[3][4] = {};
+	uint32_t tex_debug_write_seq[3][4] = {};
 
 	// Active RSX fragment program (0 => textured fallback t0 * col0)
 	uint64_t fp_hash = 0;

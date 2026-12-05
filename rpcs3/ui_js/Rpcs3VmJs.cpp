@@ -76,6 +76,8 @@ std::atomic<u32> g_boot_main_ppu_r11{0};
 std::atomic<u32> g_boot_main_ppu_r1{0};
 std::atomic<u32> g_boot_main_ppu_join_caller{0};
 std::atomic<u32> g_boot_main_ppu_join_target{0};
+std::atomic<u32> g_wasm_texture_write_counter{0};
+std::atomic<u32> g_wasm_texture_write_seq[48]{};
 std::atomic<u32> g_boot_main_ppu_samples{0};
 std::atomic<u32> g_boot_main_scan_count{0};
 std::atomic<u32> g_boot_main_scan_r3{0};

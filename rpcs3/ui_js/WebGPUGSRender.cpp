@@ -38,6 +38,10 @@ std::atomic<u32> g_webgpu_tex_h{0};
 std::atomic<u32> g_webgpu_tex_pitch{0};
 std::atomic<u64> g_webgpu_tex_flip{0};
 
+#if defined(__EMSCRIPTEN__)
+extern std::atomic<u32> g_wasm_texture_write_seq[48];
+#endif
+
 namespace
 {
 	inline float read_be_f32(const u8* p)
@@ -675,6 +679,18 @@ namespace
 		cmd.tex_enabled_mask = 0;
 		cmd.tex_all_enabled_mask = 0;
 		cmd.tex_skip_fmt = 0;
+		for (u32 u = 0; u < 3; ++u)
+		{
+			const u32 base = u * 8u;
+			cmd.tex_debug_raw[u][0] = rsx::method_registers.registers[NV4097_SET_TEXTURE_CONTROL0 + base];
+			cmd.tex_debug_raw[u][1] = rsx::method_registers.registers[NV4097_SET_TEXTURE_FORMAT + base];
+			cmd.tex_debug_raw[u][2] = rsx::method_registers.registers[NV4097_SET_TEXTURE_IMAGE_RECT + base];
+			cmd.tex_debug_raw[u][3] = rsx::method_registers.registers[NV4097_SET_TEXTURE_OFFSET + base];
+			for (u32 field = 0; field < 4; ++field)
+			{
+				cmd.tex_debug_write_seq[u][field] = g_wasm_texture_write_seq[u * 4u + field].load(std::memory_order_relaxed);
+			}
+		}
 		for (u32 u = 0; u < 16u && u < rsx::method_registers.fragment_textures.size(); ++u)
 		{
 			if (rsx::method_registers.fragment_textures[u].enabled())

@@ -25,7 +25,7 @@ extern std::atomic<uint32_t> g_webgpu_tex_w;
 extern std::atomic<uint32_t> g_webgpu_tex_h;
 extern std::atomic<uint32_t> g_webgpu_tex_pitch;
 extern std::atomic<uint64_t> g_webgpu_tex_flip;
-extern "C" char g_webgpu_frame_diag[512] = "";
+extern "C" char g_webgpu_frame_diag[640] = "";
 
 namespace
 {
@@ -1197,10 +1197,10 @@ bool CGSH_WebGPUJs::Render()
 					v2.pos[0] * iw2, v2.pos[1] * iw2, v2.pos[2] * iw2,
 					v0.col0[0], v0.col0[1], v0.col0[2], v0.col0[3]);
 			}
-			char pbuf[224] = "p=-";
+			char pbuf[384] = "p=-";
 			if (presentCmd)
 			{
-				std::snprintf(pbuf, sizeof(pbuf), "p=%u/%u/%u c=%u b=%u a=%u tm=%x sk=%x[u%u %ux%u@%x f%x raw=%x/%x/%x/%x] fp=%llx",
+				std::snprintf(pbuf, sizeof(pbuf), "p=%u/%u/%u c=%u b=%u a=%u tm=%x sk=%x(u%u %ux%u@%x f%x raw=%x/%x/%x/%x) t0=%x/%x/%x/%x@%u/%u/%u/%u t1=%x/%x/%x/%x@%u/%u/%u/%u t2=%x/%x/%x/%x@%u/%u/%u/%u fp=%llx",
 					presentCmd->depth_test ? 1u : 0u, presentCmd->depth_write ? 1u : 0u,
 					presentCmd->depth_func, static_cast<unsigned>(presentCmd->cull_mode),
 					static_cast<unsigned>(presentCmd->blend_mode), presentCmd->alpha_test ? 1u : 0u,
@@ -1209,6 +1209,12 @@ bool CGSH_WebGPUJs::Render()
 					presentCmd->tex_skip_offset, presentCmd->tex_skip_format,
 					presentCmd->tex_skip_raw_control0, presentCmd->tex_skip_raw_format,
 					presentCmd->tex_skip_raw_rect, presentCmd->tex_skip_raw_offset,
+					presentCmd->tex_debug_raw[0][0], presentCmd->tex_debug_raw[0][1], presentCmd->tex_debug_raw[0][2], presentCmd->tex_debug_raw[0][3],
+					presentCmd->tex_debug_write_seq[0][0], presentCmd->tex_debug_write_seq[0][1], presentCmd->tex_debug_write_seq[0][2], presentCmd->tex_debug_write_seq[0][3],
+					presentCmd->tex_debug_raw[1][0], presentCmd->tex_debug_raw[1][1], presentCmd->tex_debug_raw[1][2], presentCmd->tex_debug_raw[1][3],
+					presentCmd->tex_debug_write_seq[1][0], presentCmd->tex_debug_write_seq[1][1], presentCmd->tex_debug_write_seq[1][2], presentCmd->tex_debug_write_seq[1][3],
+					presentCmd->tex_debug_raw[2][0], presentCmd->tex_debug_raw[2][1], presentCmd->tex_debug_raw[2][2], presentCmd->tex_debug_raw[2][3],
+					presentCmd->tex_debug_write_seq[2][0], presentCmd->tex_debug_write_seq[2][1], presentCmd->tex_debug_write_seq[2][2], presentCmd->tex_debug_write_seq[2][3],
 					static_cast<unsigned long long>(presentCmd->fp_hash & 0xFFFFull));
 			}
 			std::snprintf(g_webgpu_frame_diag, sizeof(g_webgpu_frame_diag),
