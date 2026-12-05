@@ -608,6 +608,9 @@ namespace
 		if (!rsx::method_registers.blend_enabled()) return WgpuBlendMode::Opaque;
 		const u32 sf = rsx::method_registers.registers[NV4097_SET_BLEND_FUNC_SFACTOR] & 0xFFFFu;
 		const u32 df = rsx::method_registers.registers[NV4097_SET_BLEND_FUNC_DFACTOR] & 0xFFFFu;
+		// ONE/ZERO is a replace operation even when the RSX blend-enable bit is
+		// set. Treating it as alpha blending can erase shaders that output A=0.
+		if (sf == CELL_GCM_ONE && df == CELL_GCM_ZERO) return WgpuBlendMode::Opaque;
 		if (df == CELL_GCM_ONE) return WgpuBlendMode::Additive;
 		if (sf == CELL_GCM_ONE && df == CELL_GCM_ONE_MINUS_SRC_ALPHA) return WgpuBlendMode::PremulAlpha;
 		if (sf == CELL_GCM_DST_COLOR && df == CELL_GCM_ZERO) return WgpuBlendMode::Modulate;

@@ -1156,6 +1156,7 @@ bool CGSH_WebGPUJs::Render()
 			// Compact frame telemetry for diagnosing rendering pipeline.
 			uint32_t clrCnt = 0, fpOk = 0, fp16Cnt = 0, texOk = 0, rttBindCnt = 0;
 			const WgpuDrawCmd* sampleCmd = nullptr;
+			const WgpuDrawCmd* presentCmd = nullptr;
 			uint32_t sampleSurf = 0;
 			uint32_t uniqueSurfs[4]{};
 			uint32_t uniqueSurfDraws[4]{};
@@ -1168,6 +1169,7 @@ bool CGSH_WebGPUJs::Render()
 				if (c.is_clear) { clrCnt++; continue; }
 				if (slot < 4) uniqueSurfDraws[slot]++;
 				if (!sampleCmd && c.vertex_count >= 3) { sampleCmd = &c; sampleSurf = c.surface_addr; }
+				if (c.vertex_count >= 3 && c.surface_addr == m_presentSurface) presentCmd = &c;
 				if (c.fp_hash != 0 && m_fpCache.count(c.fp_hash)) { fpOk++; if ((c.fp_shader_control & 0x40u) == 0u) fp16Cnt++; }
 				for (uint32_t u = 0; u < kWgpuMaxFragTextures; ++u)
 				{
@@ -1195,12 +1197,22 @@ bool CGSH_WebGPUJs::Render()
 					v2.pos[0] * iw2, v2.pos[1] * iw2, v2.pos[2] * iw2,
 					v0.col0[0], v0.col0[1], v0.col0[2], v0.col0[3]);
 			}
+			char pbuf[112] = "p=-";
+			if (presentCmd)
+			{
+				std::snprintf(pbuf, sizeof(pbuf), "p=%u/%u/%u c=%u b=%u a=%u tm=%x sk=%x fp=%llx",
+					presentCmd->depth_test ? 1u : 0u, presentCmd->depth_write ? 1u : 0u,
+					presentCmd->depth_func, static_cast<unsigned>(presentCmd->cull_mode),
+					static_cast<unsigned>(presentCmd->blend_mode), presentCmd->alpha_test ? 1u : 0u,
+					presentCmd->tex_all_enabled_mask, presentCmd->tex_skip_fmt,
+					static_cast<unsigned long long>(presentCmd->fp_hash & 0xFFFFull));
+			}
 			std::snprintf(g_webgpu_frame_diag, sizeof(g_webgpu_frame_diag),
-				"WGP[pres=%x flip=%x last=%x ns=%zu dr=%u cl=%u v=%zu fp=%u/%u(h=%u) tx=%u rtt=%u s0=%x:%u s1=%x:%u s2=%x:%u %s]",
+				"WGP[pres=%x flip=%x last=%x ns=%zu dr=%u cl=%u v=%zu fp=%u/%u(h=%u) tx=%u rtt=%u s0=%x:%u s1=%x:%u s2=%x:%u %s %s]",
 				m_presentSurface, m_activeFrame.flip_surface_addr, m_lastDrawnSurface, m_surfaces.size(),
 				drawCount, clrCnt, m_activeFrame.vertices.size(), fpOk, drawCount, fp16Cnt, texOk, rttBindCnt,
 				uniqueSurfs[0], uniqueSurfDraws[0], uniqueSurfs[1], uniqueSurfDraws[1], uniqueSurfs[2], uniqueSurfDraws[2],
-				vbuf);
+				vbuf, pbuf);
 		}
 	}
 
