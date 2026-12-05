@@ -555,7 +555,9 @@ error_code sys_rsx_context_iomap(cpu_thread& cpu, u32 context_id, u32 io, u32 ea
 
 	io >>= 20, ea >>= 20, size >>= 20;
 
+#if !defined(__EMSCRIPTEN__)
 	rsx::eng_lock fifo_lock(render);
+#endif
 	std::scoped_lock lock(render->sys_rsx_mtx);
 
 	for (u32 i = 0; i < size; i++)

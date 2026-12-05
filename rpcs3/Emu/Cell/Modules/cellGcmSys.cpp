@@ -1112,9 +1112,19 @@ error_code gcmMapEaIoAddress(ppu_thread& ppu, u32 ea, u32 io, u32 size, bool is_
 		return CELL_GCM_ERROR_FAILURE;
 	}
 
-	if (auto error = sys_rsx_context_iomap(ppu, 0x55555555, io, ea, size, 0xe000000000000800ull | (u64{is_strict} << 60)))
+#ifdef __EMSCRIPTEN__
+	const bool was_waiting_iomap = !!(ppu.state & cpu_flag::wait);
+#endif
+	const auto iomap_err = sys_rsx_context_iomap(ppu, 0x55555555, io, ea, size, 0xe000000000000800ull | (u64{is_strict} << 60));
+#ifdef __EMSCRIPTEN__
+	if (!was_waiting_iomap && (ppu.state & cpu_flag::wait))
 	{
-		return error;
+		ppu.state -= cpu_flag::wait;
+	}
+#endif
+	if (iomap_err)
+	{
+		return iomap_err;
 	}
 
 	// Assume lock is acquired

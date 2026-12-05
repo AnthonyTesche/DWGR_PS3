@@ -3085,7 +3085,10 @@ namespace rsx
 				hle_lock->unlock();
 			}
 
-			// Pause RSX thread momentarily to handle unmapping
+#if !defined(__EMSCRIPTEN__)
+			// Pause RSX thread momentarily to handle unmapping (VirtualProtect guards on native).
+			// On Emscripten/WebGPU there are no host VirtualProtect guards and pausing RSX while
+			// holding vm::writer_lock deadlocks when RSX is waiting on a PPU/GCM semaphore.
 			eng_lock elock(this);
 
 			// Queue up memory invalidation
@@ -3111,6 +3114,7 @@ namespace rsx
 			}
 
 			m_eng_interrupt_mask |= rsx::memory_config_interrupt;
+#endif
 		}
 	}
 

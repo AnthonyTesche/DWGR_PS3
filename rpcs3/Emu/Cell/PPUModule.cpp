@@ -53,6 +53,10 @@ std::unordered_map<std::string, ppu_static_module*>& ppu_module_manager::get()
 // HLE function name cache
 std::vector<std::string> g_ppu_function_names;
 
+#if defined(__EMSCRIPTEN__)
+std::atomic<bool> g_lle_libsre_loaded{false};
+#endif
+
 atomic_t<u32> liblv2_begin = 0, liblv2_end = 0;
 atomic_t<bool> libusbd_active = false;
 
@@ -2752,6 +2756,7 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 	// from installed PS3UPDAT.PUP firmware so SPURS Tasksets/JobChains
 	// (e.g. Drakengard 3 Spurs2 Zlib & PhysX) execute the real Sony SPU kernel
 	// instead of RPCS3's incomplete HLE cellSpursSpu.
+	g_lle_libsre_loaded.store(false, std::memory_order_relaxed);
 	load_libs.clear();
 	if (fs::is_file(lle_dir + "libsre.sprx"))
 	{
@@ -2854,6 +2859,12 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 				}
 				else
 				{
+#if defined(__EMSCRIPTEN__)
+					if (name == "libsre.sprx")
+					{
+						g_lle_libsre_loaded.store(true, std::memory_order_relaxed);
+					}
+#endif
 					loaded_modules.emplace_back(std::move(prx));
 				}
 			}

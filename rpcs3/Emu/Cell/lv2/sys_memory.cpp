@@ -111,7 +111,16 @@ struct sys_memory_address_table
 
 std::shared_ptr<vm::block_t> reserve_map(u32 alloc_size, u32 align)
 {
-	return vm::reserve_map(align == 0x10000 ? vm::user64k : vm::user1m, 0, align == 0x10000 ? 0x20000000 : utils::align(alloc_size, 0x10000000)
+#ifdef __EMSCRIPTEN__
+	// wasm32 guest VA space caps at 0x60000000 with vm::video at 0x40000000,
+	// leaving only three 256 MiB slots (0x10000000, 0x20000000, 0x30000000).
+	// Reserving 512 MiB for user64k starves sys_mmapper_allocate_address
+	// (e.g. UE3 FPS3HostMemoryAllocator). 256 MiB matches total PS3 main RAM.
+	constexpr u32 user64k_size = 0x10000000;
+#else
+	constexpr u32 user64k_size = 0x20000000;
+#endif
+	return vm::reserve_map(align == 0x10000 ? vm::user64k : vm::user1m, 0, align == 0x10000 ? user64k_size : utils::align(alloc_size, 0x10000000)
 		, align == 0x10000 ? (vm::page_size_64k | vm::bf0_0x1) : (vm::page_size_1m | vm::bf0_0x1));
 }
 

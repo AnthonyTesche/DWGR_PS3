@@ -950,15 +950,34 @@ atomic_wait_engine::wait(const void* data, u32 old_value, u64 timeout, atomic_wa
 #ifdef __EMSCRIPTEN__
 	// Fast path for single-address waits on Emscripten: use native WebAssembly
 	// memory.atomic.wait32 directly instead of USE_STD condvar/mutex + s_cond_list,
-	// avoiding condvar hangs/lost wakeups and 16-byte atomic contention.
-	if ((!ext || !ext->data) && !s_tls_one_time_wait_cb && !emscripten_is_main_browser_thread())
+	// avoiding condvar hangs/lost wakeups, 16-byte atomic contention, and self-deadlock
+	// when s_tls_one_time_wait_cb (e.g. SPUThread reservation check) calls notify_all().
+	if ((!ext || !ext->data) && !emscripten_is_main_browser_thread())
 	{
+		auto one_time_cb = s_tls_one_time_wait_cb;
+		s_tls_one_time_wait_cb = nullptr;
 		if (!s_tls_wait_cb(data, 0, 0))
 		{
 			return;
 		}
 		const double max_wait_ms = (timeout + 1) ? (static_cast<double>(timeout) / 1'000'000.0) : INFINITY;
-		emscripten_futex_wait(const_cast<void*>(data), old_value, max_wait_ms);
+		u64 attempts = 0;
+		while (ptr_cmp(data, old_value, nullptr))
+		{
+			if (one_time_cb && !one_time_cb(attempts))
+			{
+				break;
+			}
+			emscripten_futex_wait(const_cast<void*>(data), old_value, max_wait_ms);
+			if (!s_tls_wait_cb(data, ++attempts, 0))
+			{
+				break;
+			}
+			if ((timeout + 1) && !one_time_cb)
+			{
+				break;
+			}
+		}
 		s_tls_wait_cb(data, -1, 0);
 		return;
 	}

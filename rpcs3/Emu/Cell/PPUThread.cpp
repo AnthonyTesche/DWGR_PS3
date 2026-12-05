@@ -2623,6 +2623,7 @@ void ppu_thread::exec_task()
 		// ids 0x1000002..0x100000c) to see where they block/spin after their
 		// trophy/savedata/userinfo init — the asset loader never reads data.vfs,
 		// so resources stay unregistered and main's poll never matches.
+#if 0 // Legacy Gundam-specific diagnostic/bypass hooks disabled for Drakengard 3
 		if ((this->id & 0xFF000000u) == 0x01000000u) // PROGRESS heartbeat: sample main + ResourceLoop so the user can see the boot advancing toward the flip (non-headless is stable, so light printf is fine)
 		{
 			if (this->id == 0x1000000u) { static thread_local u32 s_mf = 0; if ((++s_mf & 0x3FFFFu) == 0u) printf("[MAINFINE] cia=0x%x lr=0x%x r3=0x%x\n", cia, static_cast<u32>(lr), static_cast<u32>(gpr[3])); }
@@ -3934,6 +3935,7 @@ if (cia == 0x1a57acu) [[unlikely]]
 				s_mt++;
 			}
 		}
+#endif // Legacy Gundam-specific diagnostic/bypass hooks
 #endif
 
 		// Execute instruction (may be step; execute only one instruction if state)
@@ -3955,7 +3957,9 @@ if (cia == 0x1a57acu) [[unlikely]]
 		// code is about to run with r2 != eboot_toc, restore it. This is correct
 		// (not a band-aid) and also self-heals stale on-stack saved-TOC values,
 		// because the next `std r2,0x28(r1)` then saves the corrected TOC.
-		if (eboot_toc && cia >= eboot_beg && cia < eboot_end && gpr[2] != eboot_toc) [[unlikely]]
+		// Only heal a genuinely null r2==0 (never clobber a valid PRX TOC loaded by
+		// `lwz r2, 4(r12)` right before `mtctr r0; bctr` in an EBOOT PRX import stub!).
+		if (eboot_toc && cia >= eboot_beg && cia < eboot_end && gpr[2] == 0) [[unlikely]]
 		{
 			const u32 bad_r2 = static_cast<u32>(gpr[2]);
 			gpr[2] = eboot_toc;
@@ -3975,6 +3979,7 @@ if (cia == 0x1a57acu) [[unlikely]]
 					s_tocfix, nm, bad_r2, eboot_toc, cia, static_cast<unsigned long long>(lr));
 			}
 		}
+#if 0 // Legacy Gundam-specific init/poll/fn7f bypass hooks disabled for Drakengard 3
 		// === MAIN-RET disasm (stackwalk49) ===
 		// With online init skipped, 0x409a90 returns r3=0 to main@0x142148 and main
 		// takes a cleanup/exit path (cellPadEnd/sys_config_stop) instead of proceeding
@@ -4232,6 +4237,7 @@ if (cia == 0x1a57acu) [[unlikely]]
 				static_cast<unsigned long long>(lr),
 				(static_cast<u32>(gpr[4]) == 0xffffu) ? "(rldicl OK)" : "<-- rldicl WRONG: interp bug!");
 		}
+#endif // Legacy Gundam-specific init/poll/fn7f bypass hooks
 		if (s_first || !fn->fn) [[unlikely]]
 		{
 			const auto sp_name = ppu_tname.load();
@@ -4250,6 +4256,30 @@ if (cia == 0x1a57acu) [[unlikely]]
 				// register file + the raw call-site instructions so we can
 				// decode WHICH pointer load produced the 0. Capped so other
 				// threads hitting null later don't flood the console.
+				// Bounds-checked null-fn diagnostic (replaces legacy Gundam OOB-prone dump).
+				static thread_local u32 s_nullcnt_safe = 0;
+				if (s_nullcnt_safe++ < 4)
+				{
+					const u32 lr32 = static_cast<u32>(lr) & ~3u;
+					const u32 raw_op = vm::check_addr(cia, vm::page_readable, 4) ? +vm::_ref<be_t<u32>>(cia) : 0u;
+					u32 cs[6]{};
+					if (lr32 >= 0x10018u && vm::check_addr(lr32 - 20, vm::page_readable, 24))
+					{
+						for (int k = 0; k < 6; k++) cs[k] = +vm::_ref<be_t<u32>>(lr32 - 20 + k * 4);
+					}
+					extern char g_boot_last_tty[384];
+					extern std::atomic<u32> g_boot_tty_count;
+					std::snprintf(g_boot_last_tty, sizeof(g_boot_last_tty),
+						"NULL-FN#%u id=%x cia=%x op=%08x lr=%x ctr=%x r2=%x r3=%x r4=%x r12=%x cs=[%08x,%08x,%08x,%08x,%08x,%08x]",
+						s_nullcnt_safe, this->id, cia, raw_op, lr32,
+						static_cast<u32>(ctr), static_cast<u32>(gpr[2]),
+						static_cast<u32>(gpr[3]), static_cast<u32>(gpr[4]),
+						static_cast<u32>(gpr[12]),
+						cs[0], cs[1], cs[2], cs[3], cs[4], cs[5]);
+					g_boot_tty_count.fetch_add(1, std::memory_order_relaxed);
+					printf("[%s]\n", g_boot_last_tty);
+				}
+#if 0 // Legacy Gundam-specific OOB-prone null-fn dump disabled for Drakengard 3
 				static thread_local u32 s_nullcnt = 0;
 				if (s_nullcnt++ < 6)
 				{
@@ -4843,6 +4873,7 @@ if (cia == 0x1a57acu) [[unlikely]]
 						}
 					}
 				}
+#endif // Legacy Gundam-specific null-fn dump
 				// Emulate PowerPC `blr` (branch to link register) on null
 				// dispatch so the thread keeps processing PPC code instead of
 				// getting stranded. (Band-aid — the skipped function's side
@@ -5491,6 +5522,17 @@ void ppu_trap(ppu_thread& ppu, u64 addr)
 	// If stubbing is enabled, check current instruction and the following
 	if (!add || !vm::check_addr(ppu.cia, vm::page_executable) || !vm::check_addr(ppu.cia + add, vm::page_executable))
 	{
+#ifdef __EMSCRIPTEN__
+		const u32 trap_op = vm::check_addr(ppu.cia, vm::page_executable) ? +vm::_ref<be_t<u32>>(ppu.cia) : 0u;
+		printf("[PPU-TRAP] id=0x%x cia=0x%x lr=0x%x op=0x%08x r3=0x%x r4=0x%x\n",
+			ppu.id, ppu.cia, static_cast<u32>(ppu.lr), trap_op, static_cast<u32>(ppu.gpr[3]), static_cast<u32>(ppu.gpr[4]));
+		extern char g_boot_last_tty[384];
+		extern std::atomic<u32> g_boot_tty_count;
+		std::snprintf(g_boot_last_tty, sizeof(g_boot_last_tty),
+			"PPU-TRAP id=%x cia=%x lr=%x op=%08x r3=%x r4=%x",
+			ppu.id, ppu.cia, static_cast<u32>(ppu.lr), trap_op, static_cast<u32>(ppu.gpr[3]), static_cast<u32>(ppu.gpr[4]));
+		g_boot_tty_count.fetch_add(1, std::memory_order_relaxed);
+#endif
 		fmt::throw_exception("PPU Trap! Sometimes tweaking the setting \"Stub PPU Traps\" can be a workaround to this crash.\nBest values depend on game code, if unsure try 1.");
 	}
 

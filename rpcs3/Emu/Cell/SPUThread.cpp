@@ -1651,11 +1651,11 @@ void spu_thread::cpu_task()
 				}
 
 #if defined(__EMSCRIPTEN__)
-				// SPURS kernel HLE dispatch: RegisterHleFunction is defunct and this static
-				// interpreter has no HLE-function table, so the SPURS kernel (pure HLE at magic
-				// LS addresses) never runs. Intercept the kernel entry/exit addresses and run the
-				// C++ kernel, which sets spu.pc to the dispatched task (real SPU code at 0xA00).
-				if (prog_spurs)
+				// SPURS kernel HLE dispatch: ONLY when running HLE cellSpurs!
+				// When real LLE libsre.sprx is loaded, 0x808 / 0xA00 / 0xA70 contain real
+				// Sony SPU kernel code and must NOT be hijacked by spurs_hle_dispatch.
+				extern std::atomic<bool> g_lle_libsre_loaded;
+				if (prog_spurs && !g_lle_libsre_loaded.load(std::memory_order_relaxed))
 				{
 					extern bool spurs_hle_dispatch(spu_thread& spu);
 					if (spurs_hle_dispatch(*this))

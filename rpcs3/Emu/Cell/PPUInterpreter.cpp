@@ -7289,6 +7289,32 @@ auto UNK()
 			}
 #endif
 
+#if defined(__EMSCRIPTEN__)
+			{
+				const u32 lr32 = static_cast<u32>(ppu.lr) & ~3u;
+				u32 cs[6]{};
+				if (lr32 >= 0x10018u && vm::check_addr(lr32 - 20, vm::page_readable, 24))
+				{
+					for (int k = 0; k < 6; k++) cs[k] = +vm::_ref<be_t<u32>>(lr32 - 20 + k * 4);
+				}
+				u32 at[4]{};
+				if (ppu.cia >= 0x10000u && vm::check_addr(ppu.cia, vm::page_readable, 16))
+				{
+					for (int k = 0; k < 4; k++) at[k] = +vm::_ref<be_t<u32>>(ppu.cia + k * 4);
+				}
+				extern char g_boot_last_tty[384];
+				extern std::atomic<u32> g_boot_tty_count;
+				std::snprintf(g_boot_last_tty, sizeof(g_boot_last_tty),
+					"PPU-UNK id=%x cia=%x op=%08x lr=%x r2=%x r3=%x r4=%x r12=%x at=[%08x,%08x,%08x,%08x] cs=[%08x,%08x,%08x,%08x,%08x,%08x]",
+					ppu.id, ppu.cia, op.opcode, lr32,
+					static_cast<u32>(ppu.gpr[2]), static_cast<u32>(ppu.gpr[3]),
+					static_cast<u32>(ppu.gpr[4]), static_cast<u32>(ppu.gpr[12]),
+					at[0], at[1], at[2], at[3],
+					cs[0], cs[1], cs[2], cs[3], cs[4], cs[5]);
+				g_boot_tty_count.fetch_add(1, std::memory_order_relaxed);
+				printf("[%s]\n", g_boot_last_tty);
+			}
+#endif
 			fmt::throw_exception("Unknown/Illegal opcode: 0x%08x at 0x%x", op.opcode, ppu.cia);
 		};
 	}
