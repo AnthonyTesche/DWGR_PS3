@@ -10,6 +10,9 @@
 
 LOG_CHANNEL(sys_tty);
 
+std::atomic<u32> g_boot_tty_count{0};
+char g_boot_last_tty[384]{};
+
 extern fs::file g_tty;
 extern atomic_t<s64> g_tty_size;
 extern std::array<std::deque<std::string>, 16> g_tty_input;
@@ -105,6 +108,40 @@ error_code sys_tty_write([[maybe_unused]] ppu_thread& ppu, s32 ch, vm::cptr<char
 		if (!vm::try_access(buf.addr(), msg.data(), len, false))
 		{
 			msg.clear();
+		}
+		else if (!msg.empty())
+		{
+			g_boot_tty_count.fetch_add(1, std::memory_order_relaxed);
+			char clean[192]{};
+			usz dst = 0;
+			for (char c : msg)
+			{
+				if (dst >= sizeof(clean) - 1) break;
+				if (c == '\r' || c == '\n' || c == '\t') clean[dst++] = ' ';
+				else if (static_cast<unsigned char>(c) >= 32 && static_cast<unsigned char>(c) < 127) clean[dst++] = c;
+			}
+			clean[dst] = '\0';
+			if (dst > 0)
+			{
+				// Append to rolling tail buffer so transient messages (e.g. tty #15) are never overwritten.
+				constexpr usz kCap = sizeof(g_boot_last_tty) - 1;
+				const usz cur = std::strlen(g_boot_last_tty);
+				const usz add = dst + (cur ? 3 : 0);
+				if (cur + add > kCap)
+				{
+					const usz drop = (cur + add) - kCap;
+					if (drop < cur)
+					{
+						std::memmove(g_boot_last_tty, g_boot_last_tty + drop, cur - drop + 1);
+					}
+					else
+					{
+						g_boot_last_tty[0] = '\0';
+					}
+				}
+				if (g_boot_last_tty[0]) std::strncat(g_boot_last_tty, " | ", kCap - std::strlen(g_boot_last_tty));
+				std::strncat(g_boot_last_tty, clean, kCap - std::strlen(g_boot_last_tty));
+			}
 		}
 	}
 

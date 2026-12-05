@@ -470,11 +470,27 @@ error_code sys_event_queue_tryreceive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sy
 	return CELL_OK;
 }
 
+#if defined(__EMSCRIPTEN__)
+std::atomic<u32> g_boot_evq9_stage{0};
+std::atomic<u32> g_boot_evq9_calls{0};
+std::atomic<u32> g_boot_evq9_loops{0};
+std::atomic<u32> g_boot_evq9_id{0};
+std::atomic<u64> g_boot_evq9_timeout{0};
+#endif
+
 error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_event_t> dummy_event, u64 timeout)
 {
 	ppu.state += cpu_flag::wait;
 
 #if defined(__EMSCRIPTEN__)
+	const bool trace_p9 = (ppu.id == 0x01000009u);
+	if (trace_p9)
+	{
+		g_boot_evq9_calls.fetch_add(1, std::memory_order_relaxed);
+		g_boot_evq9_id.store(equeue_id, std::memory_order_relaxed);
+		g_boot_evq9_timeout.store(timeout, std::memory_order_relaxed);
+		g_boot_evq9_stage.store(1, std::memory_order_relaxed);
+	}
 	{
 		static atomic_t<u64> s_total{0};
 		const u64 cnt = ++s_total;
@@ -545,6 +561,13 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 	// If cancelled, gpr[3] will be non-zero. Other registers must contain event data.
 	while (auto state = +ppu.state)
 	{
+#if defined(__EMSCRIPTEN__)
+		if (trace_p9)
+		{
+			g_boot_evq9_loops.fetch_add(1, std::memory_order_relaxed);
+			g_boot_evq9_stage.store(4, std::memory_order_relaxed);
+		}
+#endif
 		if (state & cpu_flag::signal && ppu.state.test_and_reset(cpu_flag::signal))
 		{
 			break;
@@ -578,8 +601,14 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 
 		if (timeout)
 		{
+#if defined(__EMSCRIPTEN__)
+			if (trace_p9) g_boot_evq9_stage.store(5, std::memory_order_relaxed);
+#endif
 			if (lv2_obj::wait_timeout(timeout, &ppu))
 			{
+#if defined(__EMSCRIPTEN__)
+				if (trace_p9) g_boot_evq9_stage.store(6, std::memory_order_relaxed);
+#endif
 				// Wait for rescheduling
 				if (ppu.check_state())
 				{
@@ -608,10 +637,19 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 		}
 		else
 		{
+#if defined(__EMSCRIPTEN__)
+			if (trace_p9) g_boot_evq9_stage.store(7, std::memory_order_relaxed);
+#endif
 			ppu.state.wait(state, atomic_wait_timeout{15000000}); // wasm lost-wakeup guard
+#if defined(__EMSCRIPTEN__)
+			if (trace_p9) g_boot_evq9_stage.store(8, std::memory_order_relaxed);
+#endif
 		}
 	}
 
+#if defined(__EMSCRIPTEN__)
+	if (trace_p9) g_boot_evq9_stage.store(9, std::memory_order_relaxed);
+#endif
 	return not_an_error(ppu.gpr[3]);
 }
 

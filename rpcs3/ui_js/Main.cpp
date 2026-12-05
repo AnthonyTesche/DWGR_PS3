@@ -166,6 +166,13 @@ extern std::atomic<std::uint32_t> g_webgpu_clear_color;
 extern std::atomic<std::uint32_t> g_boot_fs_open_count;
 extern std::atomic<std::uint32_t> g_boot_fs_last_err;
 extern char g_boot_last_fs_path[64];
+extern std::atomic<u32> g_boot_tty_count;
+extern char g_boot_last_tty[384];
+extern std::atomic<u32> g_boot_evq9_stage;
+extern std::atomic<u32> g_boot_evq9_calls;
+extern std::atomic<u32> g_boot_evq9_loops;
+extern std::atomic<u32> g_boot_evq9_id;
+extern std::atomic<u64> g_boot_evq9_timeout;
 // Count of VARIED (real on-screen content) composites — stays 0 through the
 // all-black/navy boot, non-zero once the game is actually VISIBLE. This is the
 // signal the loading gauge uses to hide (flip_count alone fires on boot's black
@@ -611,11 +618,11 @@ namespace
 		next_live_sample = now + std::chrono::milliseconds(250);
 		live_snapshot.clear();
 		{
-			char lv2diag[128]{};
+			char lv2diag[768]{};
 			const auto* p0 = lv2_obj::get_running_ppu(0);
 			const auto* p1 = lv2_obj::get_running_ppu(1);
 			const auto* p2 = lv2_obj::get_running_ppu(2);
-			std::snprintf(lv2diag, sizeof(lv2diag), " lv2[q=%x>%x>%x flips=%llu cf=%u rsx(d=%llu c=%llu cmd=%u prim=%u v=%u %ux%u clr=%08x) fs(#%u err=%x %s)]",
+			std::snprintf(lv2diag, sizeof(lv2diag), " lv2[q=%x>%x>%x flips=%llu cf=%u rsx(d=%llu c=%llu cmd=%u prim=%u v=%u %ux%u clr=%08x) fs(#%u err=%x %s) evq9(s=%u c=%u l=%u id=%x t=%llu) tty(#%u %s)]",
 				p0 ? p0->id : 0u, p1 ? p1->id : 0u, p2 ? p2->id : 0u,
 				static_cast<unsigned long long>(g_webgpu_flip_count.load(std::memory_order_relaxed)),
 				g_webgpu_content_frames.load(std::memory_order_relaxed),
@@ -629,7 +636,14 @@ namespace
 				g_webgpu_clear_color.load(std::memory_order_relaxed),
 				g_boot_fs_open_count.load(std::memory_order_relaxed),
 				g_boot_fs_last_err.load(std::memory_order_relaxed),
-				g_boot_last_fs_path);
+				g_boot_last_fs_path,
+				g_boot_evq9_stage.load(std::memory_order_relaxed),
+				g_boot_evq9_calls.load(std::memory_order_relaxed),
+				g_boot_evq9_loops.load(std::memory_order_relaxed),
+				g_boot_evq9_id.load(std::memory_order_relaxed),
+				static_cast<unsigned long long>(g_boot_evq9_timeout.load(std::memory_order_relaxed)),
+				g_boot_tty_count.load(std::memory_order_relaxed),
+				g_boot_last_tty);
 			live_snapshot += lv2diag;
 		}
 		for (u32 i = 0; i < 16; i++)
@@ -766,6 +780,16 @@ namespace
 	long getLastSleepMicroseconds() { return g_lastSleepMicroseconds; }
 }
 
+extern void setWasmGamepadState(uint32_t d1, uint32_t d2, uint32_t lx, uint32_t ly, uint32_t rx, uint32_t ry);
+
+namespace
+{
+	void setGamepadState(uint32_t d1, uint32_t d2, uint32_t lx, uint32_t ly, uint32_t rx, uint32_t ry)
+	{
+		setWasmGamepadState(d1, d2, lx, ly, rx, ry);
+	}
+}
+
 EMSCRIPTEN_BINDINGS(rpcs3_js_module)
 {
 	emscripten::function("bootElf",                 &bootElf);
@@ -793,6 +817,7 @@ EMSCRIPTEN_BINDINGS(rpcs3_js_module)
 	emscripten::function("setMinDrawIntervalMs",    &setMinDrawIntervalMs);
 	emscripten::function("setMaxTextureUploadsPerFrame", &setMaxTextureUploadsPerFrame);
 	emscripten::function("getLastSleepMicroseconds", &getLastSleepMicroseconds);
+	emscripten::function("setGamepadState",          &setGamepadState);
 #ifdef HAS_WEBGPU
 	emscripten::function("initVmWebGPU",            &initVmWebGPU);
 	emscripten::function("recreateWebGPUDevice",    &recreateWebGPUDevice);

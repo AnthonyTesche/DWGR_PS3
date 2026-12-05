@@ -2334,6 +2334,9 @@ void ppu_thread::cpu_task()
 #endif
 			cmd_pop();
 
+#ifdef __EMSCRIPTEN__
+			if (wasm_main_ppu) g_boot_main_worker_stage.store(0xa10, std::memory_order_relaxed);
+#endif
 			ppu_initialize();
 
 			if (Emu.IsStopped())
@@ -2341,6 +2344,9 @@ void ppu_thread::cpu_task()
 				return;
 			}
 
+#ifdef __EMSCRIPTEN__
+			if (wasm_main_ppu) g_boot_main_worker_stage.store(0xa20, std::memory_order_relaxed);
+#endif
 			spu_cache::initialize();
 
 #ifdef __APPLE__
@@ -2354,6 +2360,9 @@ void ppu_thread::cpu_task()
 
 			// Wait until the progress dialog is closed.
 			// We don't want to open a cell dialog while a native progress dialog is still open.
+#ifdef __EMSCRIPTEN__
+			if (wasm_main_ppu) g_boot_main_worker_stage.store(0xa30, std::memory_order_relaxed);
+#endif
 			while (u32 v = g_progr_ptotal)
 			{
 				if (Emu.IsStopped())
@@ -2363,6 +2372,9 @@ void ppu_thread::cpu_task()
 
 				g_progr_ptotal.wait(v);
 			}
+#ifdef __EMSCRIPTEN__
+			if (wasm_main_ppu) g_boot_main_worker_stage.store(0xa40, std::memory_order_relaxed);
+#endif
 
 			g_fxo->get<progress_dialog_workaround>().show_overlay_message_only = true;
 
