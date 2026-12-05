@@ -460,8 +460,8 @@ export let initRpcs3Module = async function () {
             const idbfs = Rpcs3Module.IDBFS || fs?.filesystems?.IDBFS;
             if (fs && idbfs) {
                 const gameDataPath = `${HDD0_MOUNT}/game/BLUS31197DATA`;
-                const gameDataExists = () => {
-                    try { fs.stat(gameDataPath); return true; } catch { return false; }
+                const pathExists = (path: string) => {
+                    try { fs.stat(path); return true; } catch { return false; }
                 };
                 for (const dir of ['/home', '/home/web_user', '/home/web_user/.config', '/home/web_user/.config/rpcs3', HDD0_MOUNT]) {
                     try { fs.mkdir(dir); } catch { /* exists */ }
@@ -471,7 +471,7 @@ export let initRpcs3Module = async function () {
                     fs.syncfs(true, (err: any) => {
                         if (err) console.warn('[IDBFS] Initial syncfs(true) error:', err);
                         else {
-                            const hasD3 = gameDataExists();
+                            const hasD3 = pathExists(gameDataPath);
                             console.log(`[IDBFS] dev_hdd0 mounted & restored (BLUS31197DATA=${hasD3})`);
                         }
                         resolve();
@@ -541,7 +541,7 @@ export let initRpcs3Module = async function () {
                         try { fs.mkdir(d); } catch { /* exists */ }
                     }
                     const sfoPath = `${gdRoot}/PARAM.SFO`;
-                    if (!fs.analyzePath(sfoPath).exists) {
+                    if (!pathExists(sfoPath)) {
                         const sfo = buildPs3ParamSfo([
                             { key: 'APP_VER', str: '01.00', maxLen: 8 },
                             { key: 'ATTRIBUTE', u32: 0, maxLen: 4 },
@@ -573,7 +573,7 @@ export let initRpcs3Module = async function () {
                 // first save. Persist the seed now and checkpoint later writes.
                 syncToIdb();
                 window.setInterval(() => {
-                    if (gameDataExists()) syncToIdb();
+                    if (pathExists(gameDataPath)) syncToIdb();
                 }, 60000);
             }
         } catch (e) {
