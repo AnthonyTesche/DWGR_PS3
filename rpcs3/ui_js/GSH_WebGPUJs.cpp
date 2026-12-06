@@ -25,7 +25,7 @@ extern std::atomic<uint32_t> g_webgpu_tex_w;
 extern std::atomic<uint32_t> g_webgpu_tex_h;
 extern std::atomic<uint32_t> g_webgpu_tex_pitch;
 extern std::atomic<uint64_t> g_webgpu_tex_flip;
-extern "C" char g_webgpu_frame_diag[768] = "";
+extern "C" char g_webgpu_frame_diag[1024] = "";
 
 namespace
 {
@@ -671,6 +671,19 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
 	m_queue.WriteTexture(&dst, &whitePx, 4, &lay, &ext);
 	m_whiteView = m_whiteTex.CreateView();
 
+	// Neutral black YUV fallback for the known three-plane startup shader. Keep
+	// the general invalid-texture fallback white for shaders that expect identity.
+	m_videoYTex = m_device.CreateTexture(&wtd);
+	m_videoChromaTex = m_device.CreateTexture(&wtd);
+	const uint8_t blackY[4] = {0, 0, 0, 255};
+	const uint8_t neutralChroma[4] = {128, 128, 128, 255};
+	dst.texture = m_videoYTex;
+	m_queue.WriteTexture(&dst, blackY, sizeof(blackY), &lay, &ext);
+	dst.texture = m_videoChromaTex;
+	m_queue.WriteTexture(&dst, neutralChroma, sizeof(neutralChroma), &lay, &ext);
+	m_videoYView = m_videoYTex.CreateView();
+	m_videoChromaView = m_videoChromaTex.CreateView();
+
 	// 16-byte dummy FP storage buffer for untextured/fallback draws
 	const uint32_t zero4[4] = {0, 0, 0, 0};
 	wgpu::BufferDescriptor dbd = {};
@@ -1052,6 +1065,12 @@ bool CGSH_WebGPUJs::Render()
 				}
 
 				if (cmd.vertex_count == 0 || !m_rsxVbuf) continue;
+				constexpr uint64_t yuv_startup_opcode_sequence = 0x0f860450575c1057ull;
+				const bool neutral_video_fallback = cmd.fp_inst_count == 11 &&
+					cmd.fp_tex_sample_mask == 0x7u && cmd.fp_opcode_sequence == yuv_startup_opcode_sequence &&
+					(cmd.tex_enabled_mask & 0x7u) == 0x7u &&
+					cmd.tex_key[0] == 0 && cmd.tex_key[1] == 0 && cmd.tex_key[2] == 0 &&
+					cmd.tex_rsx_addr[0] == 0 && cmd.tex_rsx_addr[1] == 0 && cmd.tex_rsx_addr[2] == 0;
 				const uint32_t dynOffset = dIdx * kDrawUniStride;
 				++dIdx;
 
@@ -1071,7 +1090,11 @@ bool CGSH_WebGPUJs::Render()
 				for (uint32_t u = 0; u < kWgpuMaxFragTextures; ++u)
 				{
 					wgpu::TextureView tv = m_whiteView;
-					bool foundView = false;
+					bool foundView = neutral_video_fallback && u < 3;
+					if (foundView)
+					{
+						tv = u == 0 ? m_videoYView : m_videoChromaView;
+					}
 					const uint32_t taddr = cmd.tex_rsx_addr[u];
 					// Prefer live RTT surface if this unit points to another RSX surface (avoiding self-sampling).
 					if (taddr != 0 && taddr != cmd.surface_addr)
@@ -1094,7 +1117,6 @@ bool CGSH_WebGPUJs::Render()
 					bge[1 + u].binding = 1 + u;
 					bge[1 + u].textureView = tv;
 				}
-
 				wgpu::Buffer fpBuf = m_dummyFpBuf;
 				if (cmd.fp_hash != 0)
 				{
@@ -1155,9 +1177,7 @@ bool CGSH_WebGPUJs::Render()
 
 			// Compact frame telemetry for diagnosing rendering pipeline.
 			uint32_t clrCnt = 0, fpOk = 0, fp16Cnt = 0, texOk = 0, rttBindCnt = 0;
-			const WgpuDrawCmd* sampleCmd = nullptr;
 			const WgpuDrawCmd* presentCmd = nullptr;
-			uint32_t sampleSurf = 0;
 			uint32_t uniqueSurfs[4]{};
 			uint32_t uniqueSurfDraws[4]{};
 			uint32_t nUnique = 0;
@@ -1168,7 +1188,6 @@ bool CGSH_WebGPUJs::Render()
 				if (slot == nUnique && nUnique < 4) { uniqueSurfs[nUnique] = c.surface_addr; uniqueSurfDraws[nUnique] = 0; nUnique++; }
 				if (c.is_clear) { clrCnt++; continue; }
 				if (slot < 4) uniqueSurfDraws[slot]++;
-				if (!sampleCmd && c.vertex_count >= 3) { sampleCmd = &c; sampleSurf = c.surface_addr; }
 				if (c.vertex_count >= 3 && c.surface_addr == m_presentSurface) presentCmd = &c;
 				if (c.fp_hash != 0 && m_fpCache.count(c.fp_hash)) { fpOk++; if ((c.fp_shader_control & 0x40u) == 0u) fp16Cnt++; }
 				for (uint32_t u = 0; u < kWgpuMaxFragTextures; ++u)
@@ -1177,30 +1196,26 @@ bool CGSH_WebGPUJs::Render()
 					if (c.tex_key[u] != 0 && m_texCache.count(c.tex_key[u])) texOk++;
 				}
 			}
-			char vbuf[160] = "-";
-			if (sampleCmd && sampleCmd->first_vertex + 2 < m_activeFrame.vertices.size())
+			char vbuf[192] = "g=-";
+			if (presentCmd && presentCmd->first_vertex + 2 < m_activeFrame.vertices.size())
 			{
-				const auto& v0 = m_activeFrame.vertices[sampleCmd->first_vertex];
-				const auto& v1 = m_activeFrame.vertices[sampleCmd->first_vertex + 1];
-				const auto& v2 = m_activeFrame.vertices[sampleCmd->first_vertex + 2];
+				const auto& v0 = m_activeFrame.vertices[presentCmd->first_vertex];
+				const auto& v2 = m_activeFrame.vertices[presentCmd->first_vertex + 2];
 				const float iw = (std::fabs(v0.pos[3]) > 1e-6f) ? (1.0f / v0.pos[3]) : 1.0f;
 				const float iw2 = (std::fabs(v2.pos[3]) > 1e-6f) ? (1.0f / v2.pos[3]) : 1.0f;
 				std::snprintf(vbuf, sizeof(vbuf),
-					"s=%x(%ux%u) tm=%x sk=%x d=%u/%u/%u c=%u b=%u a=%u fp=%llx p0=(%.1f,%.1f,%.1f) p2=(%.1f,%.1f,%.1f) col=(%.1f,%.1f,%.1f,%.1f)",
-					sampleSurf, sampleCmd->surf_w, sampleCmd->surf_h,
-					sampleCmd->tex_all_enabled_mask, sampleCmd->tex_skip_fmt,
-					sampleCmd->depth_test ? 1u : 0u, sampleCmd->depth_write ? 1u : 0u, sampleCmd->depth_func,
-					static_cast<unsigned>(sampleCmd->cull_mode), static_cast<unsigned>(sampleCmd->blend_mode),
-					sampleCmd->alpha_test ? 1u : 0u,
-					static_cast<unsigned long long>(sampleCmd->fp_hash & 0xFFFFull),
+					"g=%u/%u vp=%u,%u,%u,%u s=%x(%ux%u) p0=(%.1f,%.1f,%.1f) p2=(%.1f,%.1f,%.1f)",
+					presentCmd->vertex_count, presentCmd->first_vertex,
+					presentCmd->vp_x, presentCmd->vp_y, presentCmd->vp_w, presentCmd->vp_h,
+					presentCmd->surface_addr, presentCmd->surf_w, presentCmd->surf_h,
 					v0.pos[0] * iw, v0.pos[1] * iw, v0.pos[2] * iw,
-					v2.pos[0] * iw2, v2.pos[1] * iw2, v2.pos[2] * iw2,
-					v0.col0[0], v0.col0[1], v0.col0[2], v0.col0[3]);
+					v2.pos[0] * iw2, v2.pos[1] * iw2, v2.pos[2] * iw2);
 			}
-			char pbuf[384] = "p=-";
+			// Hold three complete texture-register snapshots plus shader metadata.
+			char pbuf[512] = "p=-";
 			if (presentCmd)
 			{
-				std::snprintf(pbuf, sizeof(pbuf), "p=%u/%u/%u c=%u b=%u a=%u tm=%x sk=%x(u%u %ux%u@%x f%x raw=%x/%x/%x/%x) t0=%x/%x/%x/%x@%u/%u/%u/%u t1=%x/%x/%x/%x@%u/%u/%u/%u t2=%x/%x/%x/%x@%u/%u/%u/%u fp=%llx fc=%x fn=%u ft=%x fo=%x",
+				std::snprintf(pbuf, sizeof(pbuf), "p=%u/%u/%u c=%u b=%u a=%u tm=%x sk=%x(u%u %ux%u@%x f%x raw=%x/%x/%x/%x) t0=%x/%x/%x/%x@%u/%u/%u/%u t1=%x/%x/%x/%x@%u/%u/%u/%u t2=%x/%x/%x/%x@%u/%u/%u/%u fp=%llx fc=%x fn=%u ft=%x fo=%x fq=%llx",
 					presentCmd->depth_test ? 1u : 0u, presentCmd->depth_write ? 1u : 0u,
 					presentCmd->depth_func, static_cast<unsigned>(presentCmd->cull_mode),
 					static_cast<unsigned>(presentCmd->blend_mode), presentCmd->alpha_test ? 1u : 0u,
@@ -1217,7 +1232,8 @@ bool CGSH_WebGPUJs::Render()
 					presentCmd->tex_debug_write_seq[2][0], presentCmd->tex_debug_write_seq[2][1], presentCmd->tex_debug_write_seq[2][2], presentCmd->tex_debug_write_seq[2][3],
 					static_cast<unsigned long long>(presentCmd->fp_hash & 0xFFFFull),
 					presentCmd->fp_shader_control, presentCmd->fp_inst_count,
-					presentCmd->fp_tex_sample_mask, presentCmd->fp_output_mask);
+					presentCmd->fp_tex_sample_mask, presentCmd->fp_output_mask,
+					static_cast<unsigned long long>(presentCmd->fp_opcode_sequence));
 			}
 			std::snprintf(g_webgpu_frame_diag, sizeof(g_webgpu_frame_diag),
 				"WGP[pres=%x flip=%x last=%x ns=%zu dr=%u cl=%u v=%zu fp=%u/%u(h=%u) tx=%u rtt=%u s0=%x:%u s1=%x:%u s2=%x:%u %s %s]",

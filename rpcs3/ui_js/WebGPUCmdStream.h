@@ -97,6 +97,7 @@ struct WgpuDrawCmd
 	uint32_t fp_inst_count = 0;
 	uint32_t fp_tex_sample_mask = 0;
 	uint32_t fp_output_mask = 0;
+	uint64_t fp_opcode_sequence = 0; // first 10 opcodes, packed as 6 bits each
 
 	// Viewport
 	uint32_t vp_x = 0;

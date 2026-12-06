@@ -102,6 +102,10 @@ private:
 	wgpu::Buffer          m_dummyFpBuf;
 	wgpu::Texture         m_whiteTex;
 	wgpu::TextureView     m_whiteView;
+	wgpu::Texture         m_videoYTex;
+	wgpu::Texture         m_videoChromaTex;
+	wgpu::TextureView     m_videoYView;
+	wgpu::TextureView     m_videoChromaView;
 
 	// GPU caches for decoded textures and RSX fragment program storage buffers
 	std::unordered_map<uint64_t, TexGpuEntry> m_texCache;
