@@ -30,7 +30,7 @@ bool WebAudioBackend::Open(std::string_view, AudioFreq, AudioSampleSize, AudioCh
 	Close();
 	m_sampling_rate = AudioFreq::FREQ_48K;
 	m_sample_size = AudioSampleSize::FLOAT;
-	m_channels = AudioChannelCnt::STEREO;
+	m_channels = static_cast<u32>(AudioChannelCnt::STEREO);
 	m_layout = audio_channel_layout::stereo;
 	{
 		std::lock_guard lock(m_cb_mutex);

@@ -228,6 +228,8 @@ option(OPTIMIZE_SIZE "Optimize for code size (-Oz)" OFF)
 if(OPTIMIZE_SIZE)
     target_compile_options(Rpcs3 PRIVATE -Oz)
     target_link_options(Rpcs3 PRIVATE -Oz)
+else()
+    target_compile_options(Rpcs3 PRIVATE -O3)
 endif()
 
 option(GSH_WEBGPU_VERBOSE_LOG "Compile WGPU_LOG printfs into the WebGPU backend (debug only)" ON)
@@ -241,6 +243,7 @@ target_link_options(Rpcs3 PRIVATE "-sEXPORT_NAME=Rpcs31024")
 # which deadlocks any worker that needs MAIN_THREAD_EM_ASM to proxy
 # back to main (Phase 2 disc-bridge diagnostic, every future worker).
 target_compile_options(Rpcs3 PRIVATE "-pthread")
+target_compile_options(Rpcs3 PRIVATE -msimd128)
 target_link_options(Rpcs3 PRIVATE "-pthread")
 # WASM tail-calls: the PPU interpreter dispatches each instruction via a tail-call chain
 # (PPUInterpreter.cpp RETURN_ macro → `return fn(...)`). Native optimizes this to a sibling
