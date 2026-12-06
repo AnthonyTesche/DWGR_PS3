@@ -797,8 +797,8 @@ namespace
 		return 0;
 #endif
 	}
-	// "Is the game actually VISIBLE yet?" — 0 all through boot (black/navy frames),
-	// non-zero once a real varied frame is composited. The loading gauge hides on this.
+	// Counts guest-content frames, excluding startup-only renderer keep-alives.
+	// The browser uses this to keep the loading overlay up through the video fallback.
 	int  getContentFrames()
 	{
 #ifdef HAS_WEBGPU

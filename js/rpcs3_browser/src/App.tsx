@@ -90,7 +90,7 @@ const BOOT_PROGRESS_DETAILS: Record<number, string> = {
   84: 'Thread PPU principal sinalizada pelo RSX',
   85: 'Thread PPU principal executando código do jogo',
   86: 'Liberando scheduler LV2 para acordar threads PS3',
-  87: 'Scheduler LV2 pronto; aguardando o primeiro quadro',
+  87: 'Scheduler ativo; inicializando a cena',
   390: 'Verificando o arquivo de imagem',
   391: 'Validando o tamanho do ISO',
   392: 'Arquivo ISO reconhecido',

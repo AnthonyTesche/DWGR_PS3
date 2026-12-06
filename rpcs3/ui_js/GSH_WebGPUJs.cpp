@@ -501,6 +501,7 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
           case 9u:  { in_val = v.tc5; }
           case 10u: { in_val = v.tc6; }
           case 11u: { in_val = v.tc7; }
+          case 13u: { in_val = v.tc0; } // GLSL interpreter maps RSX input 13 to in_regs[6] (tc0).
           case 14u: { in_val = select(vec4<f32>(-1.0), vec4<f32>(1.0), ff); }
           default:  { in_val = vec4<f32>(0.0, 0.0, 0.0, 1.0); }
         }
@@ -658,14 +659,8 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
 
     if ((uni.flags & 2u) != 0u) {
       out_col = R16[0];
-      if (out_col.x == 0.0 && out_col.y == 0.0 && out_col.z == 0.0 && out_col.w == 0.0) {
-        out_col = R32[0];
-      }
     } else {
       out_col = R32[0];
-      if (out_col.x == 0.0 && out_col.y == 0.0 && out_col.z == 0.0 && out_col.w == 0.0) {
-        out_col = R16[0];
-      }
     }
   }
 
@@ -1087,6 +1082,7 @@ bool CGSH_WebGPUJs::Render()
 			uint32_t activeSurfH = 0;
 			uint32_t dIdx = 0;
 			bool anyDraw = false;
+			bool anyContentDraw = false;
 
 			auto end_pass = [&]() {
 				if (pass)
@@ -1245,6 +1241,7 @@ bool CGSH_WebGPUJs::Render()
 
 				m_lastDrawnSurface = cmd.surface_addr;
 				anyDraw = true;
+				anyContentDraw = anyContentDraw || !neutral_video_fallback;
 			}
 
 			end_pass();
@@ -1252,6 +1249,9 @@ bool CGSH_WebGPUJs::Render()
 			if (anyDraw)
 			{
 				m_hasGpuFrame = true;
+			}
+			if (anyContentDraw)
+			{
 				g_webgpu_content_frames.fetch_add(1, std::memory_order_relaxed);
 			}
 			// Select presentation surface: exact flip buffer if rendered, else last drawn surface.
