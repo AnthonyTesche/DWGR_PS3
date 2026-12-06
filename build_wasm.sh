@@ -188,9 +188,12 @@ configure_and_build() {
     local webgpu="$1"
     local optsize="$2"
 
-    CMAKE_EXTRA_FLAGS=""
     if [ "$optsize" = "ON" ]; then
         CMAKE_EXTRA_FLAGS="-DCMAKE_C_FLAGS_RELEASE=-Oz -DCMAKE_CXX_FLAGS_RELEASE=-Oz"
+    else
+        # Set this on every configure. CMake caches the release flags between
+        # variants, so an earlier 512 MB -Oz build must not leak into 2048.
+        CMAKE_EXTRA_FLAGS="-DCMAKE_C_FLAGS_RELEASE=-O3 -DCMAKE_CXX_FLAGS_RELEASE=-O3"
     fi
 
     if "$CMAKE" --list-presets=configure 2>/dev/null | grep -q wasm-ninja; then
