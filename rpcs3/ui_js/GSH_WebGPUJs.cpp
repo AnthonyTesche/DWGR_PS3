@@ -36,9 +36,11 @@ namespace
 		uint32_t fp_inst_count; // number of vec4<u32> instruction slots in prog
 		float    alpha_ref;
 		uint32_t _pad0;
+		float texcoord_scale_bias[kWgpuMaxFragTextures][4];
+		float texcoord_clamp[kWgpuMaxFragTextures][4];
 	};
-	static_assert(sizeof(DrawUniformsGPU) == 16, "DrawUniformsGPU must be 16 bytes");
-	static constexpr uint32_t kDrawUniStride = 256u; // WebGPU minUniformBufferOffsetAlignment
+	static_assert(sizeof(DrawUniformsGPU) == 272, "DrawUniformsGPU must match WGSL uniform layout");
+	static constexpr uint32_t kDrawUniStride = 512u; // WebGPU minUniformBufferOffsetAlignment
 
 	wgpu::CompareFunction to_wgpu_compare(uint8_t fn)
 	{
@@ -236,6 +238,8 @@ struct DrawUniforms {
   fp_inst_count : u32,
   alpha_ref     : f32,
   _pad0         : u32,
+  texcoord_scale_bias : array<vec4<f32>, 8>,
+  texcoord_clamp : array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(0) var samp : sampler;
@@ -272,15 +276,22 @@ fn swizzle4(v : vec4<f32>, sw : u32) -> vec4<f32> {
 }
 
 fn sample_unit(unit : u32, uv : vec2<f32>, lod : f32) -> vec4<f32> {
+  let idx = min(unit, 7u);
+  let xform = uni.texcoord_scale_bias[idx];
+  var coord = uv * xform.xy + xform.zw;
+  if ((uni.flags & (1u << (16u + idx))) != 0u) {
+    let bounds = uni.texcoord_clamp[idx];
+    coord = clamp(coord, bounds.xy, bounds.zw);
+  }
   switch unit {
-    case 0u: { return textureSampleLevel(tex0, samp, uv, lod); }
-    case 1u: { return textureSampleLevel(tex1, samp, uv, lod); }
-    case 2u: { return textureSampleLevel(tex2, samp, uv, lod); }
-    case 3u: { return textureSampleLevel(tex3, samp, uv, lod); }
-    case 4u: { return textureSampleLevel(tex4, samp, uv, lod); }
-    case 5u: { return textureSampleLevel(tex5, samp, uv, lod); }
-    case 6u: { return textureSampleLevel(tex6, samp, uv, lod); }
-    case 7u: { return textureSampleLevel(tex7, samp, uv, lod); }
+    case 0u: { return textureSampleLevel(tex0, samp, coord, lod); }
+    case 1u: { return textureSampleLevel(tex1, samp, coord, lod); }
+    case 2u: { return textureSampleLevel(tex2, samp, coord, lod); }
+    case 3u: { return textureSampleLevel(tex3, samp, coord, lod); }
+    case 4u: { return textureSampleLevel(tex4, samp, coord, lod); }
+    case 5u: { return textureSampleLevel(tex5, samp, coord, lod); }
+    case 6u: { return textureSampleLevel(tex6, samp, coord, lod); }
+    case 7u: { return textureSampleLevel(tex7, samp, coord, lod); }
     default: { return vec4<f32>(1.0); }
   }
 }
@@ -604,7 +615,7 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
         case 0x28u, 0x2Du: { res = unpack4x8unorm(bitcast<u32>(s0.x)); }         // UPB / UPG
         case 0x29u: { res = vec4<f32>(bitcast<f32>(pack2x16snorm(s0.xy))); }     // PK16
         case 0x2Au: { res = unpack2x16snorm(bitcast<u32>(s0.x)).xyxy; }          // UP16
-        case 0x3Au: { res = s0 / vec4<f32>(select(s1.x, 1e-6, abs(s1.x) < 1e-6)); } // DIV
+        case 0x3Au: { res = s0 / vec4<f32>(s1.x); }                            // DIV
         case 0x3Bu: { res = s0 * inverseSqrt(max(abs(s1.x), 1e-12)); }              // DIVSQ
         default:    { res = s0; }
       }
@@ -1045,6 +1056,13 @@ bool CGSH_WebGPUJs::Render()
 					          ((cmd.tex_enabled_mask & 0xFu) << 4u) |
 					          (cmd.alpha_test ? 256u : 0u) |
 					          ((static_cast<uint32_t>(cmd.alpha_func) & 7u) << 9u);
+					for (uint32_t unit = 0; unit < kWgpuMaxFragTextures; ++unit)
+					{
+						std::memcpy(u.texcoord_scale_bias[unit], cmd.fp_texcoord_scale_bias[unit], sizeof(u.texcoord_scale_bias[unit]));
+						std::memcpy(u.texcoord_clamp[unit], cmd.fp_texcoord_clamp[unit], sizeof(u.texcoord_clamp[unit]));
+						if ((cmd.fp_texcoord_control[unit] & (1u << 17u)) != 0u)
+							u.flags |= 1u << (16u + unit);
+					}
 					u.fp_inst_count = hasFp ? fpIt->second.inst_count : 0u;
 					u.alpha_ref = cmd.alpha_ref;
 					std::memcpy(uniStaging.data() + static_cast<size_t>(dIdx) * kDrawUniStride, &u, sizeof(u));

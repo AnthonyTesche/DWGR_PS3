@@ -6,6 +6,7 @@
 #include "Emu/RSX/gcm_enums.h"
 #include "Emu/RSX/rsx_methods.h"
 #include "Emu/RSX/rsx_utils.h"
+#include "Emu/RSX/Program/program_util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -705,6 +706,7 @@ namespace
 	void populate_draw_state(WgpuDrawCmd& cmd, WgpuFrameCommands& frame,
 	                         std::unordered_set<uint64_t>& sent_tex_keys,
 	                         std::unordered_set<uint64_t>& sent_fp_hashes,
+	                         rsx::fragment_program_texture_config& fp_texture_params,
 	                         u32 surf_addr, u32 sw, u32 sh, u32 first_v, u32 vcount)
 	{
 		cmd.is_clear = false;
@@ -765,6 +767,17 @@ namespace
 		cmd.fp_hash = capture_fragment_program(frame, sent_fp_hashes, fp_ctrl,
 			cmd.fp_inst_count, cmd.fp_tex_sample_mask, cmd.fp_output_mask, cmd.fp_opcode_sequence);
 		cmd.fp_shader_control = fp_ctrl;
+		for (u32 u = 0; u < kWgpuMaxFragTextures; ++u)
+		{
+			if (!(cmd.tex_enabled_mask & (1u << u)))
+				continue;
+			const auto& params = fp_texture_params[u];
+			std::memcpy(cmd.fp_texcoord_scale_bias[u], params.scale, sizeof(float) * 2);
+			std::memcpy(cmd.fp_texcoord_scale_bias[u] + 2, params.bias, sizeof(float) * 2);
+			std::memcpy(cmd.fp_texcoord_clamp[u], params.clamp_min, sizeof(float) * 2);
+			std::memcpy(cmd.fp_texcoord_clamp[u] + 2, params.clamp_max, sizeof(float) * 2);
+			cmd.fp_texcoord_control[u] = params.control;
+		}
 
 		cmd.vp_x = rsx::method_registers.viewport_origin_x();
 		cmd.vp_y = rsx::method_registers.viewport_origin_y();
@@ -1128,7 +1141,7 @@ void WebGPUGSRender::end()
 				if (emitted >= 3)
 				{
 					WgpuDrawCmd cmd{};
-					populate_draw_state(cmd, frame, s_sent_tex_keys, s_sent_fp_hashes,
+					populate_draw_state(cmd, frame, s_sent_tex_keys, s_sent_fp_hashes, current_fragment_program.texture_params,
 					                    surf_addr, sw, sh, first_out, emitted);
 					frame.draws.push_back(cmd);
 				}
@@ -1278,7 +1291,7 @@ void WebGPUGSRender::end()
 				if (emitted >= 3u)
 				{
 					WgpuDrawCmd cmd{};
-					populate_draw_state(cmd, frame, s_sent_tex_keys, s_sent_fp_hashes,
+					populate_draw_state(cmd, frame, s_sent_tex_keys, s_sent_fp_hashes, current_fragment_program.texture_params,
 					                    surf_addr, sw, sh, first_out, emitted);
 					frame.draws.push_back(cmd);
 				}

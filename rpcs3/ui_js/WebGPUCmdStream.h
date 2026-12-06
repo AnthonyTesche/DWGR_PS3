@@ -99,6 +99,15 @@ struct WgpuDrawCmd
 	uint32_t fp_tex_sample_mask = 0;
 	uint32_t fp_output_mask = 0;
 	uint64_t fp_opcode_sequence = 0; // first 10 opcodes, packed as 6 bits each
+	// RSX fragment sampler coordinate transform: scale.xy, bias.xy, clamp bounds, and control flags.
+	float fp_texcoord_scale_bias[kWgpuMaxFragTextures][4] = {
+		{1.f, 1.f, 0.f, 0.f}, {1.f, 1.f, 0.f, 0.f},
+		{1.f, 1.f, 0.f, 0.f}, {1.f, 1.f, 0.f, 0.f},
+		{1.f, 1.f, 0.f, 0.f}, {1.f, 1.f, 0.f, 0.f},
+		{1.f, 1.f, 0.f, 0.f}, {1.f, 1.f, 0.f, 0.f},
+	};
+	float fp_texcoord_clamp[kWgpuMaxFragTextures][4] = {};
+	uint32_t fp_texcoord_control[kWgpuMaxFragTextures] = {};
 
 	// Viewport
 	uint32_t vp_x = 0;
