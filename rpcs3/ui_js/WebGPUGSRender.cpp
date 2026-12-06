@@ -147,6 +147,11 @@ namespace
 		return safe_rsx_addr(rsx::method_registers.surface_offset(idx), rsx::method_registers.surface_dma(idx), 4u);
 	}
 
+	u32 get_active_depth_surface_addr()
+	{
+		return safe_rsx_addr(rsx::method_registers.surface_z_offset(), rsx::method_registers.surface_z_dma(), 4u);
+	}
+
 	void read_vertex_attr(const u8* ptr, rsx::vertex_base_type type, u8 count, float out[4],
 	                      float def0, float def1, float def2, float def3)
 	{
@@ -253,8 +258,9 @@ namespace
 
 	void decode_dxt_color_block(const u8* blk, u8 rgb[16][4], bool allow_transparent)
 	{
-		const u32 c0 = (u32(blk[0]) << 8) | blk[1];
-		const u32 c1 = (u32(blk[2]) << 8) | blk[3];
+		// S3TC/DXT blocks on RSX (NV40) store RGB565 endpoints and 2-bit indices in little-endian order.
+		const u32 c0 = u32(blk[0]) | (u32(blk[1]) << 8);
+		const u32 c1 = u32(blk[2]) | (u32(blk[3]) << 8);
 		const u32 bits = u32(blk[4]) | (u32(blk[5]) << 8) | (u32(blk[6]) << 16) | (u32(blk[7]) << 24);
 		u8 pal[4][4];
 		pal[0][0] = static_cast<u8>(((c0 >> 11) & 0x1Fu) << 3);
@@ -703,6 +709,7 @@ namespace
 	{
 		cmd.is_clear = false;
 		cmd.surface_addr = surf_addr;
+		cmd.depth_addr = get_active_depth_surface_addr();
 		cmd.surf_w = sw;
 		cmd.surf_h = sh;
 		cmd.first_vertex = first_v;
@@ -765,7 +772,21 @@ namespace
 		cmd.vp_h = rsx::method_registers.viewport_height();
 
 		cmd.blend_mode = classify_blend_mode();
+		cmd.blend_enabled = rsx::method_registers.blend_enabled();
+		{
+			const u32 sf_reg = rsx::method_registers.registers[NV4097_SET_BLEND_FUNC_SFACTOR];
+			const u32 df_reg = rsx::method_registers.registers[NV4097_SET_BLEND_FUNC_DFACTOR];
+			cmd.blend_sf_rgb = static_cast<uint16_t>(sf_reg & 0xFFFFu);
+			cmd.blend_sf_a   = static_cast<uint16_t>((sf_reg >> 16u) & 0xFFFFu);
+			cmd.blend_df_rgb = static_cast<uint16_t>(df_reg & 0xFFFFu);
+			cmd.blend_df_a   = static_cast<uint16_t>((df_reg >> 16u) & 0xFFFFu);
+		}
 		cmd.cull_mode = classify_cull_mode();
+		cmd.color_write_mask =
+			(rsx::method_registers.color_mask_r(0) ? 1u : 0u) |
+			(rsx::method_registers.color_mask_g(0) ? 2u : 0u) |
+			(rsx::method_registers.color_mask_b(0) ? 4u : 0u) |
+			(rsx::method_registers.color_mask_a(0) ? 8u : 0u);
 		cmd.depth_test = rsx::method_registers.depth_test_enabled();
 		cmd.depth_write = rsx::method_registers.depth_write_enabled();
 		cmd.depth_func = static_cast<u8>(rsx::method_registers.registers[NV4097_SET_DEPTH_FUNC] & 7u);
@@ -809,7 +830,7 @@ void WebGPUGSRender::end()
 	const bool cull_all = rsx::method_registers.cull_face_enabled() &&
 	                      rsx::method_registers.registers[NV4097_SET_CULL_FACE] == CELL_GCM_FRONT_AND_BACK;
 
-	constexpr size_t kMaxFrameVerts = 120000;
+	constexpr size_t kMaxFrameVerts = 400000;
 
 	// Build RSX Vertex Program execution context for this draw.
 	auto build_vp_ctx = [&]() -> rsx_vp_cpu::ExecContext {
@@ -1427,6 +1448,7 @@ void WebGPUGSRender::clear_surface(u32 arg)
 			? std::clamp(static_cast<float>(zclear_raw) / 16777215.0f, 0.0f, 1.0f)
 			: std::clamp(static_cast<float>(zclear_raw & 0xFFFFu) / 65535.0f, 0.0f, 1.0f);
 		cmd.surface_addr = surf_addr;
+		cmd.depth_addr = get_active_depth_surface_addr();
 		cmd.surf_w = w;
 		cmd.surf_h = h;
 		frame.draws.push_back(cmd);

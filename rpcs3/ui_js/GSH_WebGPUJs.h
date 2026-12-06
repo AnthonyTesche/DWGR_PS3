@@ -52,6 +52,15 @@ private:
 		wgpu::TextureView view;
 	};
 
+	struct DepthTarget
+	{
+		wgpu::Texture     depthTex;
+		wgpu::TextureView depthView;
+		uint32_t          width = 0;
+		uint32_t          height = 0;
+		bool              initialized = false;
+	};
+
 	struct FpGpuEntry
 	{
 		wgpu::Buffer buf;
@@ -61,6 +70,7 @@ private:
 	void InitRsxPipelineResources();
 	wgpu::RenderPipeline GetOrCreateRsxPipeline(const WgpuDrawCmd& cmd);
 	SurfaceTarget* GetOrCreateSurface(uint32_t addr, uint32_t w, uint32_t h);
+	DepthTarget* GetOrCreateDepthSurface(uint32_t addr, uint32_t w, uint32_t h);
 
 	wgpu::Device m_device;
 	wgpu::Queue m_queue;
@@ -87,10 +97,11 @@ private:
 	wgpu::BindGroupLayout m_rsxBGL;
 	wgpu::PipelineLayout  m_rsxPipelineLayout;
 	wgpu::Sampler         m_rsxSampler;
-	std::unordered_map<uint32_t, wgpu::RenderPipeline> m_rsxPipelines;
+	std::unordered_map<uint64_t, wgpu::RenderPipeline> m_rsxPipelines;
 
-	// Per-RSX-surface-address RTT cache (color + depth)
+	// Per-RSX-surface-address RTT cache (color) and separate zeta-address depth cache
 	std::unordered_map<uint32_t, SurfaceTarget> m_surfaces;
+	std::unordered_map<uint32_t, DepthTarget>   m_depthSurfaces;
 	uint32_t              m_lastDrawnSurface = 0;
 	uint32_t              m_presentSurface = 0;
 

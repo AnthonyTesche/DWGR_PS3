@@ -10,6 +10,7 @@
 #include <vector>
 
 #ifdef HAS_WEBGPU
+#include <emscripten/em_asm.h>
 #include <emscripten/heap.h>
 // Front display-buffer descriptor published by WebGPUGSRender::flip() on the RSX worker.
 extern std::atomic<uint64_t> g_webgpu_flip_count;
@@ -54,14 +55,62 @@ namespace
 		}
 	}
 
-	uint32_t make_pipeline_key(const WgpuDrawCmd& cmd)
+	uint8_t encode_rsx_blend_factor(uint16_t f)
 	{
-		const uint32_t b  = static_cast<uint32_t>(cmd.blend_mode) & 7u;
-		const uint32_t c  = static_cast<uint32_t>(cmd.cull_mode) & 3u;
-		const uint32_t dt = cmd.depth_test ? 1u : 0u;
-		const uint32_t dw = cmd.depth_write ? 1u : 0u;
-		const uint32_t df = dt ? (cmd.depth_func & 7u) : 7u;
-		return b | (c << 3u) | (dt << 5u) | (dw << 6u) | (df << 7u);
+		switch (f)
+		{
+		case 0x0000u: return 0u;  // ZERO
+		case 0x0001u: return 1u;  // ONE
+		case 0x0300u: return 2u;  // SRC_COLOR
+		case 0x0301u: return 3u;  // ONE_MINUS_SRC_COLOR
+		case 0x0302u: return 4u;  // SRC_ALPHA
+		case 0x0303u: return 5u;  // ONE_MINUS_SRC_ALPHA
+		case 0x0304u: return 6u;  // DST_ALPHA
+		case 0x0305u: return 7u;  // ONE_MINUS_DST_ALPHA
+		case 0x0306u: return 8u;  // DST_COLOR
+		case 0x0307u: return 9u;  // ONE_MINUS_DST_COLOR
+		case 0x0308u: return 10u; // SRC_ALPHA_SATURATE
+		case 0x8001u: case 0x8003u: return 11u; // CONSTANT_COLOR / CONSTANT_ALPHA
+		case 0x8002u: case 0x8004u: return 12u; // ONE_MINUS_CONSTANT_*
+		default: return 1u;
+		}
+	}
+
+	wgpu::BlendFactor decode_wgpu_blend_factor(uint8_t code)
+	{
+		switch (code)
+		{
+		case 0u:  return wgpu::BlendFactor::Zero;
+		case 1u:  return wgpu::BlendFactor::One;
+		case 2u:  return wgpu::BlendFactor::Src;
+		case 3u:  return wgpu::BlendFactor::OneMinusSrc;
+		case 4u:  return wgpu::BlendFactor::SrcAlpha;
+		case 5u:  return wgpu::BlendFactor::OneMinusSrcAlpha;
+		case 6u:  return wgpu::BlendFactor::DstAlpha;
+		case 7u:  return wgpu::BlendFactor::OneMinusDstAlpha;
+		case 8u:  return wgpu::BlendFactor::Dst;
+		case 9u:  return wgpu::BlendFactor::OneMinusDst;
+		case 10u: return wgpu::BlendFactor::SrcAlphaSaturated;
+		case 11u: return wgpu::BlendFactor::Constant;
+		case 12u: return wgpu::BlendFactor::OneMinusConstant;
+		default:  return wgpu::BlendFactor::One;
+		}
+	}
+
+	uint64_t make_pipeline_key(const WgpuDrawCmd& cmd)
+	{
+		const uint64_t be = cmd.blend_enabled ? 1ull : 0ull;
+		const uint64_t sr = be ? encode_rsx_blend_factor(cmd.blend_sf_rgb) : 1ull;
+		const uint64_t dr = be ? encode_rsx_blend_factor(cmd.blend_df_rgb) : 0ull;
+		const uint64_t sa = be ? encode_rsx_blend_factor(cmd.blend_sf_a) : 1ull;
+		const uint64_t da = be ? encode_rsx_blend_factor(cmd.blend_df_a) : 0ull;
+		const uint64_t c  = static_cast<uint64_t>(cmd.cull_mode) & 3ull;
+		const uint64_t dt = cmd.depth_test ? 1ull : 0ull;
+		const uint64_t dw = cmd.depth_write ? 1ull : 0ull;
+		const uint64_t df = dt ? (cmd.depth_func & 7ull) : 7ull;
+		const uint64_t cm = static_cast<uint64_t>(cmd.color_write_mask) & 0xFull;
+		return be | (sr << 1u) | (dr << 5u) | (sa << 9u) | (da << 13u) |
+		       (c << 17u) | (dt << 19u) | (dw << 20u) | (df << 21u) | (cm << 24u);
 	}
 } // namespace
 
@@ -280,7 +329,8 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
 
   if ((uni.flags & 1u) == 0u || uni.fp_inst_count == 0u) {
     // Fallback textured mode when no RSX fragment program is bound.
-    let t = textureSampleLevel(tex0, samp, v.tc0.xy, 0.0);
+    let uv = select(v.tc0.xy, v.tc1.xy, v.tc0.x < 0.0 || v.tc0.y < 0.0);
+    let t = textureSampleLevel(tex0, samp, uv, 0.0);
     out_col = t * v.col0;
   } else {
     var R32 : array<vec4<f32>, 48>;
@@ -533,12 +583,12 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
           let sp  = select(0.0, pow(ndh, pw), s0.x > 0.0);
           res = vec4<f32>(1.0, ndl, sp, 1.0);
         }
-        case 0x1Fu: { res = mix(s2, s1, s0); }                                 // LRP
+        case 0x1Fu: { res = mix(s1, s2, s0); }                                 // LRP
         case 0x20u: { res = vec4<f32>(1.0); }                                  // STR
         case 0x21u: { res = vec4<f32>(0.0); }                                  // SFL
         case 0x22u: { res = vec4<f32>(cos(s0.x)); }                            // COS
         case 0x23u: { res = vec4<f32>(sin(s0.x)); }                            // SIN
-        case 0x26u: { res = vec4<f32>(pow(max(s0.x, 0.0), s1.x)); }            // POW
+        case 0x26u: { res = vec4<f32>(pow(max(s0.x, 1e-6), clamp(s1.x, -32.0, 32.0))); } // POW
         case 0x2Eu: { res = vec4<f32>(dot(s0.xy, s1.xy) + s2.x); }             // DP2A
         case 0x36u: { res = vec4<f32>(reflect(s0.xyz, s1.xyz), 1.0); }         // REFL
         case 0x38u: { res = vec4<f32>(dot(s0.xy, s1.xy)); }                    // DP2
@@ -698,7 +748,7 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
 
 wgpu::RenderPipeline CGSH_WebGPUJs::GetOrCreateRsxPipeline(const WgpuDrawCmd& cmd)
 {
-	const uint32_t key = make_pipeline_key(cmd);
+	const uint64_t key = make_pipeline_key(cmd);
 	auto it = m_rsxPipelines.find(key);
 	if (it != m_rsxPipelines.end()) return it->second;
 	if (!m_rsxShaderMod || !m_rsxPipelineLayout) return nullptr;
@@ -716,48 +766,25 @@ wgpu::RenderPipeline CGSH_WebGPUJs::GetOrCreateRsxPipeline(const WgpuDrawCmd& cm
 	vbl.attributes = attrs;
 
 	wgpu::BlendState blend = {};
-	bool useBlend = (cmd.blend_mode != WgpuBlendMode::Opaque);
-	switch (cmd.blend_mode)
+	const bool useBlend = cmd.blend_enabled && !(cmd.blend_sf_rgb == 1u && cmd.blend_df_rgb == 0u && cmd.blend_sf_a == 1u && cmd.blend_df_a == 0u);
+	if (useBlend)
 	{
-	case WgpuBlendMode::Alpha:
-		blend.color.srcFactor = wgpu::BlendFactor::SrcAlpha;
-		blend.color.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha;
+		blend.color.srcFactor = decode_wgpu_blend_factor(encode_rsx_blend_factor(cmd.blend_sf_rgb));
+		blend.color.dstFactor = decode_wgpu_blend_factor(encode_rsx_blend_factor(cmd.blend_df_rgb));
 		blend.color.operation = wgpu::BlendOperation::Add;
-		blend.alpha.srcFactor = wgpu::BlendFactor::One;
-		blend.alpha.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha;
+		blend.alpha.srcFactor = decode_wgpu_blend_factor(encode_rsx_blend_factor(cmd.blend_sf_a));
+		blend.alpha.dstFactor = decode_wgpu_blend_factor(encode_rsx_blend_factor(cmd.blend_df_a));
 		blend.alpha.operation = wgpu::BlendOperation::Add;
-		break;
-	case WgpuBlendMode::Additive:
-		blend.color.srcFactor = wgpu::BlendFactor::SrcAlpha;
-		blend.color.dstFactor = wgpu::BlendFactor::One;
-		blend.color.operation = wgpu::BlendOperation::Add;
-		blend.alpha.srcFactor = wgpu::BlendFactor::One;
-		blend.alpha.dstFactor = wgpu::BlendFactor::One;
-		blend.alpha.operation = wgpu::BlendOperation::Add;
-		break;
-	case WgpuBlendMode::PremulAlpha:
-		blend.color.srcFactor = wgpu::BlendFactor::One;
-		blend.color.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha;
-		blend.color.operation = wgpu::BlendOperation::Add;
-		blend.alpha.srcFactor = wgpu::BlendFactor::One;
-		blend.alpha.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha;
-		blend.alpha.operation = wgpu::BlendOperation::Add;
-		break;
-	case WgpuBlendMode::Modulate:
-		blend.color.srcFactor = wgpu::BlendFactor::Dst;
-		blend.color.dstFactor = wgpu::BlendFactor::Zero;
-		blend.color.operation = wgpu::BlendOperation::Add;
-		blend.alpha.srcFactor = wgpu::BlendFactor::DstAlpha;
-		blend.alpha.dstFactor = wgpu::BlendFactor::Zero;
-		blend.alpha.operation = wgpu::BlendOperation::Add;
-		break;
-	default:
-		break;
 	}
 
 	wgpu::ColorTargetState cts = {};
 	cts.format = wgpu::TextureFormat::BGRA8Unorm;
-	cts.writeMask = wgpu::ColorWriteMask::All;
+	wgpu::ColorWriteMask cwm = wgpu::ColorWriteMask::None;
+	if (cmd.color_write_mask & 1u) cwm |= wgpu::ColorWriteMask::Red;
+	if (cmd.color_write_mask & 2u) cwm |= wgpu::ColorWriteMask::Green;
+	if (cmd.color_write_mask & 4u) cwm |= wgpu::ColorWriteMask::Blue;
+	if (cmd.color_write_mask & 8u) cwm |= wgpu::ColorWriteMask::Alpha;
+	cts.writeMask = cwm;
 	if (useBlend) cts.blend = &blend;
 
 	wgpu::FragmentState fs = {};
@@ -835,6 +862,41 @@ CGSH_WebGPUJs::SurfaceTarget* CGSH_WebGPUJs::GetOrCreateSurface(uint32_t addr, u
 	st.depthView = st.depthTex.CreateView();
 
 	auto [ins_it, _] = m_surfaces.insert_or_assign(addr, std::move(st));
+	return &ins_it->second;
+}
+
+CGSH_WebGPUJs::DepthTarget* CGSH_WebGPUJs::GetOrCreateDepthSurface(uint32_t addr, uint32_t w, uint32_t h)
+{
+	w = std::clamp(w ? w : static_cast<uint32_t>(m_windowWidth), 1u, 4096u);
+	h = std::clamp(h ? h : static_cast<uint32_t>(m_windowHeight), 1u, 4096u);
+
+	auto it = m_depthSurfaces.find(addr);
+	if (it != m_depthSurfaces.end() && it->second.width == w && it->second.height == h && it->second.depthTex)
+	{
+		return &it->second;
+	}
+
+	if (m_depthSurfaces.size() > 64)
+	{
+		m_depthSurfaces.clear();
+	}
+
+	DepthTarget dt{};
+	dt.width = w;
+	dt.height = h;
+	dt.initialized = false;
+
+	wgpu::TextureDescriptor dtd = {};
+	dtd.usage = wgpu::TextureUsage::RenderAttachment;
+	dtd.dimension = wgpu::TextureDimension::e2D;
+	dtd.size = {w, h, 1};
+	dtd.format = wgpu::TextureFormat::Depth24Plus;
+	dtd.mipLevelCount = 1;
+	dtd.sampleCount = 1;
+	dt.depthTex = m_device.CreateTexture(&dtd);
+	dt.depthView = dt.depthTex.CreateView();
+
+	auto [ins_it, _] = m_depthSurfaces.insert_or_assign(addr, std::move(dt));
 	return &ins_it->second;
 }
 #endif
@@ -999,9 +1061,10 @@ bool CGSH_WebGPUJs::Render()
 				m_queue.WriteBuffer(m_drawUniBuf, 0, uniStaging.data(), uniBytes);
 			}
 
-			// Replay commands in chronological order, batching consecutive draws on the same surface.
+			// Replay commands in chronological order, batching consecutive draws on the same color+depth surface pair.
 			wgpu::RenderPassEncoder pass = nullptr;
 			uint32_t activeSurfAddr = 0xFFFFFFFFu;
+			uint32_t activeDepthAddr = 0xFFFFFFFFu;
 			uint32_t activeSurfW = 0;
 			uint32_t activeSurfH = 0;
 			uint32_t dIdx = 0;
@@ -1013,15 +1076,19 @@ bool CGSH_WebGPUJs::Render()
 					pass.End();
 					pass = nullptr;
 					activeSurfAddr = 0xFFFFFFFFu;
+					activeDepthAddr = 0xFFFFFFFFu;
 				}
 			};
 
-			auto begin_pass = [&](uint32_t saddr, uint32_t sw, uint32_t sh,
+			auto begin_pass = [&](uint32_t saddr, uint32_t daddr, uint32_t sw, uint32_t sh,
 			                      bool clearCol, const float clearRgba[4],
 			                      bool clearDepth, float clearDepthVal) -> bool {
 				end_pass();
 				SurfaceTarget* st = GetOrCreateSurface(saddr, sw, sh);
-				if (!st || !st->colorView || !st->depthView) return false;
+				if (!st || !st->colorView) return false;
+				const uint32_t effDepthAddr = daddr ? daddr : saddr;
+				DepthTarget* dt = GetOrCreateDepthSurface(effDepthAddr, st->width, st->height);
+				if (!dt || !dt->depthView) return false;
 
 				wgpu::RenderPassColorAttachment ca = {};
 				ca.view = st->colorView;
@@ -1030,11 +1097,13 @@ bool CGSH_WebGPUJs::Render()
 				ca.clearValue = {clearRgba[0], clearRgba[1], clearRgba[2], clearRgba[3]};
 				ca.depthSlice = wgpu::kDepthSliceUndefined;
 
+				const bool doClearDepth = clearDepth || !dt->initialized;
 				wgpu::RenderPassDepthStencilAttachment da = {};
-				da.view = st->depthView;
-				da.depthLoadOp = clearDepth ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
+				da.view = dt->depthView;
+				da.depthLoadOp = doClearDepth ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
 				da.depthStoreOp = wgpu::StoreOp::Store;
-				da.depthClearValue = clearDepthVal;
+				da.depthClearValue = clearDepth ? clearDepthVal : 1.0f;
+				dt->initialized = true;
 
 				wgpu::RenderPassDescriptor rpd = {};
 				rpd.colorAttachmentCount = 1;
@@ -1045,6 +1114,7 @@ bool CGSH_WebGPUJs::Render()
 				if (!pass) return false;
 				if (m_rsxVbuf) pass.SetVertexBuffer(0, m_rsxVbuf);
 				activeSurfAddr = saddr;
+				activeDepthAddr = effDepthAddr;
 				activeSurfW = st->width;
 				activeSurfH = st->height;
 				return true;
@@ -1054,10 +1124,11 @@ bool CGSH_WebGPUJs::Render()
 			{
 				const uint32_t cw = cmd.surf_w ? cmd.surf_w : (m_activeFrame.surf_w ? m_activeFrame.surf_w : surfW);
 				const uint32_t ch = cmd.surf_h ? cmd.surf_h : (m_activeFrame.surf_h ? m_activeFrame.surf_h : surfH);
+				const uint32_t effDepthAddr = cmd.depth_addr ? cmd.depth_addr : cmd.surface_addr;
 
 				if (cmd.is_clear)
 				{
-					begin_pass(cmd.surface_addr, cw, ch,
+					begin_pass(cmd.surface_addr, effDepthAddr, cw, ch,
 					           cmd.clear_color, cmd.clear_rgba,
 					           cmd.clear_depth, cmd.clear_depth_val);
 					if (m_lastDrawnSurface == 0) m_lastDrawnSurface = cmd.surface_addr;
@@ -1065,19 +1136,19 @@ bool CGSH_WebGPUJs::Render()
 				}
 
 				if (cmd.vertex_count == 0 || !m_rsxVbuf) continue;
+				const uint32_t dynOffset = dIdx * kDrawUniStride;
+				++dIdx;
 				constexpr uint64_t yuv_startup_opcode_sequence = 0x0f860450575c1057ull;
 				const bool neutral_video_fallback = cmd.fp_inst_count == 11 &&
 					cmd.fp_tex_sample_mask == 0x7u && cmd.fp_opcode_sequence == yuv_startup_opcode_sequence &&
 					(cmd.tex_enabled_mask & 0x7u) == 0x7u &&
 					cmd.tex_key[0] == 0 && cmd.tex_key[1] == 0 && cmd.tex_key[2] == 0 &&
 					cmd.tex_rsx_addr[0] == 0 && cmd.tex_rsx_addr[1] == 0 && cmd.tex_rsx_addr[2] == 0;
-				const uint32_t dynOffset = dIdx * kDrawUniStride;
-				++dIdx;
 
-				if (!pass || activeSurfAddr != cmd.surface_addr || activeSurfW != cw || activeSurfH != ch)
+				if (!pass || activeSurfAddr != cmd.surface_addr || activeDepthAddr != effDepthAddr || activeSurfW != cw || activeSurfH != ch)
 				{
 					const float zeroRgba[4] = {0.f, 0.f, 0.f, 1.f};
-					if (!begin_pass(cmd.surface_addr, cw, ch, false, zeroRgba, false, 1.0f)) continue;
+					if (!begin_pass(cmd.surface_addr, effDepthAddr, cw, ch, false, zeroRgba, false, 1.0f)) continue;
 				}
 
 				wgpu::RenderPipeline pipe = GetOrCreateRsxPipeline(cmd);

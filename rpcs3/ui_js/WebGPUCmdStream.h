@@ -65,8 +65,9 @@ struct WgpuDrawCmd
 	float clear_rgba[4] = {0.f, 0.f, 0.f, 1.f};
 	float clear_depth_val = 1.0f;
 
-	// Target RSX color surface
+	// Target RSX color and depth surfaces
 	uint32_t surface_addr = 0;
+	uint32_t depth_addr = 0;
 	uint32_t surf_w = 0;
 	uint32_t surf_h = 0;
 
@@ -107,7 +108,13 @@ struct WgpuDrawCmd
 
 	// Pipeline state
 	WgpuBlendMode blend_mode = WgpuBlendMode::Opaque;
+	bool blend_enabled = false;
+	uint16_t blend_sf_rgb = 1; // CELL_GCM_ONE
+	uint16_t blend_df_rgb = 0; // CELL_GCM_ZERO
+	uint16_t blend_sf_a = 1;
+	uint16_t blend_df_a = 0;
 	WgpuCullMode cull_mode = WgpuCullMode::None;
+	uint8_t color_write_mask = 0xFu; // bit 0=R, 1=G, 2=B, 3=A
 	bool depth_test = false;
 	bool depth_write = false;
 	uint8_t depth_func = 3; // 0=Never,1=Less,2=Equal,3=LessEqual,4=Greater,5=NotEqual,6=GreaterEqual,7=Always
