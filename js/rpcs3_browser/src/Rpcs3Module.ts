@@ -247,6 +247,74 @@ function applyMuteIfRequested() {
 
 applyMuteIfRequested();
 
+function attachWebAudio(module: any) {
+    const mute = new URLSearchParams(window.location.search).get('mute') === 'true';
+    let context: AudioContext | undefined;
+    let node: AudioNode | undefined;
+    let disposed = false;
+    const start = async () => {
+        if (disposed || context || !module._getWebAudioRingAddress) return;
+        const ring = module._getWebAudioRingAddress();
+        const read = module._getWebAudioReadIndexAddress();
+        const write = module._getWebAudioWriteIndexAddress();
+        const count = module._getWebAudioFrameCounterAddress();
+        if (!ring || !read || !write || !count) return;
+        const buffer: SharedArrayBuffer = module.wasmMemory?.buffer || module.HEAP8.buffer;
+        if (!(buffer instanceof SharedArrayBuffer)) {
+            console.warn('[WebAudio] shared WASM memory unavailable; browser audio disabled');
+            return;
+        }
+        context = new AudioContext({ sampleRate: 48000 });
+        try {
+            if (context.audioWorklet) {
+                await context.audioWorklet.addModule('/audio-worklet.js');
+                node = new AudioWorkletNode(context, 'rpcs3-audio', {
+                    numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
+                    processorOptions: { buffer, ring, read, write, capacity: module._getWebAudioCapacity(), mute },
+                });
+            }
+        } catch (error) {
+            console.warn('[WebAudio] AudioWorklet unavailable, using ScriptProcessor fallback:', error);
+        }
+        if (!node) {
+            const fallback = context.createScriptProcessor(1024, 0, 2);
+            const samples = new Float32Array(buffer, ring, module._getWebAudioCapacity() * 2);
+            const indices = new Int32Array(buffer);
+            fallback.onaudioprocess = (event) => {
+                const outL = event.outputBuffer.getChannelData(0);
+                const outR = event.outputBuffer.getChannelData(1);
+                let r = Atomics.load(indices, read >>> 2) >>> 0;
+                const w = Atomics.load(indices, write >>> 2) >>> 0;
+                for (let i = 0; i < outL.length; i++) {
+                    if (r !== w) { const p = (r % module._getWebAudioCapacity()) * 2; outL[i] = mute ? 0 : samples[p]; outR[i] = mute ? 0 : samples[p + 1]; r++; }
+                    else { outL[i] = 0; outR[i] = 0; }
+                }
+                Atomics.store(indices, read >>> 2, r);
+            };
+            node = fallback;
+        }
+        node.connect(context.destination);
+        await context.resume();
+        window.removeEventListener('pointerdown', unlock);
+        window.removeEventListener('keydown', unlock);
+        console.info('[WebAudio] output active at', context.sampleRate, 'Hz');
+    };
+    const unlock = () => { void start(); };
+    window.addEventListener('pointerdown', unlock);
+    window.addEventListener('keydown', unlock);
+    (window as any).__rpcs3Audio = {
+        start,
+        getStats: () => {
+            const address = module._getWebAudioFrameCounterAddress?.();
+            const frames = address ? Atomics.load(new Uint32Array(module.wasmMemory.buffer), address >>> 2) >>> 0 : 0;
+            const capacity = module._getWebAudioCapacity?.() || 0;
+            const bufferFrames = capacity ? ((Atomics.load(new Int32Array(module.wasmMemory.buffer), module._getWebAudioWriteIndexAddress() >>> 2) >>> 0) - (Atomics.load(new Int32Array(module.wasmMemory.buffer), module._getWebAudioReadIndexAddress() >>> 2) >>> 0)) >>> 0 : 0;
+            return { state: context?.state || 'locked', producedFrames: frames, bufferedFrames: bufferFrames };
+        },
+        dispose: async () => { disposed = true; window.removeEventListener('pointerdown', unlock); window.removeEventListener('keydown', unlock); node?.disconnect(); await context?.close(); context = undefined; node = undefined; },
+    };
+}
+
 export let initRpcs3Module = async function () {
     console.log('SharedArrayBuffer available:', typeof SharedArrayBuffer !== 'undefined');
 
@@ -262,6 +330,7 @@ export let initRpcs3Module = async function () {
         Rpcs3Module = await moduleFunction(module_overrides);
         console.log('Rpcs3 WASM module loaded successfully');
         try { (window as any).__rpcs3Module = Rpcs3Module; } catch (e) {}
+        attachWebAudio(Rpcs3Module);
 
         if (!Rpcs3Module) {
             throw new Error('Rpcs3Module is null or undefined');

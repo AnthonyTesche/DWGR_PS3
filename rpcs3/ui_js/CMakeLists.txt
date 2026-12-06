@@ -19,6 +19,8 @@ set(RPCS3_JS_SOURCES
     Main.cpp
     Rpcs3VmJs.cpp
     Rpcs3VmJs.h
+    WebAudioBackend.cpp
+    WebAudioBackend.h
     InputProviderEmscripten.cpp
     InputProviderEmscripten.h
     JsDiscBridge.cpp
@@ -180,11 +182,11 @@ if(ENABLE_WEBGPU)
     # emdawnwebgpu must be a COMPILE option too — the port supplies
     # webgpu/webgpu_cpp.h, not just the link-time runtime.
     target_compile_options(Rpcs3 PRIVATE "--use-port=emdawnwebgpu")
-    target_link_options(Rpcs3 PRIVATE "-sEXPORTED_FUNCTIONS=['_main','_initVm','_initVmWebGPU','_recreateWebGPUDevice']")
+    target_link_options(Rpcs3 PRIVATE "-sEXPORTED_FUNCTIONS=['_main','_initVm','_initVmWebGPU','_recreateWebGPUDevice','_getWebAudioRingAddress','_getWebAudioReadIndexAddress','_getWebAudioWriteIndexAddress','_getWebAudioFrameCounterAddress','_getWebAudioCapacity']")
     target_link_options(Rpcs3 PRIVATE "-sEXPORTED_RUNTIME_METHODS=['ccall','FS','IDBFS','HEAP8','HEAPU8','HEAP32','HEAPF32','wasmMemory','WebGPU','PThread','print','printErr','out','err','stackTrace']")
     target_link_options(Rpcs3 PRIVATE "-lidbfs.js")
 else()
-    target_link_options(Rpcs3 PRIVATE "-sEXPORTED_FUNCTIONS=['_main','_initVm']")
+    target_link_options(Rpcs3 PRIVATE "-sEXPORTED_FUNCTIONS=['_main','_initVm','_getWebAudioRingAddress','_getWebAudioReadIndexAddress','_getWebAudioWriteIndexAddress','_getWebAudioFrameCounterAddress','_getWebAudioCapacity']")
     target_link_options(Rpcs3 PRIVATE "-sEXPORTED_RUNTIME_METHODS=['ccall','FS','HEAP8','HEAPU8','HEAP32','HEAPF32','wasmMemory']")
 endif()
 

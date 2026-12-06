@@ -49,7 +49,7 @@
 #include "Emu/RSX/GSFrameBase.h"
 #include "Emu/RSX/Null/NullGSRender.h"
 #include "Emu/RSX/RSXThread.h"
-#include "Emu/Audio/Null/NullAudioBackend.h"
+#include "WebAudioBackend.h"
 #include "Input/pad_thread.h"
 #include "WebGPUGSRender.h"
 #include "util/fixed_typemap.hpp"
@@ -357,13 +357,7 @@ void CRpcs3VmJs::CreateVM()
 	};
 	callbacks.get_audio = []()
 	{
-		// MUST be non-null — cell_audio_config::reset() does
-		// backend->GetName() without a null check, so returning an empty
-		// shared_ptr crashes the cellAudio worker with "RuntimeError: null
-		// function" on wasm32. NullAudioBackend is a no-op stub (Close/Play
-		// /Pause are bools and GetName returns "Null") — perfect for the
-		// browser POC where audio is non-essential.
-		return std::shared_ptr<AudioBackend>(std::make_shared<NullAudioBackend>());
+		return std::shared_ptr<AudioBackend>(std::make_shared<WebAudioBackend>());
 	};
 	callbacks.get_audio_enumerator = [](u64) { return std::shared_ptr<audio_device_enumerator>(); };
 	callbacks.get_msg_dialog = []() { return std::shared_ptr<MsgDialogBase>(); };
