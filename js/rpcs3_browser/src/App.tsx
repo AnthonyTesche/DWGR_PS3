@@ -11,22 +11,63 @@ import { getRunnableGame } from './Games';
 // then open the React app with ?loadFixedRom=true.
 const FIXED_ROM_BASE = 'http://localhost:8008';
 
-function Stats() {
-  const [fps, setFps] = useState(0);
+function Stats({ lastInput, gamepad }: { lastInput: string; gamepad: string }) {
+  const [metrics, setMetrics] = useState({ flips: 0, content: 0, raf: 0, audioState: 'locked', audioFrames: 0, muted: false, buffered: 0 });
+  const rafFrames = useRef(0);
+  const [muted, setMuted] = useState(new URLSearchParams(window.location.search).get('mute') === 'true');
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
   useEffect(() => {
-    const timer = setInterval(() => {
-      if (Rpcs3Module && typeof Rpcs3Module.getFrames === 'function') {
-        const frames = Rpcs3Module.getFrames();
-        if (typeof Rpcs3Module.clearStats === 'function') Rpcs3Module.clearStats();
-        setFps(frames);
+    let rafId = 0;
+    let previousRaf = 0;
+    let previousFlip = Rpcs3Module?.getFlipCount?.() ?? 0;
+    let previousContent = Rpcs3Module?.getContentFrames?.() ?? 0;
+    const countRaf = () => { rafFrames.current++; rafId = requestAnimationFrame(countRaf); };
+    rafId = requestAnimationFrame(countRaf);
+    const timer = window.setInterval(() => {
+      const flip = Rpcs3Module?.getFlipCount?.() ?? 0;
+      const content = Rpcs3Module?.getContentFrames?.() ?? 0;
+      const audio = (window as any).__rpcs3Audio?.getStats?.() ?? {};
+      const next = {
+        flips: Math.max(0, flip - previousFlip),
+        content: Math.max(0, content - previousContent),
+        raf: rafFrames.current - previousRaf,
+        audioState: audio.state || 'locked',
+        audioFrames: audio.producedFrames || 0,
+        muted: Boolean(audio.muted ?? mutedRef.current),
+        buffered: audio.bufferedFrames || 0,
+      };
+      previousFlip = flip;
+      previousContent = content;
+      previousRaf = rafFrames.current;
+      setMetrics(next);
+      const canvas = document.getElementById('outputCanvas');
+      if (canvas) {
+        Object.assign(canvas.dataset, {
+          browserRafFps: String(next.raf), flipFps: String(next.flips), contentFps: String(next.content),
+          audioState: next.audioState, audioFrames: String(next.audioFrames), audioMuted: String(next.muted),
+          gamepad: gamepad === 'nenhum' ? 'disconnected' : 'connected', lastInput,
+        });
       }
     }, 1000);
-    return () => clearInterval(timer);
-  }, []);
+    return () => { cancelAnimationFrame(rafId); clearInterval(timer); };
+  }, [gamepad, lastInput]);
+  const toggleMute = () => {
+    void (window as any).__rpcs3Audio?.start?.();
+    const next = !muted;
+    setMuted(next);
+    (window as any).__rpcs3Audio?.setMuted?.(next);
+  };
   return (
-    <div className="fps-pill" aria-live="polite" aria-label={`${fps} frames per second`}>
-      <span className="fps-pill__num">{fps}</span>
-      <span className="fps-pill__label">FPS</span>
+    <div className="telemetry" aria-label="Telemetria do emulador">
+      <div className="telemetry__fps" aria-live="polite">
+        <span><b>{metrics.flips}</b> flip/s</span><span><b>{metrics.content}</b> conteúdo/s</span><span><b>{metrics.raf}</b> RAF/s</span>
+      </div>
+      <div className="telemetry__status">
+        <span>Áudio {metrics.audioState}{metrics.muted ? ' · mudo' : ''} · {metrics.audioFrames.toLocaleString()} frames · buffer {metrics.buffered}</span>
+        <button type="button" onClick={toggleMute} onPointerDown={() => { void (window as any).__rpcs3Audio?.start?.(); }}>{muted ? 'Ativar som' : 'Silenciar'}</button>
+      </div>
+      <div className="telemetry__input">Gamepad: {gamepad} · Último input: {lastInput || '—'}</div>
     </div>
   );
 }
@@ -417,6 +458,8 @@ function BuildTag() {
 }
 
 function App() {
+  const [lastInput, setLastInput] = useState('');
+  const [gamepad, setGamepad] = useState('nenhum');
   const state = useAppSelector((s) => s.rpcs3);
   const dispatch = useAppDispatch();
 
@@ -503,6 +546,7 @@ function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!running() || isEditable(event.target) || !controls.has(event.code)) return;
       event.preventDefault();
+      setLastInput(`Tecla ${event.code}`);
       Rpcs3Module?.setKeyboardState?.(event.code, true);
     };
     const onKeyUp = (event: KeyboardEvent) => {
@@ -526,7 +570,11 @@ function App() {
   useEffect(() => {
     let rafId = 0;
     const active = bootHidden || state.value === 'loaded';
-    const onGamepadChange = () => { /* RAF polling reads the current slot state. */ };
+    const onGamepadChange = () => {
+      const pads = navigator.getGamepads?.();
+      const pad = pads && (pads[0] || Array.from(pads).find(Boolean));
+      setGamepad(pad ? pad.id : 'nenhum');
+    };
     window.addEventListener('gamepadconnected', onGamepadChange);
     window.addEventListener('gamepaddisconnected', onGamepadChange);
     const pollGamepad = () => {
@@ -534,7 +582,11 @@ function App() {
         const pads = active ? navigator.getGamepads() : null;
         const gp = pads && (pads[0] || Array.from(pads).find(Boolean));
         if (gp) {
+          setGamepad(gp.id);
           const b = (i: number) => Boolean(gp.buttons[i]?.pressed);
+          const pressed = gp.buttons.findIndex(button => button.pressed);
+          if (pressed >= 0) setLastInput(`Gamepad ${['Cross', 'Circle', 'Square', 'Triangle', 'L1', 'R1', 'L2', 'R2', 'Select', 'Start', 'L3', 'R3', 'Up', 'Down', 'Left', 'Right'][pressed] || `botão ${pressed}`}`);
+          else if (gp.axes.some(axisValue => Math.abs(axisValue) > 0.2)) setLastInput('Gamepad analógico');
           let d1 = 0, d2 = 0;
           if (b(8)) d1 |= 0x01; // SELECT
           if (b(10)) d1 |= 0x02; // L3
@@ -558,7 +610,7 @@ function App() {
             return Math.max(0, Math.min(255, Math.round((dead + 1) * 127.5)));
           };
           Rpcs3Module.setGamepadState(d1, d2, axis(0), axis(1), axis(2), axis(3));
-        } else Rpcs3Module.setGamepadState(0, 0, 128, 128, 128, 128);
+        } else { setGamepad('nenhum'); Rpcs3Module.setGamepadState(0, 0, 128, 128, 128, 128); }
       }
       rafId = requestAnimationFrame(pollGamepad);
     };
@@ -588,7 +640,7 @@ function App() {
   return (
     <div className="App">
       <BuildTag />
-      {showFPS && state.value === 'loaded' && <Stats />}
+      {showFPS && state.value === 'loaded' && <Stats lastInput={lastInput} gamepad={gamepad} />}
       {bootHidden && <LoadingGauge />}
       {showPanel && (
         <div className="boot-panel">

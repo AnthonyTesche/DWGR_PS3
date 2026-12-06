@@ -12,14 +12,13 @@ span.version {
 
 /* FPS pill — translucent dark capsule with backdrop blur, safe-area-aware
    positioning. Lives above the canvas via fixed positioning. */
-.fps-pill {
+.telemetry {
   position: fixed;
   top: max(12px, env(safe-area-inset-top));
   right: max(12px, env(safe-area-inset-right));
-  display: inline-flex;
-  align-items: baseline;
+  display: grid;
   gap: 5px;
-  padding: 6px 12px;
+  padding: 8px 10px;
   background-color: rgba(28, 28, 30, 0.55);
   -webkit-backdrop-filter: saturate(180%) blur(20px);
   backdrop-filter: saturate(180%) blur(20px);
@@ -29,30 +28,42 @@ span.version {
                "Helvetica Neue", "Segoe UI", Roboto, sans-serif;
   font-feature-settings: "tnum" 1, "ss01" 1;
   font-variant-numeric: tabular-nums;
-  font-size: 17px;
+  font-size: 11px;
   font-weight: 600;
   letter-spacing: -0.015em;
   line-height: 1;
   z-index: 1100;
   user-select: none;
   -webkit-user-select: none;
-  pointer-events: none;
+  pointer-events: auto;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35),
               inset 0 0 0 0.5px rgba(255, 255, 255, 0.08);
 }
 
-.fps-pill__num {
-  font-variant-numeric: tabular-nums;
-  min-width: 1.6em;
-  text-align: right;
+.telemetry__fps,
+.telemetry__status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
 
-.fps-pill__label {
-  font-size: 11px;
-  font-weight: 500;
-  opacity: 0.7;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+.telemetry__fps b {
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+}
+
+.telemetry__status button {
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 999px;
+  padding: 4px 8px;
+  background: rgba(255, 255, 255, 0.12);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.telemetry__input {
+  opacity: 0.78;
 }
 
 canvas {

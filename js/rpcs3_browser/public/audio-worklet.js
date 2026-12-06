@@ -8,6 +8,9 @@ class Rpcs3AudioProcessor extends AudioWorkletProcessor {
         this.writeIndex = p.write >>> 2;
         this.capacity = p.capacity;
         this.mute = p.mute;
+        this.port.onmessage = (event) => {
+            if (event.data?.type === 'mute') this.mute = Boolean(event.data.value);
+        };
         this.frames = 0;
     }
     process(_inputs, outputs) {

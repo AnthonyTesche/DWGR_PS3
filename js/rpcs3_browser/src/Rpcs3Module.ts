@@ -252,6 +252,7 @@ function attachWebAudio(module: any) {
     let context: AudioContext | undefined;
     let node: AudioNode | undefined;
     let disposed = false;
+    let muted = mute;
     const start = async () => {
         if (disposed || context || !module._getWebAudioRingAddress) return;
         const ring = module._getWebAudioRingAddress();
@@ -270,7 +271,7 @@ function attachWebAudio(module: any) {
                 await context.audioWorklet.addModule('/audio-worklet.js');
                 node = new AudioWorkletNode(context, 'rpcs3-audio', {
                     numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
-                    processorOptions: { buffer, ring, read, write, capacity: module._getWebAudioCapacity(), mute },
+                    processorOptions: { buffer, ring, read, write, capacity: module._getWebAudioCapacity(), mute: muted },
                 });
             }
         } catch (error) {
@@ -286,7 +287,7 @@ function attachWebAudio(module: any) {
                 let r = Atomics.load(indices, read >>> 2) >>> 0;
                 const w = Atomics.load(indices, write >>> 2) >>> 0;
                 for (let i = 0; i < outL.length; i++) {
-                    if (r !== w) { const p = (r % module._getWebAudioCapacity()) * 2; outL[i] = mute ? 0 : samples[p]; outR[i] = mute ? 0 : samples[p + 1]; r++; }
+                    if (r !== w) { const p = (r % module._getWebAudioCapacity()) * 2; outL[i] = muted ? 0 : samples[p]; outR[i] = muted ? 0 : samples[p + 1]; r++; }
                     else { outL[i] = 0; outR[i] = 0; }
                 }
                 Atomics.store(indices, read >>> 2, r);
@@ -304,12 +305,16 @@ function attachWebAudio(module: any) {
     window.addEventListener('keydown', unlock);
     (window as any).__rpcs3Audio = {
         start,
+        setMuted: (value: boolean) => {
+            muted = value;
+            if (typeof AudioWorkletNode !== 'undefined' && node instanceof AudioWorkletNode) node.port.postMessage({ type: 'mute', value });
+        },
         getStats: () => {
             const address = module._getWebAudioFrameCounterAddress?.();
             const frames = address ? Atomics.load(new Uint32Array(module.wasmMemory.buffer), address >>> 2) >>> 0 : 0;
             const capacity = module._getWebAudioCapacity?.() || 0;
             const bufferFrames = capacity ? ((Atomics.load(new Int32Array(module.wasmMemory.buffer), module._getWebAudioWriteIndexAddress() >>> 2) >>> 0) - (Atomics.load(new Int32Array(module.wasmMemory.buffer), module._getWebAudioReadIndexAddress() >>> 2) >>> 0)) >>> 0 : 0;
-            return { state: context?.state || 'locked', producedFrames: frames, bufferedFrames: bufferFrames };
+            return { state: context?.state || 'locked', muted, producedFrames: frames, bufferedFrames: bufferFrames };
         },
         dispose: async () => { disposed = true; window.removeEventListener('pointerdown', unlock); window.removeEventListener('keydown', unlock); node?.disconnect(); await context?.close(); context = undefined; node = undefined; },
     };
