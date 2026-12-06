@@ -5,20 +5,18 @@ export default class DiscImageDevice {
     module: any;
     file: File | null;
     fileSize: number;
-    readCount: number;
-    lastRead: string;
     worker: Worker | null;
     status: string;
+    lastRead: string;
     heap0Warning: string;
 
     constructor(module: any) {
         this.module = module;
         this.file = null;
         this.fileSize = 0;
-        this.readCount = 0;
-        this.lastRead = '';
         this.worker = null;
         this.status = 'idle';
+        this.lastRead = '';
         this.heap0Warning = '';
     }
 
@@ -27,7 +25,23 @@ export default class DiscImageDevice {
         return this.fileSize;
     }
 
-    getStatus() { return this.heap0Warning || this.status; }
+    getStatus() {
+        if (this.heap0Warning) return this.heap0Warning;
+        const mailboxAddress = this.module.getDiscReadMailboxAddress?.() >>> 0;
+        const memory = this.module.wasmMemory || this.module.asm?.memory;
+        let mailboxStatus = '';
+        if (mailboxAddress && memory && typeof SharedArrayBuffer !== 'undefined' && memory.buffer instanceof SharedArrayBuffer) {
+            const mailbox = new Int32Array(memory.buffer, mailboxAddress, 7);
+            const request = Atomics.load(mailbox, 0) >>> 0;
+            const acknowledged = Atomics.load(mailbox, 1) >>> 0;
+            mailboxStatus = request === acknowledged
+                ? `reader idle #${acknowledged}`
+                : `read pending #${request} (ack #${acknowledged})`;
+        }
+        const lastRead = this.lastRead ? ` · last ${this.lastRead}` : '';
+        const mailbox = mailboxStatus ? ` · ${mailboxStatus}` : '';
+        return `${this.status}${lastRead}${mailbox}`;
+    }
 
     setFile(file: File): Promise<void> {
         this.worker?.terminate();
@@ -77,6 +91,8 @@ export default class DiscImageDevice {
                     const offset = (view[4] >>> 0) + (view[5] >>> 0) * 4294967296;
                     const size = view[6] >>> 0;
                     const targetBuffer = memory ? memory.buffer : fixedBuffer;
+                    const seq = request >>> 0;
+                    self.postMessage({ type: 'read-start', seq, offset, size });
                     let bytesRead = 0;
                     let length = 0;
                     try {
@@ -115,19 +131,24 @@ export default class DiscImageDevice {
                             bytesRead = copied;
                         }
                     } catch (error) {
-                        self.postMessage({ type: 'read-error', message: String(error), offset, size });
+                        self.postMessage({ type: 'read-error', seq, message: String(error), offset, size });
                     }
 
                     Atomics.store(view, 2, bytesRead);
                     Atomics.store(view, 1, request);
                     Atomics.notify(view, 1);
+                    const error = bytesRead === 0 && length !== 0;
+                    if (Atomics.load(view, 0) === request) {
+                        self.postMessage({ type: 'read-done', seq, bytesRead, offset, size, error });
+                    }
                     const nowMs = Date.now();
-                    if (firstRead || (bytesRead === 0 && length !== 0) || nowMs - lastReportMs >= 250) {
+                    if (firstRead || error || nowMs - lastReportMs >= 250) {
                         lastReportMs = nowMs;
-                        self.postMessage({ type: 'read', bytesRead, offset, size, error: bytesRead === 0 && length !== 0 });
+                        self.postMessage({ type: 'read', seq, bytesRead, offset, size, error });
                     }
                     firstRead = false;
                     seen = request;
+                    self.postMessage({ type: 'waiting' });
                 }
             };
         `;
@@ -151,23 +172,26 @@ export default class DiscImageDevice {
                     resolve();
                 } else if (data.type === 'waiting') {
                     this.status = 'waiting for disc read';
-                } else if (data.type === 'read-start' && firstRead) {
-                    this.status = `reading ${data.size} B at 0x${data.offset.toString(16)}`;
-                    console.log(`[DiscImageDevice] first range read requested (${data.size} bytes at ${data.offset})`);
                 } else if (data.type === 'read-start') {
-                    this.status = `reading #${this.readCount + 1} ${data.size} B at 0x${data.offset.toString(16)}`;
+                    const seq = data.seq >>> 0;
+                    this.status = `reading #${seq} ${data.size} B at 0x${data.offset.toString(16)}`;
+                    if (firstRead) {
+                        console.log(`[DiscImageDevice] first range read requested (${data.size} bytes at ${data.offset})`);
+                        firstRead = false;
+                    }
                 } else if (data.type === 'read-error') {
-                    this.status = `read error at 0x${data.offset.toString(16)}: ${data.message}`;
+                    this.status = `read error #${data.seq >>> 0} at 0x${data.offset.toString(16)}: ${data.message}`;
                     console.error(`[DiscImageDevice] read failed at ${data.offset}: ${data.message}`);
+                } else if (data.type === 'read-done') {
+                    const seq = data.seq >>> 0;
+                    const result = `#${seq} ${data.bytesRead}/${data.size} B @0x${data.offset.toString(16)}`;
+                    this.lastRead = data.error ? `#${seq} returned 0 bytes` : result;
+                    if (!(data.error && this.status.startsWith(`read error #${seq} `))) {
+                        this.status = data.error ? `read ${result} returned 0 bytes` : `read complete ${result}`;
+                    }
                 } else if (data.type === 'heap0-watch') {
                     this.heap0Warning = `heap0 ${data.before.toString(16)}→${data.after.toString(16)} read @0x${data.offset.toString(16)} dst=0x${data.dst.toString(16)}`;
                     console.error(`[DiscImageDevice] suspicious destination dst=0x${data.dst.toString(16)} bytes=${data.size} heap0=0x${data.before.toString(16)}->0x${data.after.toString(16)}`);
-                } else if (data.type === 'read') {
-                    this.readCount++;
-                    this.lastRead = `#${this.readCount} ${data.bytesRead}/${data.size} B @0x${data.offset.toString(16)}`;
-                    this.status = data.error ? `read ${this.lastRead} returned 0 bytes` : `read ${this.lastRead}`;
-                    if (firstRead) console.log(`[DiscImageDevice] first range read complete (${data.bytesRead}/${data.size} bytes at ${data.offset})`);
-                    firstRead = false;
                 }
             };
             worker.onerror = (event) => {

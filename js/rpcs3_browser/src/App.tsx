@@ -37,7 +37,7 @@ const BOOT_STAGES = [
   { codes: [31, 32, 21, 34, 35, 36, 37, 38, 229, 2294, 230, 231, 232, 2321, 2322, 2323, 2324, 2325, 2326, 2327, 2328, 233, 2331, 2332, 2333, 2334, 2335, 2336, 234, 2341, 2342, 2343, 2344, 235, 236, 2381, 2382, 23821, 23822, 23823, 2383, 2384, 2385], title: 'Localizando os arquivos do jogo', detail: 'Preparando caminhos, configuração e executável' },
   { codes: [237, 2371, 2372, 2373, 2374, 238], title: 'Montando o disco', detail: 'Reconhecendo o sistema de arquivos e montando o conteúdo' },
   { codes: [239, 2391, 2392, 2393, 2394, 2395, 2396, 2397, 23971, 239711, 239712, 239713, 239714, 239715, 239716, 239717, 239718, 239719, 239720, 239721, 239722, 239723, 239724, 23972, 23973, 23974, 23975, 23976, 23977, 23978, 23979, 23981, 23982, 23983, 23984, 23985, 23986, 23987, 23988, 23989, 23990, 23991, 23992, 23993, 23994, 239800, 239801, 239802, 239803, 239804, 239805, 239806, 239807, 239808, 239809, 239815, 23995, 23996, 23997, 23998, 239991, 239992, 239993, 239994, 239995, 239996, 239997, 239998, 239999, 239910, 239911, 239912, 239913, 239914, 239915, 239916, 239917, 239918, 239919, 239920, 239921, 239922, 239923, 239924, 239925, 239926, 239927, 239928, 239929, 239940, 239941, 239942, 239943, 239944, 239945, 239946, 239948, 239949, 2399420, 2399421, 2399422, 2399423, 2399424, 2399425, 2399426, 2399427, 2399428, 2399429, 2399430], title: 'Carregando o executável', detail: 'Preparando o sistema PS3 e carregando os módulos do jogo' },
-  { codes: [5, 6, 7], title: 'Iniciando o jogo', detail: 'Aguardando o primeiro quadro renderizado' },
+  { codes: [5, 6, 7, 80, 81, 82, 83, 84, 85, 86, 87], title: 'Iniciando o jogo', detail: 'Aguardando o primeiro quadro renderizado' },
 ];
 
 const BOOT_PROGRESS_DETAILS: Record<number, string> = {
@@ -49,7 +49,7 @@ const BOOT_PROGRESS_DETAILS: Record<number, string> = {
   84: 'Thread PPU principal sinalizada pelo RSX',
   85: 'Thread PPU principal executando código do jogo',
   86: 'Liberando scheduler LV2 para acordar threads PS3',
-  87: 'Scheduler LV2 liberado; aguardando execução PPU',
+  87: 'Scheduler LV2 pronto; aguardando o primeiro quadro',
   390: 'Verificando o arquivo de imagem',
   391: 'Validando o tamanho do ISO',
   392: 'Arquivo ISO reconhecido',
@@ -223,7 +223,7 @@ function LoadingGauge() {
   const [runtimeError, setRuntimeError] = useState('');
   const [elapsed, setElapsed] = useState(0);
   const [lastProgressAt, setLastProgressAt] = useState<number>(Date.now());
-  const activityRef = useRef({ progress: 0, reads: '', files: '', samples: '', contentFrames: 0 });
+  const activityRef = useRef({ progress: 0, readProgress: '', files: '', tty: '', samples: '', contentFrames: 0 });
   const [renderDetail, setRenderDetail] = useState('');
   const [done, setDone] = useState(false);
   const [unmount, setUnmount] = useState(false);
@@ -244,18 +244,52 @@ function LoadingGauge() {
           const ppuState = Rpcs3Module.getBootMainPpuState?.() || '';
           const ppuThreads = Rpcs3Module.getBootPpuThreads?.() || '';
           const discStatus = Rpcs3Module.discImageDevice?.getStatus?.() || '';
+          const ppuLr = ppuState.match(/\bLR=0x([0-9a-f]+)/i)?.[1] || '';
+          const instruction = ppuState.match(/\bopcode=0x([0-9a-f]+).*?\br3=0x([0-9a-f]+).*?\br4=0x([0-9a-f]+) r5=0x([0-9a-f]+) r11=0x([0-9a-f]+) r31=0x([0-9a-f]+) mem=([0-9a-f/]+)/i);
+          const join = ppuState.match(/\bjoin=([0-9a-f]+)>([0-9a-f]+) targetPc=([0-9a-f]+) state=([0-9a-f]+) entry=([0-9a-f]+) joiner=([0-9a-f]+)/i);
+          const mainThread = ppuThreads.match(/\bPPU#0 st=([0-9a-f]+) a=(\d+) pc=([0-9a-f]+) lr=([0-9a-f]+) r11=(\d+) q=(\d+) n=(\d+) fn=([^ ]+)/i);
+          const joinTargetIndex = join ? parseInt(join[2], 16) - 0x01000000 : -1;
+          const targetThread = joinTargetIndex >= 0
+            ? ppuThreads.match(new RegExp(`\\bPPU#${joinTargetIndex} st=([0-9a-f]+) a=(\\d+) pc=([0-9a-f]+) lr=([0-9a-f]+) r11=(\\d+) q=(\\d+) n=(\\d+) fn=([^ ]+)\\(([^)]*)\\)`, 'i'))
+            : null;
+          const spursMatch = ppuThreads.match(/\bspurs@([0-9a-f]+).*?\brun=([0-9a-f]+) ready=([0-9a-f]+):(\d+) sig=([0-9a-f]+)\/([0-9a-f]+)/i);
+          const workload0 = ppuThreads.match(/\bw0:s(\d+)\/m([0-9a-f]+)\/r(\d+)\/p([0-9a-f]+)\/q(\d+)/i);
+          const fsMatch = ppuThreads.match(/\bfs\(#(\d+) err=([0-9a-f]+) ([^)]+)\)/i);
+          const ttyMatch = ppuThreads.match(/\btty\(#(\d+) ([^)]+)\)/i);
           const progressDetail = ppuCia || next >= 84
-            ? `PPU principal ativa · PC 0x${ppuState.match(/\bCIA=0x([0-9a-f]+)/i)?.[1] || Number(ppuCia).toString(16)}`
+            ? `PPU principal ativa · PC 0x${ppuState.match(/\bCIA=0x([0-9a-f]+)/i)?.[1] || Number(ppuCia).toString(16)}${ppuLr ? ` · LR 0x${ppuLr}` : ''}${instruction ? ` · op=0x${instruction[1]} r3/r4/r5/r11/r31=${instruction[2]}/${instruction[3]}/${instruction[4]}/${instruction[5]}/${instruction[6]} mem=${instruction[7]}` : ''}${join ? ` · join ${join[1]}>${join[2]} targetPC=0x${join[3]} state=0x${join[4]} entry=0x${join[5]} joiner=0x${join[6]}` : ''}`
             : detail;
-          setNativeDetail(discStatus ? `${progressDetail} · disco ${discStatus}` : progressDetail);
-          const reads = discStatus.match(/read #(\d+)/i)?.[1] || '';
+          const threadDetail = mainThread
+            ? `PPU#0 st=${mainThread[1]} pc=0x${mainThread[3]} lr=0x${mainThread[4]} fn=${mainThread[8]}`
+            : '';
+          const targetThreadDetail = targetThread
+            ? `join alvo PPU#${joinTargetIndex} st=${targetThread[1]} pc=0x${targetThread[3]} lr=0x${targetThread[4]} fn=${targetThread[8]}/${targetThread[9]}`
+            : '';
+          const spursDetail = spursMatch
+            ? `SPURS run=${spursMatch[2]} ready=${spursMatch[3]}:${spursMatch[4]} sig=${spursMatch[5]}/${spursMatch[6]}${workload0 ? ` w0:s${workload0[1]}/m${workload0[2]}/r${workload0[3]}/p${workload0[4]}/q${workload0[5]}` : ''}`
+            : '';
+          const fsDetail = fsMatch ? `FS#${fsMatch[1]} err=${fsMatch[2]} ${fsMatch[3]}` : '';
+          const ttyDetail = ttyMatch ? `TTY#${ttyMatch[1]} ${ttyMatch[2].slice(0, 100)}` : '';
+          const runtimeDetail = [progressDetail, threadDetail, targetThreadDetail, spursDetail, fsDetail, ttyDetail].filter(Boolean).join(' · ');
+          setNativeDetail(discStatus ? `${runtimeDetail} · disco ${discStatus}` : runtimeDetail);
+          const readState = discStatus.match(/^(reading|read complete) #(\d+)/i);
+          const readProgress = readState ? `${readState[1].toLowerCase()}#${readState[2]}` : '';
           const files = ppuThreads.match(/fs\(#(\d+)/)?.[1] || ppuState.match(/fs\(#(\d+)/)?.[1] || '';
+          const ttyProgress = ttyMatch ? `${ttyMatch[1]}:${ttyMatch[2]}` : '';
           const samples = ppuState.match(/samples=(\d+)/)?.[1] || '';
           const contentFrames = Number(ppuThreads.match(/\bcf=(\d+)/)?.[1] || 0);
           const wgpMatch = ppuThreads.match(/WGP\[[^\]]+\]/);
-          const wgpFields = wgpMatch?.[0].match(/pres=(\S+).*?\bdr=(\d+) cl=(\d+) v=(\d+).*?\btx=(\d+) rtt=(\d+).*?raw=([0-9a-f/]+).*?\bfp=([0-9a-f]+) fc=([0-9a-f]+) fn=(\d+) ft=([0-9a-f]+) fo=([0-9a-f]+) blit=(\d+) gpu=(\d+) src=([0-9a-f]+)/i);
+          const presentGeo = wgpMatch?.[0].match(/\bg=(\d+)\/(\d+) vp=(\d+),(\d+),(\d+),(\d+) s=([0-9a-f]+)\((\d+)x(\d+)\) p0=\(([^)]+)\) p2=\(([^)]+)\)/i);
+          const presentState = wgpMatch?.[0].match(/\bp=(\d+)\/(\d+)\/(\d+) c=(\d+) b=(\d+) a=(\d+) tm=([0-9a-f]+) sk=([0-9a-f]+)\(u(\d+) (\d+)x(\d+)@([0-9a-f]+) f([0-9a-f]+) raw=([0-9a-f/]+)\) t0=([0-9a-f/]+)/i);
+          const wgpFields = wgpMatch?.[0].match(/pres=(\S+).*?\bdr=(\d+) cl=(\d+) v=(\d+).*?\btx=(\d+) rtt=(\d+).*?raw=([0-9a-f/]+).*?\bfp=([0-9a-f]+) fc=([0-9a-f]+) fn=(\d+) ft=([0-9a-f]+) fo=([0-9a-f]+) fq=([0-9a-f]+) blit=(\d+) gpu=(\d+) src=([0-9a-f]+)/i);
+          const geometrySummary = presentGeo
+            ? ` geo=v${presentGeo[1]}@${presentGeo[2]} vp=${presentGeo[3]},${presentGeo[4]},${presentGeo[5]},${presentGeo[6]} p0=${presentGeo[10]} p2=${presentGeo[11]}`
+            : '';
+          const drawStateSummary = presentState
+            ? ` depth=${presentState[1]}/${presentState[2]}/${presentState[3]} cull=${presentState[4]} blend=${presentState[5]} alpha=${presentState[6]} texmask=${presentState[7]} skip=${presentState[8]}(u${presentState[9]} ${presentState[10]}x${presentState[11]}@${presentState[12]} f${presentState[13]} raw=${presentState[14]}) t0=${presentState[15]}`
+            : '';
           setRenderDetail(wgpFields
-            ? `RSX blit=${wgpFields[13]} surface=0x${wgpFields[15]} draws=${wgpFields[2]} clears=${wgpFields[3]} verts=${wgpFields[4]} texOk=${wgpFields[5]} regs=${wgpFields[7]} FP=${wgpFields[8]} samples=0x${wgpFields[11]} R0=0x${wgpFields[12]} ctrl=0x${wgpFields[9]} ins=${wgpFields[10]}`
+            ? `RSX blit=${wgpFields[14]} surface=0x${wgpFields[16]} draws=${wgpFields[2]} clears=${wgpFields[3]} verts=${wgpFields[4]} texOk=${wgpFields[5]} regs=${wgpFields[7]} FP=${wgpFields[8]} samples=0x${wgpFields[11]} R0=0x${wgpFields[12]} ctrl=0x${wgpFields[9]} ins=${wgpFields[10]} ops=${wgpFields[13]}${geometrySummary}${drawStateSummary}`
             : wgpMatch?.[0].slice(0, 180) || '');
           const cvEl = document.getElementById('outputCanvas');
           if (cvEl) {
@@ -267,15 +301,20 @@ function LoadingGauge() {
           const previous = activityRef.current;
           let activity = '';
           if (next !== previous.progress) activity = `Marco RPCS3 ${next}`;
-          else if (reads && reads !== previous.reads) activity = `Lendo blocos do disco (#${reads})`;
+          else if (readProgress && readProgress !== previous.readProgress) {
+            activity = readState?.[1].toLowerCase() === 'reading'
+              ? `Lendo bloco do disco (#${readState?.[2]})`
+              : `Bloco do disco #${readState?.[2]} concluído`;
+          }
           else if (files && files !== previous.files) activity = `Acessando arquivos do jogo (#${files})`;
           else if (contentFrames > previous.contentFrames) activity = `Renderizando quadro (${contentFrames} enviados)`;
+          else if (ttyProgress && ttyProgress !== previous.tty) activity = `Log do jogo: ${ttyMatch?.[2].slice(0, 100)}`;
           else if (samples && samples !== previous.samples) activity = `PPU em execução (${samples} amostras)`;
           if (activity) {
             setLastProgressAt(Date.now());
             setActivityDetail(activity);
           }
-          activityRef.current = { progress: next, reads, files, samples, contentFrames };
+          activityRef.current = { progress: next, readProgress, files, tty: ttyProgress, samples, contentFrames };
         }
       } catch { /* Runtime errors are surfaced through the boot action state. */ }
       setElapsed(Math.floor((Date.now() - startRef.current) / 1000));
@@ -285,39 +324,13 @@ function LoadingGauge() {
     return () => window.clearInterval(id);
   }, []);
 
-  // A clear color or one splash draw is not a loaded scene. Require repeated guest
-  // draws and a canvas with visible color variation before hiding the loader.
+  // Require sustained guest draws before hiding the loader. Reading pixels back
+  // from a WebGPU canvas is not consistently supported across browser backends.
   useEffect(() => {
     if (done) return;
-    const start = startRef.current;
-    const W = 32, H = 18;
-    const tmp = document.createElement('canvas'); tmp.width = W; tmp.height = H;
-    const ctx = tmp.getContext('2d', { willReadFrequently: true });
     const id = setInterval(() => {
-      const elapsed = (Date.now() - start) / 1000;
-      const cv = document.getElementById('outputCanvas') as HTMLCanvasElement | null;
-      if (!cv || !ctx) { return; }
-      let cur: Uint8ClampedArray;
-      try { ctx.drawImage(cv, 0, 0, W, H); cur = ctx.getImageData(0, 0, W, H).data; }
-      catch { return; }
-      let sum = 0;
-      let maxVal = 0;
-      let nonBlack = 0;
-      const colors = new Set<number>();
-      for (let i = 0; i < cur.length; i += 4) {
-        const r = cur[i], g = cur[i + 1], b = cur[i + 2];
-        sum += r + g + b;
-        colors.add(((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4));
-        const m = r > g ? (r > b ? r : b) : (g > b ? g : b);
-        if (m > maxVal) maxVal = m;
-        if (r + g + b >= 24) nonBlack++;
-      }
-      const mean = sum / (W * H * 3);
-      const contentFrames = activityRef.current.contentFrames;
-      const colorCount = colors.size;
-      (window as any).__dwg3CanvasStats = { mean: Number(mean.toFixed(2)), maxVal, nonBlack, colorCount, contentFrames, elapsed: Math.floor(elapsed) };
-      if (mean > 1.5 && nonBlack >= 8 && colorCount >= 8 && contentFrames >= 60) setDone(true);
-    }, 220);
+      if (activityRef.current.contentFrames >= 60) setDone(true);
+    }, 100);
     return () => clearInterval(id);
   }, [done]);
 
@@ -543,7 +556,9 @@ function App() {
           <div style={{ marginBottom: 12, opacity: 0.75, fontSize: 13 }}>Status: {state.value}</div>
           <div style={{ marginBottom: 12, opacity: 0.75, fontSize: 13 }}>Firmware local: PS3UPDAT.PUP (servidor em localhost:8008)</div>
           <div>
+            <label htmlFor="game-image">Arquivo do jogo (ISO, BIN, PKG, ELF ou SELF)</label>
             <input
+              id="game-image"
               type="file"
               accept=".iso,.bin,.pkg,.elf,.self"
               onChange={onPickFile}
