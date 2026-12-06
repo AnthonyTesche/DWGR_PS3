@@ -492,11 +492,46 @@ function App() {
     }
   };
 
+  // Route keyboard input from the whole page to the emulator while it is
+  // running. Editable controls keep their normal browser behavior.
+  useEffect(() => {
+    const controls = new Set(['ShiftRight', 'Backspace', 'Enter', 'NumpadEnter', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'ArrowLeft',
+      'Digit1', 'Digit3', 'KeyU', 'KeyO', 'KeyQ', 'KeyE', 'KeyI', 'KeyV', 'KeyL', 'KeyX', 'KeyK', 'KeyZ', 'Space', 'KeyJ', 'KeyC', 'KeyA', 'KeyD', 'KeyW', 'KeyS']);
+    const isEditable = (target: EventTarget | null) => target instanceof Element &&
+      Boolean(target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]'));
+    const running = () => bootHidden || state.value === 'loaded';
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!running() || isEditable(event.target) || !controls.has(event.code)) return;
+      event.preventDefault();
+      Rpcs3Module?.setKeyboardState?.(event.code, true);
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (!controls.has(event.code)) return;
+      if (running() && !isEditable(event.target)) event.preventDefault();
+      // Always release a previously held game key, even if focus moved to a form.
+      Rpcs3Module?.setKeyboardState?.(event.code, false);
+    };
+    const onBlur = () => Rpcs3Module?.clearKeyboardState?.();
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      onBlur();
+    };
+  }, [bootHidden, state.value]);
+
   useEffect(() => {
     let rafId = 0;
+    const active = bootHidden || state.value === 'loaded';
+    const onGamepadChange = () => { /* RAF polling reads the current slot state. */ };
+    window.addEventListener('gamepadconnected', onGamepadChange);
+    window.addEventListener('gamepaddisconnected', onGamepadChange);
     const pollGamepad = () => {
       if (Rpcs3Module && typeof Rpcs3Module.setGamepadState === 'function' && navigator.getGamepads) {
-        const pads = navigator.getGamepads();
+        const pads = active ? navigator.getGamepads() : null;
         const gp = pads && (pads[0] || Array.from(pads).find(Boolean));
         if (gp) {
           const b = (i: number) => Boolean(gp.buttons[i]?.pressed);
@@ -523,13 +558,18 @@ function App() {
             return Math.max(0, Math.min(255, Math.round((dead + 1) * 127.5)));
           };
           Rpcs3Module.setGamepadState(d1, d2, axis(0), axis(1), axis(2), axis(3));
-        }
+        } else Rpcs3Module.setGamepadState(0, 0, 128, 128, 128, 128);
       }
       rafId = requestAnimationFrame(pollGamepad);
     };
     rafId = requestAnimationFrame(pollGamepad);
-    return () => cancelAnimationFrame(rafId);
-  }, []);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener('gamepadconnected', onGamepadChange);
+      window.removeEventListener('gamepaddisconnected', onGamepadChange);
+      Rpcs3Module?.setGamepadState?.(0, 0, 128, 128, 128, 128);
+    };
+  }, [bootHidden, state.value]);
 
   const onBootXmb = () => {
     // No file — try the XMB. The C++ side will refuse if no firmware is

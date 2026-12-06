@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 
@@ -16,11 +17,13 @@ std::atomic<uint32_t> g_wasm_pad_ry{128};
 namespace
 {
 	std::unordered_set<std::string> g_pressed;
+	std::recursive_mutex g_input_mutex;
 	uint32_t g_gp_d1 = 0, g_gp_d2 = 0;
 	uint32_t g_gp_lx = 128, g_gp_ly = 128, g_gp_rx = 128, g_gp_ry = 128;
 
 	void syncPadAtomics()
 	{
+		std::lock_guard lock(g_input_mutex);
 		const auto down = [](const char* k) { return g_pressed.find(k) != g_pressed.end(); };
 		uint32_t d1 = g_gp_d1;
 		uint32_t d2 = g_gp_d2;
@@ -57,6 +60,7 @@ namespace
 
 void setWasmGamepadState(uint32_t d1, uint32_t d2, uint32_t lx, uint32_t ly, uint32_t rx, uint32_t ry)
 {
+	std::lock_guard lock(g_input_mutex);
 	g_gp_d1 = d1; g_gp_d2 = d2;
 	g_gp_lx = lx; g_gp_ly = ly;
 	g_gp_rx = rx; g_gp_ry = ry;
@@ -66,6 +70,7 @@ void setWasmGamepadState(uint32_t d1, uint32_t d2, uint32_t lx, uint32_t ly, uin
 void CInputProviderEmscripten::OnKeyDown(const char* code)
 {
 	if (!code) return;
+	std::lock_guard lock(g_input_mutex);
 	g_pressed.insert(code);
 	syncPadAtomics();
 }
@@ -73,12 +78,21 @@ void CInputProviderEmscripten::OnKeyDown(const char* code)
 void CInputProviderEmscripten::OnKeyUp(const char* code)
 {
 	if (!code) return;
+	std::lock_guard lock(g_input_mutex);
 	g_pressed.erase(code);
+	syncPadAtomics();
+}
+
+void CInputProviderEmscripten::ClearKeys()
+{
+	std::lock_guard lock(g_input_mutex);
+	g_pressed.clear();
 	syncPadAtomics();
 }
 
 bool CInputProviderEmscripten::IsKeyDown(const char* code) const
 {
 	if (!code) return false;
+	std::lock_guard lock(g_input_mutex);
 	return g_pressed.find(code) != g_pressed.end();
 }

@@ -16,6 +16,7 @@ public:
 
 	void OnKeyDown(const char* code);
 	void OnKeyUp(const char* code);
+	void ClearKeys();
 
 	// Whether a given DOM KeyboardEvent.code is currently pressed.
 	bool IsKeyDown(const char* code) const;

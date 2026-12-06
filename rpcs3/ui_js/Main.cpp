@@ -252,20 +252,16 @@ int main(int argc, const char** argv)
 	emscripten_exit_with_live_runtime();
 }
 
-// Browser → emulator keyboard bridge.
-static EM_BOOL keyboardCallback(int eventType, const EmscriptenKeyboardEvent* keyEvent, void* /*userData*/)
+void setKeyboardState(const std::string& code, bool down)
 {
-	if (keyEvent->repeat) return EM_TRUE;
-	switch (eventType)
-	{
-	case EMSCRIPTEN_EVENT_KEYDOWN:
-		if (g_inputProvider) g_inputProvider->OnKeyDown(keyEvent->code);
-		break;
-	case EMSCRIPTEN_EVENT_KEYUP:
-		if (g_inputProvider) g_inputProvider->OnKeyUp(keyEvent->code);
-		break;
-	}
-	return EM_TRUE;
+	if (!g_inputProvider) return;
+	if (down) g_inputProvider->OnKeyDown(code.c_str());
+	else g_inputProvider->OnKeyUp(code.c_str());
+}
+
+void clearKeyboardState()
+{
+	if (g_inputProvider) g_inputProvider->ClearKeys();
 }
 
 // Headless / no-WebGPU init. Useful for testing the PPU/SPU pipeline in
@@ -282,8 +278,6 @@ void initVm()
 	}
 	g_inputProvider = std::make_shared<CInputProviderEmscripten>();
 
-	emscripten_set_keydown_callback("#outputCanvas", nullptr, EM_FALSE, &keyboardCallback);
-	emscripten_set_keyup_callback("#outputCanvas", nullptr, EM_FALSE, &keyboardCallback);
 }
 
 } // extern "C"
@@ -397,8 +391,6 @@ extern "C" void initVmWebGPU(emscripten::val device, emscripten::val adapter, em
 		g_gsHandler->Initialize();
 
 		g_inputProvider = std::make_shared<CInputProviderEmscripten>();
-		emscripten_set_keydown_callback("#outputCanvas", nullptr, EM_FALSE, &keyboardCallback);
-		emscripten_set_keyup_callback("#outputCanvas", nullptr, EM_FALSE, &keyboardCallback);
 
 		// Kick off the render loop. fps=0 + simulateInfiniteLoop=0 lets
 		// the browser pick the rate (vsync-aligned). Passing fps>0 forces
@@ -870,6 +862,8 @@ EMSCRIPTEN_BINDINGS(rpcs3_js_module)
 	emscripten::function("setMaxTextureUploadsPerFrame", &setMaxTextureUploadsPerFrame);
 	emscripten::function("getLastSleepMicroseconds", &getLastSleepMicroseconds);
 	emscripten::function("setGamepadState",          &setGamepadState);
+	emscripten::function("setKeyboardState",          &setKeyboardState);
+	emscripten::function("clearKeyboardState",         &clearKeyboardState);
 #ifdef HAS_WEBGPU
 	emscripten::function("initVmWebGPU",            &initVmWebGPU);
 	emscripten::function("recreateWebGPUDevice",    &recreateWebGPUDevice);

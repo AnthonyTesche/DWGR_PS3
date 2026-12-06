@@ -6,6 +6,7 @@
 #include <thread>
 #include <chrono>
 #include <cstring>
+#include <mutex>
 
 // qt_events_aware_op stub
 void qt_events_aware_op(int repeat_duration_ms, std::function<bool()> wrapped_op)
@@ -117,6 +118,7 @@ void pad_thread::operator()()
     {
         if (auto& p = m_pads[0])
         {
+            std::lock_guard lock(pad::g_pad_mutex);
             const uint32_t d1 = g_wasm_pad_digital1.load(std::memory_order_relaxed);
             const uint32_t d2 = g_wasm_pad_digital2.load(std::memory_order_relaxed);
             for (auto& btn : p->m_buttons_external)
