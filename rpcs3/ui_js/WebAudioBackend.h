@@ -16,9 +16,11 @@ public:
 	std::string_view GetName() const override { return "WebAudio"sv; }
 	bool Open(std::string_view, AudioFreq, AudioSampleSize, AudioChannelCnt, audio_channel_layout) override;
 	void Close() override;
+	void SetWriteCallback(std::function<u32(u32, void*)> cb) override;
 	f64 GetCallbackFrameLen() override { return 256.0 / 48000.0; }
 	void Play() override;
 	void Pause() override;
+	bool Operational() override { return m_opened.load(std::memory_order_acquire); }
 
 	static WebAudioBackend* active();
 	float* samples() { return m_samples.data(); }
@@ -32,6 +34,7 @@ private:
 	alignas(64) std::atomic<u32> m_read{0};
 	alignas(64) std::atomic<u32> m_write{0};
 	std::atomic<u32> m_delivered{0};
+	std::atomic<bool> m_opened{false};
 	std::atomic<bool> m_running{false};
 	std::atomic<bool> m_active{false};
 	std::thread m_thread;
