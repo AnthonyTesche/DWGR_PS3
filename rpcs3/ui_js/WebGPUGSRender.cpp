@@ -772,11 +772,28 @@ namespace
 			if (!(cmd.tex_enabled_mask & (1u << u)))
 				continue;
 			const auto& params = fp_texture_params[u];
-			std::memcpy(cmd.fp_texcoord_scale_bias[u], params.scale, sizeof(float) * 2);
-			std::memcpy(cmd.fp_texcoord_scale_bias[u] + 2, params.bias, sizeof(float) * 2);
-			std::memcpy(cmd.fp_texcoord_clamp[u], params.clamp_min, sizeof(float) * 2);
-			std::memcpy(cmd.fp_texcoord_clamp[u] + 2, params.clamp_max, sizeof(float) * 2);
-			cmd.fp_texcoord_control[u] = params.control;
+			if (params.scale[0] != 0.f || params.scale[1] != 0.f)
+			{
+				std::memcpy(cmd.fp_texcoord_scale_bias[u], params.scale, sizeof(float) * 2);
+				std::memcpy(cmd.fp_texcoord_scale_bias[u] + 2, params.bias, sizeof(float) * 2);
+				std::memcpy(cmd.fp_texcoord_clamp[u], params.clamp_min, sizeof(float) * 2);
+				std::memcpy(cmd.fp_texcoord_clamp[u] + 2, params.clamp_max, sizeof(float) * 2);
+				cmd.fp_texcoord_control[u] = params.control;
+			}
+			else
+			{
+				const u32 fmt_reg = rsx::method_registers.registers[NV4097_SET_TEXTURE_FORMAT + (u * 8u)];
+				const u32 fmt = (fmt_reg >> 8u) & 0xFFu;
+				const bool unnormalized = (fmt & CELL_GCM_TEXTURE_UN) != 0u;
+				const u32 rect = rsx::method_registers.registers[NV4097_SET_TEXTURE_IMAGE_RECT + (u * 8u)];
+				const u32 tw = std::max(1u, (rect >> 16u) & 0xFFFFu);
+				const u32 th = std::max(1u, rect & 0xFFFFu);
+				cmd.fp_texcoord_scale_bias[u][0] = unnormalized ? (1.0f / static_cast<float>(tw)) : 1.0f;
+				cmd.fp_texcoord_scale_bias[u][1] = unnormalized ? (1.0f / static_cast<float>(th)) : 1.0f;
+				cmd.fp_texcoord_scale_bias[u][2] = 0.0f;
+				cmd.fp_texcoord_scale_bias[u][3] = 0.0f;
+				cmd.fp_texcoord_control[u] = 0u;
+			}
 		}
 
 		cmd.vp_x = rsx::method_registers.viewport_origin_x();
