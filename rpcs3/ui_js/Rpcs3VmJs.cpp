@@ -277,11 +277,11 @@ void CRpcs3VmJs::CreateVM()
 	// (never reaches a flip before the host memory cap) AND the SPURS kernel's idle
 	// timeout fires a premature GROUP_EXIT. 10 = 10x deadline relief + 10x faster
 	// boot than scale=1. (Overrides the wasm default of 1 in system_config.h.)
-	g_cfg.core.clocks_scale.set(10);
+	g_cfg.core.clocks_scale.set(15);
 	g_cfg.video.resolution.set(video_resolution::_480p);     // 480p framebuffer (vs 720p default) → smaller textures
 	g_cfg.video.frame_limit.set(frame_limit_type::none);     // Don't artificially sleep on browser frames
 	g_cfg.video.disable_vertex_cache.set(true);              // Skip vertex cache → smaller GPU buffers
-	g_cfg.audio.renderer.set(audio_renderer::cubeb);         // Enable cellAudio ringbuffer for WebAudioBackend
+	g_cfg.audio.renderer.set(audio_renderer::null);          // Keep audio off while polishing menus & FPS
 #endif
 	// In the full build this is where Emu.SetCallbacks(...) lives,
 	// mirroring headless_application::InitializeCallbacks() but with

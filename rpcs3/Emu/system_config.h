@@ -95,7 +95,7 @@ struct cfg_root : cfg::node
 		// wait_ready); at 100% the slow SPU misses them and libspurs asserts. Lower
 		// emulated clock lets the SPU reach its ready/idle state within those
 		// deadlines. (Slows overall game speed in real time — fine for bring-up.)
-		cfg::_int<1, 3000> clocks_scale{ this, "Clocks scale", 10 };
+		cfg::_int<1, 3000> clocks_scale{ this, "Clocks scale", 15 };
 #else
 		cfg::_int<10, 3000> clocks_scale{ this, "Clocks scale", 100 }; // Changing this from 100 (percentage) may affect game speed in unexpected ways
 #endif
@@ -352,8 +352,8 @@ struct cfg_root : cfg::node
 		node_audio(cfg::node* _this) : cfg::node(_this, "Audio") {}
 
 #ifdef __EMSCRIPTEN__
-		// wasm32: route cellAudio through WebAudioBackend (registered via callbacks.get_audio).
-		cfg::_enum<audio_renderer> renderer{ this, "Renderer", audio_renderer::cubeb, true };
+		// wasm32: keep audio null while focusing on menu visuals and frame pacing.
+		cfg::_enum<audio_renderer> renderer{ this, "Renderer", audio_renderer::null, true };
 #else
 		cfg::_enum<audio_renderer> renderer{ this, "Renderer", audio_renderer::cubeb, true };
 #endif
