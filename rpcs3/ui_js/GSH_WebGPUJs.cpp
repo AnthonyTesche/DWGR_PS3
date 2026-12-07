@@ -839,6 +839,7 @@ CGSH_WebGPUJs::SurfaceTarget* CGSH_WebGPUJs::GetOrCreateSurface(uint32_t addr, u
 	if (m_surfaces.size() > 64)
 	{
 		m_surfaces.clear();
+		m_bindGroupCache.clear();
 		m_presentSurface = 0;
 		m_lastDrawnSurface = 0;
 	}
@@ -868,6 +869,7 @@ CGSH_WebGPUJs::SurfaceTarget* CGSH_WebGPUJs::GetOrCreateSurface(uint32_t addr, u
 	st.depthView = st.depthTex.CreateView();
 
 	auto [ins_it, _] = m_surfaces.insert_or_assign(addr, std::move(st));
+	m_bindGroupCache.clear();
 	return &ins_it->second;
 }
 
@@ -969,7 +971,11 @@ bool CGSH_WebGPUJs::Render()
 		m_lastConsumedFlip = m_activeFrame.flip_id;
 
 		// Upload newly decoded textures into GPU texture cache.
-		if (m_texCache.size() > 1024) m_texCache.clear();
+		if (m_texCache.size() > 1024)
+		{
+			m_texCache.clear();
+			m_bindGroupCache.clear();
+		}
 		for (const auto& tdata : m_activeFrame.textures)
 		{
 			if (!tdata.width || !tdata.height || tdata.rgba.empty()) continue;
@@ -992,7 +998,11 @@ bool CGSH_WebGPUJs::Render()
 		}
 
 		// Upload newly captured RSX Fragment Program bytecode into GPU storage buffer cache.
-		if (m_fpCache.size() > 256) m_fpCache.clear();
+		if (m_fpCache.size() > 256)
+		{
+			m_fpCache.clear();
+			m_bindGroupCache.clear();
+		}
 		for (const auto& fpd : m_activeFrame.frag_programs)
 		{
 			if (fpd.hash == 0 || fpd.words.empty()) continue;
@@ -1024,12 +1034,26 @@ bool CGSH_WebGPUJs::Render()
 				}
 				m_queue.WriteBuffer(m_rsxVbuf, 0, m_activeFrame.vertices.data(), vbytes);
 			}
+			// Upload frame index buffer if there are indices.
+			if (!m_activeFrame.indices.empty())
+			{
+				const size_t ibytes = m_activeFrame.indices.size() * sizeof(uint32_t);
+				if (!m_rsxIbuf || m_rsxIbufCap < ibytes)
+				{
+					m_rsxIbufCap = std::max(ibytes, size_t(128 * 1024));
+					wgpu::BufferDescriptor ibd = {};
+					ibd.usage = wgpu::BufferUsage::Index | wgpu::BufferUsage::CopyDst;
+					ibd.size = m_rsxIbufCap;
+					m_rsxIbuf = m_device.CreateBuffer(&ibd);
+				}
+				m_queue.WriteBuffer(m_rsxIbuf, 0, m_activeFrame.indices.data(), ibytes);
+			}
 
 			// Count non-clear draws and build dynamic uniform buffer.
 			uint32_t drawCount = 0;
 			for (const auto& cmd : m_activeFrame.draws)
 			{
-				if (!cmd.is_clear && cmd.vertex_count > 0) drawCount++;
+				if (!cmd.is_clear && (cmd.vertex_count > 0 || cmd.index_count > 0)) drawCount++;
 			}
 
 			std::vector<uint8_t> uniStaging;
@@ -1040,7 +1064,7 @@ bool CGSH_WebGPUJs::Render()
 				uint32_t dIdx = 0;
 				for (const auto& cmd : m_activeFrame.draws)
 				{
-					if (cmd.is_clear || cmd.vertex_count == 0) continue;
+					if (cmd.is_clear || (cmd.vertex_count == 0 && cmd.index_count == 0)) continue;
 					DrawUniformsGPU u{};
 					auto fpIt = (cmd.fp_hash != 0) ? m_fpCache.find(cmd.fp_hash) : m_fpCache.end();
 					const bool hasFp = (fpIt != m_fpCache.end() && fpIt->second.inst_count > 0);
@@ -1070,6 +1094,7 @@ bool CGSH_WebGPUJs::Render()
 					ubd.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
 					ubd.size = m_drawUniCap;
 					m_drawUniBuf = m_device.CreateBuffer(&ubd);
+					m_bindGroupCache.clear();
 				}
 				m_queue.WriteBuffer(m_drawUniBuf, 0, uniStaging.data(), uniBytes);
 			}
@@ -1127,6 +1152,7 @@ bool CGSH_WebGPUJs::Render()
 				pass = encoder.BeginRenderPass(&rpd);
 				if (!pass) return false;
 				if (m_rsxVbuf) pass.SetVertexBuffer(0, m_rsxVbuf);
+				if (m_rsxIbuf) pass.SetIndexBuffer(m_rsxIbuf, wgpu::IndexFormat::Uint32);
 				activeSurfAddr = saddr;
 				activeDepthAddr = effDepthAddr;
 				activeSurfW = st->width;
@@ -1149,7 +1175,8 @@ bool CGSH_WebGPUJs::Render()
 					continue;
 				}
 
-				if (cmd.vertex_count == 0 || !m_rsxVbuf) continue;
+				if ((cmd.vertex_count == 0 && cmd.index_count == 0) || !m_rsxVbuf) continue;
+				if (cmd.index_count > 0 && !m_rsxIbuf) continue;
 				const uint32_t dynOffset = dIdx * kDrawUniStride;
 				++dIdx;
 				constexpr uint64_t yuv_startup_opcode_sequence = 0x0f860450575c1057ull;
@@ -1217,12 +1244,36 @@ bool CGSH_WebGPUJs::Render()
 				bge[10].offset = 0;
 				bge[10].size = sizeof(DrawUniformsGPU);
 
-				wgpu::BindGroupDescriptor bgd = {};
-				bgd.layout = m_rsxBGL;
-				bgd.entryCount = 11;
-				bgd.entries = bge;
-				wgpu::BindGroup bg = m_device.CreateBindGroup(&bgd);
-				if (!bg) continue;
+				// Cache BindGroup by underlying GPU view/buffer handles to avoid per-draw allocations.
+				uint64_t bgKey = 14695981039346656037ull;
+				auto mix_ptr = [&](uintptr_t p) {
+					bgKey ^= static_cast<uint64_t>(p);
+					bgKey *= 1099511628211ull;
+				};
+				for (uint32_t u = 0; u < kWgpuMaxFragTextures; ++u)
+				{
+					mix_ptr(reinterpret_cast<uintptr_t>(bge[1 + u].textureView.Get()));
+				}
+				mix_ptr(reinterpret_cast<uintptr_t>(fpBuf.Get()));
+				mix_ptr(reinterpret_cast<uintptr_t>(m_drawUniBuf.Get()));
+
+				wgpu::BindGroup bg;
+				auto bgit = m_bindGroupCache.find(bgKey);
+				if (bgit != m_bindGroupCache.end())
+				{
+					bg = bgit->second;
+				}
+				else
+				{
+					wgpu::BindGroupDescriptor bgd = {};
+					bgd.layout = m_rsxBGL;
+					bgd.entryCount = 11;
+					bgd.entries = bge;
+					bg = m_device.CreateBindGroup(&bgd);
+					if (!bg) continue;
+					if (m_bindGroupCache.size() > 512) m_bindGroupCache.clear();
+					m_bindGroupCache.emplace(bgKey, bg);
+				}
 
 				pass.SetPipeline(pipe);
 				if (cmd.vp_w > 0 && cmd.vp_h > 0 &&
@@ -1237,7 +1288,14 @@ bool CGSH_WebGPUJs::Render()
 					pass.SetViewport(0.f, 0.f, static_cast<float>(activeSurfW), static_cast<float>(activeSurfH), 0.0f, 1.0f);
 				}
 				pass.SetBindGroup(0, bg, 1, &dynOffset);
-				pass.Draw(cmd.vertex_count, 1, cmd.first_vertex, 0);
+				if (cmd.index_count > 0)
+				{
+					pass.DrawIndexed(cmd.index_count, 1, cmd.first_index, 0, 0);
+				}
+				else
+				{
+					pass.Draw(cmd.vertex_count, 1, cmd.first_vertex, 0);
+				}
 
 				m_lastDrawnSurface = cmd.surface_addr;
 				anyDraw = true;

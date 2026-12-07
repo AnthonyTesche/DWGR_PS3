@@ -105,9 +105,11 @@ private:
 	uint32_t              m_lastDrawnSurface = 0;
 	uint32_t              m_presentSurface = 0;
 
-	// Shared vertex buffer, dynamic uniform buffer, fallback 1x1 white tex, dummy FP buffer
+	// Shared vertex/index buffers, dynamic uniform buffer, fallback 1x1 white tex, dummy FP buffer
 	wgpu::Buffer          m_rsxVbuf;
 	size_t                m_rsxVbufCap = 0;
+	wgpu::Buffer          m_rsxIbuf;
+	size_t                m_rsxIbufCap = 0;
 	wgpu::Buffer          m_drawUniBuf;
 	size_t                m_drawUniCap = 0;
 	wgpu::Buffer          m_dummyFpBuf;
@@ -118,9 +120,10 @@ private:
 	wgpu::TextureView     m_videoYView;
 	wgpu::TextureView     m_videoChromaView;
 
-	// GPU caches for decoded textures and RSX fragment program storage buffers
+	// GPU caches for decoded textures, RSX fragment programs, and draw BindGroups
 	std::unordered_map<uint64_t, TexGpuEntry> m_texCache;
 	std::unordered_map<uint64_t, FpGpuEntry>  m_fpCache;
+	std::unordered_map<uint64_t, wgpu::BindGroup> m_bindGroupCache;
 
 	WgpuFrameCommands     m_activeFrame;
 	uint64_t              m_lastConsumedFlip = 0;

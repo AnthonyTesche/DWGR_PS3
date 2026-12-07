@@ -1003,48 +1003,67 @@ void WebGPUGSRender::end()
 				const bool restart_en = is_indexed && rsx::method_registers.restart_index_enabled();
 				const u32 restart_idx = rsx::method_registers.restart_index();
 
-				// Zero-alloc direct-mapped per-draw vertex cache (generation-stamped for O(1) clear).
+				// Precompute active vertex attributes once per draw to avoid 16x register lookups per vertex.
+				struct ActiveVA
+				{
+					u32 idx;
+					const u8* ptr;
+					u32 addr;
+					u32 stride;
+					u32 freq;
+					rsx::vertex_base_type type;
+					u8 size;
+				};
+				ActiveVA active_vas[16];
+				u32 active_va_count = 0;
+				if (vp_ctx.has_valid_program)
+				{
+					for (u32 i = 0; i < 16u; ++i)
+					{
+						if (va_ptrs[i])
+						{
+							const auto& ai = rsx::method_registers.vertex_arrays_info[i];
+							active_vas[active_va_count++] = ActiveVA{
+								i, va_ptrs[i], va_addrs[i], ai.stride(), ai.frequency(), ai.type(), ai.size()
+							};
+						}
+					}
+				}
+
+				// Zero-alloc L1-sized direct-mapped per-draw vertex index cache (generation-stamped for O(1) clear).
 				constexpr u32 kVcacheSize = 4096u;
 				constexpr u32 kVcacheMask = kVcacheSize - 1u;
 				static thread_local u32 s_vc_gen = 0;
 				static thread_local u32 s_vc_slot_gen[kVcacheSize]{};
 				static thread_local u32 s_vc_key[kVcacheSize]{};
-				static thread_local WgpuVertex s_vc_val[kVcacheSize]{};
+				static thread_local u32 s_vc_out_idx[kVcacheSize]{};
 				if (++s_vc_gen == 0u)
 				{
 					std::memset(s_vc_slot_gen, 0, sizeof(s_vc_slot_gen));
 					s_vc_gen = 1u;
 				}
 				const u32 vc_gen = s_vc_gen;
+				constexpr size_t kMaxFrameIndices = 262144u;
 
-				auto fetch_vertex = [&](u32 vidx) -> WgpuVertex {
+				auto emit_vertex = [&](u32 vidx) -> u32 {
 					const u32 slot = vidx & kVcacheMask;
-					if (is_indexed && s_vc_slot_gen[slot] == vc_gen && s_vc_key[slot] == vidx)
+					if (s_vc_slot_gen[slot] == vc_gen && s_vc_key[slot] == vidx)
 					{
-						return s_vc_val[slot];
+						return s_vc_out_idx[slot];
 					}
 
 					WgpuVertex v{};
 					if (vp_ctx.has_valid_program)
 					{
 						rsx_vp_cpu::Vec4 inputs[16];
-						for (u32 i = 0; i < 16u; ++i)
+						std::memcpy(inputs, reg_defaults, sizeof(inputs));
+						for (u32 k = 0; k < active_va_count; ++k)
 						{
-							if (va_ptrs[i])
-							{
-								const auto& ai = rsx::method_registers.vertex_arrays_info[i];
-								const u32 freq = ai.frequency();
-								const u32 eff_idx = (freq > 1u) ? (vidx / freq) : vidx;
-								const u64 byte_off = static_cast<u64>(eff_idx) * ai.stride();
-								if (byte_off < 0x10000000ull && vm::check_addr(va_addrs[i] + static_cast<u32>(byte_off), vm::page_readable, 16u))
-									read_vertex_attr(va_ptrs[i] + byte_off, ai.type(), ai.size(), inputs[i].v, 0.f, 0.f, 0.f, 1.f);
-								else
-									inputs[i] = reg_defaults[i];
-							}
-							else
-							{
-								inputs[i] = reg_defaults[i];
-							}
+							const auto& av = active_vas[k];
+							const u32 eff_idx = (av.freq > 1u) ? (vidx / av.freq) : vidx;
+							const u64 byte_off = static_cast<u64>(eff_idx) * av.stride;
+							if (byte_off < 0x10000000ull && vm::check_addr(av.addr + static_cast<u32>(byte_off), vm::page_readable, 16u))
+								read_vertex_attr(av.ptr + byte_off, av.type, av.size, inputs[av.idx].v, 0.f, 0.f, 0.f, 1.f);
 						}
 						v = rsx_vp_cpu::execute_vertex(vp_ctx, inputs);
 					}
@@ -1106,16 +1125,15 @@ void WebGPUGSRender::end()
 						std::memcpy(v.tc0, uv, 16);
 					}
 
-					if (is_indexed)
-					{
-						s_vc_slot_gen[slot] = vc_gen;
-						s_vc_key[slot] = vidx;
-						s_vc_val[slot] = v;
-					}
-					return v;
+					const u32 out_idx = static_cast<u32>(frame.vertices.size());
+					frame.vertices.push_back(v);
+					s_vc_slot_gen[slot] = vc_gen;
+					s_vc_key[slot] = vidx;
+					s_vc_out_idx[slot] = out_idx;
+					return out_idx;
 				};
 
-				const u32 first_out = static_cast<u32>(frame.vertices.size());
+				const u32 first_idx_out = static_cast<u32>(frame.indices.size());
 				const u32 cap_elems = std::min<u32>(total_elems, 65536u);
 				std::vector<u32> seq;
 				seq.reserve(std::min<u32>(cap_elems, 4096u));
@@ -1126,61 +1144,61 @@ void WebGPUGSRender::end()
 					switch (dc.primitive)
 					{
 					case rsx::primitive_type::triangles:
-						for (size_t i = 0; i + 2 < n && frame.vertices.size() + 3 <= kMaxFrameVerts; i += 3)
+						for (size_t i = 0; i + 2 < n && frame.indices.size() + 3 <= kMaxFrameIndices && frame.vertices.size() + 3 <= kMaxFrameVerts; i += 3)
 						{
-							frame.vertices.push_back(fetch_vertex(seq[i]));
-							frame.vertices.push_back(fetch_vertex(seq[i + 1]));
-							frame.vertices.push_back(fetch_vertex(seq[i + 2]));
+							frame.indices.push_back(emit_vertex(seq[i]));
+							frame.indices.push_back(emit_vertex(seq[i + 1]));
+							frame.indices.push_back(emit_vertex(seq[i + 2]));
 						}
 						break;
 					case rsx::primitive_type::triangle_strip:
-						for (size_t i = 0; i + 2 < n && frame.vertices.size() + 3 <= kMaxFrameVerts; ++i)
+						for (size_t i = 0; i + 2 < n && frame.indices.size() + 3 <= kMaxFrameIndices && frame.vertices.size() + 3 <= kMaxFrameVerts; ++i)
 						{
 							const u32 i0 = seq[i], i1 = seq[i + 1], i2 = seq[i + 2];
 							if (i0 == i1 || i1 == i2 || i0 == i2) continue;
 							if (i & 1)
 							{
-								frame.vertices.push_back(fetch_vertex(i0));
-								frame.vertices.push_back(fetch_vertex(i2));
-								frame.vertices.push_back(fetch_vertex(i1));
+								frame.indices.push_back(emit_vertex(i0));
+								frame.indices.push_back(emit_vertex(i2));
+								frame.indices.push_back(emit_vertex(i1));
 							}
 							else
 							{
-								frame.vertices.push_back(fetch_vertex(i0));
-								frame.vertices.push_back(fetch_vertex(i1));
-								frame.vertices.push_back(fetch_vertex(i2));
+								frame.indices.push_back(emit_vertex(i0));
+								frame.indices.push_back(emit_vertex(i1));
+								frame.indices.push_back(emit_vertex(i2));
 							}
 						}
 						break;
 					case rsx::primitive_type::triangle_fan:
 					case rsx::primitive_type::polygon:
-						for (size_t i = 1; i + 1 < n && frame.vertices.size() + 3 <= kMaxFrameVerts; ++i)
+						for (size_t i = 1; i + 1 < n && frame.indices.size() + 3 <= kMaxFrameIndices && frame.vertices.size() + 3 <= kMaxFrameVerts; ++i)
 						{
-							frame.vertices.push_back(fetch_vertex(seq[0]));
-							frame.vertices.push_back(fetch_vertex(seq[i]));
-							frame.vertices.push_back(fetch_vertex(seq[i + 1]));
+							frame.indices.push_back(emit_vertex(seq[0]));
+							frame.indices.push_back(emit_vertex(seq[i]));
+							frame.indices.push_back(emit_vertex(seq[i + 1]));
 						}
 						break;
 					case rsx::primitive_type::quads:
-						for (size_t i = 0; i + 3 < n && frame.vertices.size() + 6 <= kMaxFrameVerts; i += 4)
+						for (size_t i = 0; i + 3 < n && frame.indices.size() + 6 <= kMaxFrameIndices && frame.vertices.size() + 4 <= kMaxFrameVerts; i += 4)
 						{
-							const WgpuVertex v0 = fetch_vertex(seq[i]);
-							const WgpuVertex v1 = fetch_vertex(seq[i + 1]);
-							const WgpuVertex v2 = fetch_vertex(seq[i + 2]);
-							const WgpuVertex v3 = fetch_vertex(seq[i + 3]);
-							frame.vertices.push_back(v0); frame.vertices.push_back(v1); frame.vertices.push_back(v2);
-							frame.vertices.push_back(v0); frame.vertices.push_back(v2); frame.vertices.push_back(v3);
+							const u32 v0 = emit_vertex(seq[i]);
+							const u32 v1 = emit_vertex(seq[i + 1]);
+							const u32 v2 = emit_vertex(seq[i + 2]);
+							const u32 v3 = emit_vertex(seq[i + 3]);
+							frame.indices.push_back(v0); frame.indices.push_back(v1); frame.indices.push_back(v2);
+							frame.indices.push_back(v0); frame.indices.push_back(v2); frame.indices.push_back(v3);
 						}
 						break;
 					case rsx::primitive_type::quad_strip:
-						for (size_t i = 0; i + 3 < n && frame.vertices.size() + 6 <= kMaxFrameVerts; i += 2)
+						for (size_t i = 0; i + 3 < n && frame.indices.size() + 6 <= kMaxFrameIndices && frame.vertices.size() + 4 <= kMaxFrameVerts; i += 2)
 						{
-							const WgpuVertex v0 = fetch_vertex(seq[i]);
-							const WgpuVertex v1 = fetch_vertex(seq[i + 1]);
-							const WgpuVertex v2 = fetch_vertex(seq[i + 2]);
-							const WgpuVertex v3 = fetch_vertex(seq[i + 3]);
-							frame.vertices.push_back(v0); frame.vertices.push_back(v1); frame.vertices.push_back(v3);
-							frame.vertices.push_back(v0); frame.vertices.push_back(v3); frame.vertices.push_back(v2);
+							const u32 v0 = emit_vertex(seq[i]);
+							const u32 v1 = emit_vertex(seq[i + 1]);
+							const u32 v2 = emit_vertex(seq[i + 2]);
+							const u32 v3 = emit_vertex(seq[i + 3]);
+							frame.indices.push_back(v0); frame.indices.push_back(v1); frame.indices.push_back(v3);
+							frame.indices.push_back(v0); frame.indices.push_back(v3); frame.indices.push_back(v2);
 						}
 						break;
 					default:
@@ -1190,17 +1208,27 @@ void WebGPUGSRender::end()
 				};
 
 				u32 consumed = 0;
+				const u64 idx_elem_bytes = idx_u16 ? 2ull : 4ull;
 				for (const auto& range : dc.get_ranges())
 				{
 					if (range.count == 0) continue;
+					const u32 range_cap = std::min<u32>(range.count, cap_elems - consumed);
+					bool range_checked = false;
+					if (is_indexed && ibase && range_cap > 0)
+					{
+						const u64 r_off = static_cast<u64>(range.first) * idx_elem_bytes;
+						const u64 r_len = static_cast<u64>(range_cap) * idx_elem_bytes;
+						range_checked = (r_off + r_len < 0x10000000ull) &&
+							vm::check_addr(idx_addr + static_cast<u32>(r_off), vm::page_readable, static_cast<u32>(r_len));
+					}
 					for (u32 k = 0; k < range.count && consumed < cap_elems; ++k, ++consumed)
 					{
 						if (is_indexed)
 						{
 							if (!ibase) break;
 							const u32 elem = range.first + k;
-							const u64 ioff = static_cast<u64>(elem) * (idx_u16 ? 2u : 4u);
-							if (ioff >= 0x10000000ull || !vm::check_addr(idx_addr + static_cast<u32>(ioff), vm::page_readable, idx_u16 ? 2u : 4u)) break;
+							const u64 ioff = static_cast<u64>(elem) * idx_elem_bytes;
+							if (!range_checked && (ioff >= 0x10000000ull || !vm::check_addr(idx_addr + static_cast<u32>(ioff), vm::page_readable, static_cast<u32>(idx_elem_bytes)))) break;
 							const u32 idx = idx_u16
 								? static_cast<u32>(read_be_u16(ibase + ioff))
 								: read_be_u32(ibase + ioff);
@@ -1219,12 +1247,14 @@ void WebGPUGSRender::end()
 					flush_seq();
 				}
 
-				const u32 emitted = static_cast<u32>(frame.vertices.size()) - first_out;
-				if (emitted >= 3)
+				const u32 emitted_idx = static_cast<u32>(frame.indices.size()) - first_idx_out;
+				if (emitted_idx >= 3)
 				{
 					WgpuDrawCmd cmd{};
 					populate_draw_state(cmd, frame, s_sent_tex_keys, s_sent_fp_hashes, current_fragment_program.texture_params,
-					                    surf_addr, sw, sh, first_out, emitted);
+					                    surf_addr, sw, sh, 0u, 0u);
+					cmd.first_index = first_idx_out;
+					cmd.index_count = emitted_idx;
 					frame.draws.push_back(cmd);
 				}
 			}

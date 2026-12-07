@@ -73,6 +73,8 @@ struct WgpuDrawCmd
 
 	uint32_t first_vertex = 0;
 	uint32_t vertex_count = 0;
+	uint32_t first_index = 0;
+	uint32_t index_count = 0;
 
 	// Up to 8 bound fragment textures
 	uint64_t tex_key[kWgpuMaxFragTextures] = {};
@@ -142,6 +144,7 @@ struct WgpuFrameCommands
 	bool clear_depth = false;
 	float clear_rgba[4] = {0.f, 0.f, 0.f, 1.f};
 	std::vector<WgpuVertex> vertices;
+	std::vector<uint32_t> indices;
 	std::vector<WgpuDrawCmd> draws;
 	std::vector<WgpuTextureData> textures;
 	std::vector<WgpuFragmentProgramData> frag_programs;
@@ -157,6 +160,7 @@ struct WgpuFrameCommands
 		clear_rgba[0] = clear_rgba[1] = clear_rgba[2] = 0.f;
 		clear_rgba[3] = 1.f;
 		vertices.clear();
+		indices.clear();
 		draws.clear();
 		textures.clear();
 		frag_programs.clear();
