@@ -346,6 +346,7 @@ namespace
 		uint64_t key = (static_cast<uint64_t>(taddr) << 32) ^ (static_cast<uint64_t>(tw) << 16) ^
 		               static_cast<uint64_t>(th) ^ (static_cast<uint64_t>(tfmt) << 24);
 		key ^= static_cast<uint64_t>(read_be_u32(tbase)) * 0x9E3779B97F4A7C15ull;
+		if (tbf == 0x81u) key ^= static_cast<uint64_t>(tex.remap()) * 0x517CC1B727220A95ull;
 		if (key == 0) key = 1;
 
 		if (sent_keys.count(key)) return key;
@@ -444,9 +445,19 @@ namespace
 					{
 						dst[0] = p[1]; dst[1] = p[2]; dst[2] = p[3]; dst[3] = 255;
 					}
-					else if (tbf == 0x81u) // B8
+					else if (tbf == 0x81u) // B8 (honor RSX remap out_a/r/g/b for font atlases & masks)
 					{
-						dst[0] = dst[1] = dst[2] = p[0]; dst[3] = 255;
+						const u32 remap = tex.remap();
+						auto remap_ch = [&](u32 shift) -> u8 {
+							const u32 out_mode = (remap >> shift) & 3u;
+							if (out_mode == 0u) return 0u;
+							if (out_mode == 1u) return 255u;
+							return p[0];
+						};
+						dst[0] = remap_ch(10u);
+						dst[1] = remap_ch(12u);
+						dst[2] = remap_ch(14u);
+						dst[3] = remap_ch(8u);
 					}
 					else if (tbf == 0x8Bu) // G8B8
 					{
