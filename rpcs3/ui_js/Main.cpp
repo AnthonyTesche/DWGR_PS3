@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstring>
 #include <chrono>
+#include "WasmPerformance.h"
 
 #include <emscripten/bind.h>
 #include <emscripten/val.h>
@@ -42,6 +43,16 @@ namespace vm
 #include "../Emu/Cell/lv2/sys_sync.h"
 
 extern std::vector<std::string> g_ppu_function_names;
+
+namespace wasm_perf
+{
+	std::atomic<bool> enabled{false};
+	std::atomic<std::uint64_t> ppu_samples{0}, ppu_active_samples{0};
+	std::atomic<std::uint64_t> spu_samples{0}, spu_active_samples{0};
+	std::atomic<std::uint64_t> rsx_end_ns{0}, rsx_end_calls{0};
+	std::atomic<std::uint64_t> rsx_prepare_ns{0}, rsx_prepare_calls{0};
+	std::atomic<std::uint64_t> webgpu_render_ns{0}, webgpu_render_calls{0};
+}
 
 extern std::atomic<std::uint32_t> g_boot_main_ppu_cia;
 extern std::atomic<std::uint32_t> g_boot_main_ppu_opcode;
@@ -432,6 +443,26 @@ extern "C" void recreateWebGPUDevice(emscripten::val device, emscripten::val ada
 extern std::atomic<uint64_t> g_browser_disc_size;
 namespace
 {
+	void setPerfTelemetryEnabled(bool value)
+	{
+		wasm_perf::enabled.store(value, std::memory_order_relaxed);
+	}
+	std::string getPerfStats()
+	{
+		char buffer[256];
+		std::snprintf(buffer, sizeof(buffer), "%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu",
+			static_cast<unsigned long long>(wasm_perf::ppu_samples.load(std::memory_order_relaxed)),
+			static_cast<unsigned long long>(wasm_perf::ppu_active_samples.load(std::memory_order_relaxed)),
+			static_cast<unsigned long long>(wasm_perf::spu_samples.load(std::memory_order_relaxed)),
+			static_cast<unsigned long long>(wasm_perf::spu_active_samples.load(std::memory_order_relaxed)),
+			static_cast<unsigned long long>(wasm_perf::rsx_end_ns.load(std::memory_order_relaxed)),
+			static_cast<unsigned long long>(wasm_perf::rsx_end_calls.load(std::memory_order_relaxed)),
+			static_cast<unsigned long long>(wasm_perf::rsx_prepare_ns.load(std::memory_order_relaxed)),
+			static_cast<unsigned long long>(wasm_perf::rsx_prepare_calls.load(std::memory_order_relaxed)),
+			static_cast<unsigned long long>(wasm_perf::webgpu_render_ns.load(std::memory_order_relaxed)),
+			static_cast<unsigned long long>(wasm_perf::webgpu_render_calls.load(std::memory_order_relaxed)));
+		return buffer;
+	}
 	void setDiscImageSize(uint32_t low, uint32_t high)
 	{
 		g_browser_disc_size.store((static_cast<uint64_t>(high) << 32) | low, std::memory_order_release);
@@ -848,6 +879,8 @@ namespace
 
 EMSCRIPTEN_BINDINGS(rpcs3_js_module)
 {
+	emscripten::function("setPerfTelemetryEnabled", &setPerfTelemetryEnabled);
+	emscripten::function("getPerfStats", &getPerfStats);
 	emscripten::function("bootElf",                 &bootElf);
 	emscripten::function("bootDiscImage",           &bootDiscImage);
 	emscripten::function("setDiscImageSize",        &setDiscImageSize);

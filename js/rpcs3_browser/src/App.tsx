@@ -12,7 +12,8 @@ import { getRunnableGame } from './Games';
 const FIXED_ROM_BASE = 'http://localhost:8008';
 
 function Stats({ lastInput, gamepad }: { lastInput: string; gamepad: string }) {
-  const [metrics, setMetrics] = useState({ flips: 0, content: 0, raf: 0, audioState: 'locked', audioFrames: 0, muted: false, buffered: 0 });
+  const perfEnabled = new URLSearchParams(window.location.search).get('perf') === 'true';
+  const [metrics, setMetrics] = useState({ flips: 0, content: 0, raf: 0, audioState: 'locked', audioFrames: 0, muted: false, buffered: 0, perf: '' });
   const rafFrames = useRef(0);
   const [muted, setMuted] = useState(new URLSearchParams(window.location.search).get('mute') === 'true');
   const mutedRef = useRef(muted);
@@ -22,23 +23,35 @@ function Stats({ lastInput, gamepad }: { lastInput: string; gamepad: string }) {
     let previousRaf = 0;
     let previousFlip = Rpcs3Module?.getFlipCount?.() ?? 0;
     let previousContent = Rpcs3Module?.getContentFrames?.() ?? 0;
+    let previousPerf = (Rpcs3Module as any)?.getPerfStats?.() ?? '';
     const countRaf = () => { rafFrames.current++; rafId = requestAnimationFrame(countRaf); };
     rafId = requestAnimationFrame(countRaf);
     const timer = window.setInterval(() => {
+      if (perfEnabled) (Rpcs3Module as any)?.setPerfTelemetryEnabled?.(true);
       const flip = Rpcs3Module?.getFlipCount?.() ?? 0;
       const content = Rpcs3Module?.getContentFrames?.() ?? 0;
+      const perfRaw = perfEnabled ? ((Rpcs3Module as any)?.getPerfStats?.() ?? '') : '';
+      const perfValues = perfRaw.split(',').map((value: string) => Number(value) || 0);
+      const oldPerfValues = previousPerf.split(',').map((value: string) => Number(value) || 0);
+      const perfDelta = perfValues.map((value: number, index: number) => Math.max(0, value - (oldPerfValues[index] || 0)));
+      const rsxMsPerCall = perfDelta[5] ? perfDelta[4] / perfDelta[5] / 1e6 : 0;
+      const prepMsPerCall = perfDelta[7] ? perfDelta[6] / perfDelta[7] / 1e6 : 0;
+      const perf = perfEnabled ? `PPU ${perfDelta[0] ? Math.round(100 * perfDelta[1] / perfDelta[0]) : 0}% · SPU ${perfDelta[2] ? Math.round(100 * perfDelta[3] / perfDelta[2]) : 0}% · RSX CPU ${rsxMsPerCall.toFixed(2)} ms/call (prepare ${prepMsPerCall.toFixed(2)} ms/call) · WebGPU CPU ${(perfDelta[9] ? perfDelta[8] / perfDelta[9] / 1e6 : 0).toFixed(2)} ms/call` : '';
+      const flipDelta = Math.max(0, flip - previousFlip);
       const audio = (window as any).__rpcs3Audio?.getStats?.() ?? {};
       const next = {
-        flips: Math.max(0, flip - previousFlip),
+        flips: flipDelta,
         content: Math.max(0, content - previousContent),
         raf: rafFrames.current - previousRaf,
         audioState: audio.state || 'locked',
         audioFrames: audio.producedFrames || 0,
         muted: Boolean(audio.muted ?? mutedRef.current),
         buffered: audio.bufferedFrames || 0,
+        perf,
       };
       previousFlip = flip;
       previousContent = content;
+      previousPerf = perfRaw;
       previousRaf = rafFrames.current;
       setMetrics(next);
       const canvas = document.getElementById('outputCanvas');
@@ -47,11 +60,15 @@ function Stats({ lastInput, gamepad }: { lastInput: string; gamepad: string }) {
           browserRafFps: String(next.raf), flipFps: String(next.flips), contentFps: String(next.content),
           audioState: next.audioState, audioFrames: String(next.audioFrames), audioMuted: String(next.muted),
           gamepad: gamepad === 'nenhum' ? 'disconnected' : 'connected', lastInput,
+          perfEnabled: String(perfEnabled), perf,
         });
       }
     }, 1000);
-    return () => { cancelAnimationFrame(rafId); clearInterval(timer); };
-  }, [gamepad, lastInput]);
+    return () => {
+      cancelAnimationFrame(rafId);
+      clearInterval(timer);
+    };
+  }, [gamepad, lastInput, perfEnabled]);
   const toggleMute = () => {
     void (window as any).__rpcs3Audio?.start?.();
     const next = !muted;
@@ -68,6 +85,7 @@ function Stats({ lastInput, gamepad }: { lastInput: string; gamepad: string }) {
         <button type="button" onClick={toggleMute} onPointerDown={() => { void (window as any).__rpcs3Audio?.start?.(); }}>{muted ? 'Ativar som' : 'Silenciar'}</button>
       </div>
       <div className="telemetry__input">Gamepad: {gamepad} · Último input: {lastInput || '—'}</div>
+      {perfEnabled && <div className="telemetry__input">{metrics.perf || 'Coletando perfil de desempenho…'}</div>}
     </div>
   );
 }
@@ -465,6 +483,7 @@ function App() {
 
   const urlParams = new URLSearchParams(window.location.search);
   const showFPS = urlParams.get('showFPS') !== 'false';
+  const perfEnabled = urlParams.get('perf') === 'true';
   const autoInit = urlParams.get('autoInit') !== 'false';
   // ?loadFixedRom=true — fetch the active game's ROM from a local fileserver
   // and boot it without the user picking a file. Used for compare-mode and
@@ -477,6 +496,12 @@ function App() {
 
   const [bootHidden, setBootHidden] = useState(false);
   const [fixedRomTriggered, setFixedRomTriggered] = useState(false);
+
+  useEffect(() => {
+    if (state.value !== 'unknown') {
+      (Rpcs3Module as any)?.setPerfTelemetryEnabled?.(perfEnabled);
+    }
+  }, [state.value, perfEnabled]);
 
   // Auto-initialize the WASM module on mount unless explicitly disabled.
   // The Play! flow used dispatch(init()) from index.tsx; here we do the
@@ -640,7 +665,7 @@ function App() {
   return (
     <div className="App">
       <BuildTag />
-      {showFPS && state.value === 'loaded' && <Stats lastInput={lastInput} gamepad={gamepad} />}
+      {showFPS && (state.value === 'loaded' || perfEnabled) && <Stats lastInput={lastInput} gamepad={gamepad} />}
       {bootHidden && <LoadingGauge />}
       {showPanel && (
         <div className="boot-panel">

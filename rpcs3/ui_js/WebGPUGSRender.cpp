@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "WebGPUGSRender.h"
 #include "WebGPUCmdStream.h"
+#include "WasmPerformance.h"
 #include "RSXVertexExec.h"
 #include "Emu/Memory/vm.h"
 #include "Emu/RSX/gcm_enums.h"
@@ -765,6 +766,7 @@ namespace
 	                         rsx::fragment_program_texture_config& fp_texture_params,
 	                         u32 surf_addr, u32 sw, u32 sh, u32 first_v, u32 vcount)
 	{
+		wasm_perf::scoped_timer perf_timer(wasm_perf::rsx_prepare_ns, wasm_perf::rsx_prepare_calls);
 		cmd.is_clear = false;
 		cmd.surface_addr = surf_addr;
 		cmd.depth_addr = get_active_depth_surface_addr();
@@ -895,6 +897,7 @@ WebGPUGSRender::WebGPUGSRender(utils::serial* ar) noexcept : GSRender(ar)
 void WebGPUGSRender::end()
 {
 #ifdef __EMSCRIPTEN__
+	wasm_perf::scoped_timer perf_timer(wasm_perf::rsx_end_ns, wasm_perf::rsx_end_calls);
 	static thread_local std::unordered_set<uint64_t> s_sent_tex_keys;
 	static thread_local std::unordered_set<uint64_t> s_sent_fp_hashes;
 	static thread_local float s_vp_consts[512][4];

@@ -1,4 +1,5 @@
 #include "GSH_WebGPUJs.h"
+#include "WasmPerformance.h"
 
 #include <algorithm>
 #include <atomic>
@@ -916,6 +917,7 @@ CGSH_WebGPUJs::DepthTarget* CGSH_WebGPUJs::GetOrCreateDepthSurface(uint32_t addr
 bool CGSH_WebGPUJs::Render()
 {
 #ifdef HAS_WEBGPU
+	wasm_perf::scoped_timer perf_timer(wasm_perf::webgpu_render_ns, wasm_perf::webgpu_render_calls);
 	if (!m_surface || !m_device || !m_queue) return false;
 
 	{

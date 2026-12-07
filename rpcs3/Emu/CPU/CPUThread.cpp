@@ -13,6 +13,9 @@
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/perf_meter.hpp"
+#ifdef __EMSCRIPTEN__
+#include "ui_js/WasmPerformance.h"
+#endif
 
 #include "util/asm.hpp"
 #include <thread>
@@ -403,6 +406,18 @@ struct cpu_prof
 
 					// Append occurrence
 					info.samples++;
+#ifdef __EMSCRIPTEN__
+					if (wasm_perf::enabled.load(std::memory_order_relaxed) && ppu)
+					{
+						wasm_perf::ppu_samples.fetch_add(1, std::memory_order_relaxed);
+						if (cpu_flag::wait - state) wasm_perf::ppu_active_samples.fetch_add(1, std::memory_order_relaxed);
+					}
+					else if (wasm_perf::enabled.load(std::memory_order_relaxed) && spu)
+					{
+						wasm_perf::spu_samples.fetch_add(1, std::memory_order_relaxed);
+						if (cpu_flag::wait - state) wasm_perf::spu_active_samples.fetch_add(1, std::memory_order_relaxed);
+					}
+#endif
 
 					if (cpu_flag::wait - state)
 					{
@@ -674,7 +689,11 @@ void cpu_thread::operator()()
 	{
 	case thread_class::ppu:
 	{
-		if (g_cfg.core.ppu_prof)
+		if (g_cfg.core.ppu_prof
+#ifdef __EMSCRIPTEN__
+			|| wasm_perf::enabled.load(std::memory_order_relaxed)
+#endif
+		)
 		{
 			g_fxo->get<cpu_profiler>().registered.push(id);
 		}
@@ -683,7 +702,11 @@ void cpu_thread::operator()()
 	}
 	case thread_class::spu:
 	{
-		if (g_cfg.core.spu_prof || g_cfg.core.spu_debug)
+		if (g_cfg.core.spu_prof || g_cfg.core.spu_debug
+#ifdef __EMSCRIPTEN__
+			|| wasm_perf::enabled.load(std::memory_order_relaxed)
+#endif
+		)
 		{
 			g_fxo->get<cpu_profiler>().registered.push(id);
 		}
@@ -787,9 +810,9 @@ void cpu_thread::operator()()
 			continue;
 		}
 
-		#ifdef __EMSCRIPTEN__
+#ifdef __EMSCRIPTEN__
 		if (wasm_main_ppu) g_boot_main_worker_stage.store(5, std::memory_order_relaxed);
-		#endif
+#endif
 		state.wait(state0);
 #ifdef __EMSCRIPTEN__
 	if (wasm_main_ppu) g_boot_main_worker_stage.store(6 | (static_cast<u32>(static_cast<bs_t<cpu_flag>::under>(+state)) << 8), std::memory_order_relaxed);
