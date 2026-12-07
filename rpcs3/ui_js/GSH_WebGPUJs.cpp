@@ -186,6 +186,8 @@ void CGSH_WebGPUJs::InitRsxPipelineResources()
 	// Vertex attributes carry CPU-executed RSX VP outputs (pos, col0, col1, tc0..tc7, fogc).
 	// Fragment stage either executes the bound RSX FP bytecode (flags & 1) or falls back to t0 * col0.
 	static const char* kRsxInterpWGSL = R"WGSL(
+diagnostic(off, derivative_uniformity);
+
 struct VSIn {
   @location(0)  pos  : vec4<f32>,
   @location(1)  col0 : vec4<f32>,
@@ -568,6 +570,8 @@ fn alpha_test_fail(a : f32, fn_code : u32, ref_val : f32) -> bool {
         case 0x0Fu: { res = select(vec4<f32>(0.0), vec4<f32>(1.0), s0 == s1); }// SEQ
         case 0x10u: { res = fract(s0); }                                       // FRC
         case 0x11u: { res = floor(s0); }                                       // FLR
+        case 0x15u: { res = dpdx(s0); }                                        // DDX
+        case 0x16u: { res = dpdy(s0); }                                        // DDY
         case 0x17u, 0x19u, 0x31u: {                                            // TEX / TXD / TXB
           let u = (w0 >> 17u) & 0xFu;
           res = sample_unit(u, s0.xy, 0.0);
