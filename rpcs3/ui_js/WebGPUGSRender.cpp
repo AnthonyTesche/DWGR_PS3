@@ -342,11 +342,67 @@ namespace
 			tbf == 0x9Au;   // W16_Z16_Y16_X16_FLOAT
 		if (!supported_fmt || (!tlin && !is_pow2 && !is_dxt)) { out_skip_fmt = (0x500u | tfmt); return 0; }
 
-		// Fast content fingerprint (addr + dims + fmt + sampled words)
+		const u32 raw_pitch = tex.pitch();
+		u32 bpp = 2u;
+		u32 blk_bytes = 8u;
+		u32 bx_count = 1u;
+		u32 by_count = 1u;
+		u32 tpitch = 0u;
+		u64 max_need = 0ull;
+		if (is_dxt)
+		{
+			blk_bytes = (tbf == 0x86u) ? 8u : 16u;
+			bx_count = std::max(1u, (tw + 3u) >> 2);
+			by_count = std::max(1u, (th + 3u) >> 2);
+			tpitch = raw_pitch ? raw_pitch : bx_count * blk_bytes;
+			max_need = (by_count > 0 ? static_cast<u64>(by_count - 1u) * tpitch : 0ull) + static_cast<u64>(bx_count) * blk_bytes;
+		}
+		else
+		{
+			if (tbf == 0x85u || tbf == 0x9Eu) bpp = 4u;
+			else if (tbf == 0x81u) bpp = 1u;
+			else if (tbf == 0x9Au) bpp = 8u;
+			tpitch = raw_pitch ? raw_pitch : tw * bpp;
+			max_need = tlin
+				? ((th > 0 ? static_cast<u64>(th - 1u) * tpitch : 0ull) + static_cast<u64>(tw) * bpp)
+				: (static_cast<u64>(tw) * th * bpp);
+		}
+		if (max_need == 0ull || max_need > 0x10000000ull || !vm::check_addr(taddr, vm::page_readable, static_cast<u32>(max_need))) return 0;
+
+		const auto remap = tex.decoded_remap();
+
+		// Content fingerprint across the full texture so dynamic updates (e.g., Scaleform font atlases)
+		// invalidate the cache even when pixel (0,0) does not change.
 		uint64_t key = (static_cast<uint64_t>(taddr) << 32) ^ (static_cast<uint64_t>(tw) << 16) ^
 		               static_cast<uint64_t>(th) ^ (static_cast<uint64_t>(tfmt) << 24);
-		key ^= static_cast<uint64_t>(read_be_u32(tbase)) * 0x9E3779B97F4A7C15ull;
-		if (tbf == 0x81u) key ^= static_cast<uint64_t>(tex.remap()) * 0x517CC1B727220A95ull;
+		key ^= static_cast<uint64_t>(remap.encoded) * 0x517CC1B727220A95ull;
+		if (max_need >= 4ull)
+		{
+			const u64 limit = max_need - 4ull;
+			if (tbf == 0x81u || max_need <= 65536ull)
+			{
+				const u64 stride = (max_need <= 16384ull) ? 8ull : 16ull;
+				for (u64 off = 0; off <= limit; off += stride)
+				{
+					key ^= static_cast<uint64_t>(read_be_u32(tbase + off));
+					key *= 0x9E3779B97F4A7C15ull;
+				}
+			}
+			else
+			{
+				const u64 step = std::max<u64>(4ull, limit / 64ull);
+				for (u64 off = 0; off <= limit; off += step)
+				{
+					key ^= static_cast<uint64_t>(read_be_u32(tbase + off));
+					key *= 0x9E3779B97F4A7C15ull;
+				}
+			}
+			key ^= static_cast<uint64_t>(read_be_u32(tbase + limit)) * 0xBF58476D1CE4E5B9ull;
+		}
+		else
+		{
+			key ^= static_cast<uint64_t>(tbase[0]) * 0x9E3779B97F4A7C15ull;
+		}
 		if (key == 0) key = 1;
 
 		if (sent_keys.count(key)) return key;
@@ -359,15 +415,8 @@ namespace
 		td.height = th;
 		td.rgba.resize(static_cast<size_t>(tw) * th * 4u);
 
-		const u32 raw_pitch = tex.pitch();
 		if (is_dxt)
 		{
-			const u32 blk_bytes = (tbf == 0x86u) ? 8u : 16u;
-			const u32 bx_count = std::max(1u, (tw + 3u) >> 2);
-			const u32 by_count = std::max(1u, (th + 3u) >> 2);
-			const u32 tpitch = raw_pitch ? raw_pitch : bx_count * blk_bytes;
-			const u64 max_need = (by_count > 0 ? static_cast<u64>(by_count - 1u) * tpitch : 0ull) + static_cast<u64>(bx_count) * blk_bytes;
-			if (max_need > 0x10000000ull || !vm::check_addr(taddr, vm::page_readable, static_cast<u32>(max_need))) return 0;
 			for (u32 by = 0; by < by_count; ++by)
 			{
 				for (u32 bx = 0; bx < bx_count; ++bx)
@@ -419,15 +468,6 @@ namespace
 		}
 		else
 		{
-			u32 bpp = 2u;
-			if (tbf == 0x85u || tbf == 0x9Eu) bpp = 4u;
-			else if (tbf == 0x81u) bpp = 1u;
-			else if (tbf == 0x9Au) bpp = 8u;
-			const u32 tpitch = raw_pitch ? raw_pitch : tw * bpp;
-			const u64 max_need = tlin
-				? ((th > 0 ? static_cast<u64>(th - 1u) * tpitch : 0ull) + static_cast<u64>(tw) * bpp)
-				: (static_cast<u64>(tw) * th * bpp);
-			if (max_need > 0x10000000ull || !vm::check_addr(taddr, vm::page_readable, static_cast<u32>(max_need))) return 0;
 			for (u32 y = 0; y < th; ++y)
 			{
 				u8* dst_row = td.rgba.data() + static_cast<size_t>(y) * tw * 4u;
@@ -445,19 +485,9 @@ namespace
 					{
 						dst[0] = p[1]; dst[1] = p[2]; dst[2] = p[3]; dst[3] = 255;
 					}
-					else if (tbf == 0x81u) // B8 (honor RSX remap out_a/r/g/b for font atlases & masks)
+					else if (tbf == 0x81u) // B8 (replicate to ARGB before unified RSX channel remap)
 					{
-						const u32 remap = tex.remap();
-						auto remap_ch = [&](u32 shift) -> u8 {
-							const u32 out_mode = (remap >> shift) & 3u;
-							if (out_mode == 0u) return 0u;
-							if (out_mode == 1u) return 255u;
-							return p[0];
-						};
-						dst[0] = remap_ch(10u);
-						dst[1] = remap_ch(12u);
-						dst[2] = remap_ch(14u);
-						dst[3] = remap_ch(8u);
+						dst[0] = dst[1] = dst[2] = dst[3] = p[0];
 					}
 					else if (tbf == 0x8Bu) // G8B8
 					{
@@ -500,6 +530,21 @@ namespace
 						dst[3] = static_cast<u8>(((w16 >> 12) & 0xFu) * 17u);
 					}
 				}
+			}
+		}
+
+		if (remap.encoded != RSX_TEXTURE_REMAP_IDENTITY)
+		{
+			const size_t total_px = static_cast<size_t>(tw) * th;
+			u8* px = td.rgba.data();
+			for (size_t i = 0; i < total_px; ++i, px += 4)
+			{
+				const std::array<u8, 4> argb = { px[3], px[0], px[1], px[2] };
+				const auto out = remap.remap<u8>(argb, 0u, 255u);
+				px[0] = out[1];
+				px[1] = out[2];
+				px[2] = out[3];
+				px[3] = out[0];
 			}
 		}
 
