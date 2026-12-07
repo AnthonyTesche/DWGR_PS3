@@ -350,7 +350,7 @@ namespace
 		if (key == 0) key = 1;
 
 		if (sent_keys.count(key)) return key;
-		if (sent_keys.size() > 512) sent_keys.clear();
+		if (sent_keys.size() > 1024) sent_keys.clear();
 		sent_keys.insert(key);
 
 		WgpuTextureData td;
@@ -881,13 +881,7 @@ void WebGPUGSRender::end()
 		ctx.has_valid_program = rsx_vp_cpu::is_valid_vp(ctx.program, ctx.start_pc);
 		if (ctx.has_valid_program)
 		{
-			for (u32 i = 0; i < 512u; ++i)
-			{
-				for (u32 c = 0; c < 4u; ++c)
-				{
-					std::memcpy(&s_vp_consts[i][c], &rsx::method_registers.transform_constants[i][c], sizeof(float));
-				}
-			}
+			std::memcpy(s_vp_consts, rsx::method_registers.transform_constants.data(), sizeof(s_vp_consts));
 			ctx.constants = s_vp_consts;
 			ctx.branch_bits = rsx::method_registers.transform_branch_bits();
 			ctx.output_mask = rsx::method_registers.vertex_attrib_output_mask();
@@ -964,15 +958,25 @@ void WebGPUGSRender::end()
 				const bool restart_en = is_indexed && rsx::method_registers.restart_index_enabled();
 				const u32 restart_idx = rsx::method_registers.restart_index();
 
-				// Per-draw vertex cache so indexed meshes only run the CPU VP once per unique vertex!
-				std::unordered_map<u32, WgpuVertex> vcache;
-				if (is_indexed) vcache.reserve(std::min<u32>(total_elems, 4096u));
+				// Zero-alloc direct-mapped per-draw vertex cache (generation-stamped for O(1) clear).
+				constexpr u32 kVcacheSize = 4096u;
+				constexpr u32 kVcacheMask = kVcacheSize - 1u;
+				static thread_local u32 s_vc_gen = 0;
+				static thread_local u32 s_vc_slot_gen[kVcacheSize]{};
+				static thread_local u32 s_vc_key[kVcacheSize]{};
+				static thread_local WgpuVertex s_vc_val[kVcacheSize]{};
+				if (++s_vc_gen == 0u)
+				{
+					std::memset(s_vc_slot_gen, 0, sizeof(s_vc_slot_gen));
+					s_vc_gen = 1u;
+				}
+				const u32 vc_gen = s_vc_gen;
 
 				auto fetch_vertex = [&](u32 vidx) -> WgpuVertex {
-					if (is_indexed)
+					const u32 slot = vidx & kVcacheMask;
+					if (is_indexed && s_vc_slot_gen[slot] == vc_gen && s_vc_key[slot] == vidx)
 					{
-						auto it = vcache.find(vidx);
-						if (it != vcache.end()) return it->second;
+						return s_vc_val[slot];
 					}
 
 					WgpuVertex v{};
@@ -1057,7 +1061,12 @@ void WebGPUGSRender::end()
 						std::memcpy(v.tc0, uv, 16);
 					}
 
-					if (is_indexed) vcache.emplace(vidx, v);
+					if (is_indexed)
+					{
+						s_vc_slot_gen[slot] = vc_gen;
+						s_vc_key[slot] = vidx;
+						s_vc_val[slot] = v;
+					}
 					return v;
 				};
 

@@ -969,7 +969,7 @@ bool CGSH_WebGPUJs::Render()
 		m_lastConsumedFlip = m_activeFrame.flip_id;
 
 		// Upload newly decoded textures into GPU texture cache.
-		if (m_texCache.size() > 512) m_texCache.clear();
+		if (m_texCache.size() > 1024) m_texCache.clear();
 		for (const auto& tdata : m_activeFrame.textures)
 		{
 			if (!tdata.width || !tdata.height || tdata.rgba.empty()) continue;
