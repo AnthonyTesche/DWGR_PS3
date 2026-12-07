@@ -254,6 +254,11 @@ extern void pad_state_notify_state_change(usz index, u32 state)
 	send_sys_io_connect_event(index, state);
 }
 
+#ifdef __EMSCRIPTEN__
+std::atomic<uint32_t> g_wasm_pad_get_ok{0};
+std::atomic<uint32_t> g_wasm_pad_get_nd{0};
+#endif
+
 error_code cellPadInit(ppu_thread& ppu, u32 max_connect)
 {
 	cellPad.warning("cellPadInit(max_connect=%d)", max_connect);
@@ -282,6 +287,9 @@ error_code cellPadInit(ppu_thread& ppu, u32 max_connect)
 		if (!pads[i]->is_fake_pad && pads[i]->is_connected())
 		{
 			send_sys_io_connect_event(i, CELL_PAD_STATUS_CONNECTED);
+#ifdef __EMSCRIPTEN__
+			cellPad_NotifyStateChange(i, CELL_PAD_STATUS_CONNECTED, false);
+#endif
 		}
 	}
 
@@ -714,8 +722,16 @@ error_code cellPadGetData(u32 port_no, vm::ptr<CellPadData> data)
 	const auto& pad = pads[port_no];
 
 	if (pad->is_fake_pad || !config.is_reportedly_connected(port_no) || !pad->is_connected())
+	{
+#ifdef __EMSCRIPTEN__
+		g_wasm_pad_get_nd.fetch_add(1, std::memory_order_relaxed);
+#endif
 		return not_an_error(CELL_PAD_ERROR_NO_DEVICE);
+	}
 
+#ifdef __EMSCRIPTEN__
+	g_wasm_pad_get_ok.fetch_add(1, std::memory_order_relaxed);
+#endif
 	pad_get_data(port_no, data.get_ptr());
 
 	if (g_cfg.io.pad_debug_overlay && !g_cfg.video.debug_overlay && port_no == 0)

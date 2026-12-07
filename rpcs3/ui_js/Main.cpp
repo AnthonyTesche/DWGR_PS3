@@ -76,6 +76,10 @@ extern std::atomic<std::uint32_t> g_wasm_game_data_calls;
 extern std::atomic<std::uint32_t> g_wasm_lv2_timeout_queued;
 extern std::atomic<std::uint32_t> g_wasm_lv2_timeout_fired;
 extern std::atomic<std::uint32_t> g_wasm_lv2_timeout_thread;
+extern std::atomic<uint32_t> g_wasm_pad_digital1;
+extern std::atomic<uint32_t> g_wasm_pad_digital2;
+extern std::atomic<uint32_t> g_wasm_pad_get_ok;
+extern std::atomic<uint32_t> g_wasm_pad_get_nd;
 extern std::atomic<std::uint32_t> g_wasm_lv2_sleep_stage;
 extern std::atomic<std::uint32_t> g_wasm_lv2_sleep_timeout;
 extern std::atomic<std::uint32_t> g_wasm_lv2_sleep_thread;
@@ -659,10 +663,14 @@ namespace
 			const auto* p0 = lv2_obj::get_running_ppu(0);
 			const auto* p1 = lv2_obj::get_running_ppu(1);
 			const auto* p2 = lv2_obj::get_running_ppu(2);
-			std::snprintf(lv2diag, sizeof(lv2diag), " lv2[q=%x>%x>%x flips=%llu cf=%u rsx(d=%llu c=%llu cmd=%u prim=%u v=%u %ux%u clr=%08x) fs(#%u err=%x %s) evq9(s=%u c=%u l=%u id=%x t=%llu) tty(#%u %s)]",
+			std::snprintf(lv2diag, sizeof(lv2diag), " lv2[q=%x>%x>%x flips=%llu cf=%u pad(%u/%u %x/%x) rsx(d=%llu c=%llu cmd=%u prim=%u v=%u %ux%u clr=%08x) fs(#%u err=%x %s) evq9(s=%u c=%u l=%u id=%x t=%llu) tty(#%u %s)]",
 				p0 ? p0->id : 0u, p1 ? p1->id : 0u, p2 ? p2->id : 0u,
 				static_cast<unsigned long long>(g_webgpu_flip_count.load(std::memory_order_relaxed)),
 				g_webgpu_content_frames.load(std::memory_order_relaxed),
+				g_wasm_pad_get_ok.load(std::memory_order_relaxed),
+				g_wasm_pad_get_nd.load(std::memory_order_relaxed),
+				g_wasm_pad_digital1.load(std::memory_order_relaxed),
+				g_wasm_pad_digital2.load(std::memory_order_relaxed),
 				static_cast<unsigned long long>(g_webgpu_draw_count.load(std::memory_order_relaxed)),
 				static_cast<unsigned long long>(g_webgpu_clear_count.load(std::memory_order_relaxed)),
 				g_webgpu_last_cmd.load(std::memory_order_relaxed),

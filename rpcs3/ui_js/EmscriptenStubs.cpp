@@ -61,6 +61,7 @@ extern std::atomic<uint32_t> g_wasm_pad_lx;
 extern std::atomic<uint32_t> g_wasm_pad_ly;
 extern std::atomic<uint32_t> g_wasm_pad_rx;
 extern std::atomic<uint32_t> g_wasm_pad_ry;
+extern atomic_t<bool> g_game_window_focused;
 
 pad_thread::pad_thread(void* curthread, void* curwindow, std::string_view title_id)
     : m_curthread(curthread)
@@ -102,6 +103,9 @@ pad_thread::pad_thread(void* curthread, void* curwindow, std::string_view title_
             m_pads[i] = std::make_shared<Pad>(pad_handler::null, static_cast<u32>(i), 0u, 0u, 0u);
         }
     }
+    m_info.now_connect = 1;
+    m_info.ignore_input = false;
+    g_game_window_focused = true;
     pad::g_pad_thread = this;
     pad::g_started = true;
 }
