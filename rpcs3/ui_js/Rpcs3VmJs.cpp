@@ -49,6 +49,7 @@
 #include "Emu/RSX/GSFrameBase.h"
 #include "Emu/RSX/Null/NullGSRender.h"
 #include "Emu/RSX/RSXThread.h"
+#include "Emu/Audio/Null/NullAudioBackend.h"
 #include "WebAudioBackend.h"
 #include "Input/pad_thread.h"
 #include "WebGPUGSRender.h"
@@ -277,7 +278,7 @@ void CRpcs3VmJs::CreateVM()
 	// (never reaches a flip before the host memory cap) AND the SPURS kernel's idle
 	// timeout fires a premature GROUP_EXIT. 10 = 10x deadline relief + 10x faster
 	// boot than scale=1. (Overrides the wasm default of 1 in system_config.h.)
-	g_cfg.core.clocks_scale.set(15);
+	g_cfg.core.clocks_scale.set(10);
 	g_cfg.video.resolution.set(video_resolution::_480p);     // 480p framebuffer (vs 720p default) → smaller textures
 	g_cfg.video.frame_limit.set(frame_limit_type::none);     // Don't artificially sleep on browser frames
 	g_cfg.video.disable_vertex_cache.set(true);              // Skip vertex cache → smaller GPU buffers
@@ -357,6 +358,10 @@ void CRpcs3VmJs::CreateVM()
 	};
 	callbacks.get_audio = []()
 	{
+		if (g_cfg.audio.renderer == audio_renderer::null)
+		{
+			return std::shared_ptr<AudioBackend>(std::make_shared<NullAudioBackend>());
+		}
 		return std::shared_ptr<AudioBackend>(std::make_shared<WebAudioBackend>());
 	};
 	callbacks.get_audio_enumerator = [](u64) { return std::shared_ptr<audio_device_enumerator>(); };

@@ -95,7 +95,7 @@ struct cfg_root : cfg::node
 		// wait_ready); at 100% the slow SPU misses them and libspurs asserts. Lower
 		// emulated clock lets the SPU reach its ready/idle state within those
 		// deadlines. (Slows overall game speed in real time — fine for bring-up.)
-		cfg::_int<1, 3000> clocks_scale{ this, "Clocks scale", 15 };
+		cfg::_int<1, 3000> clocks_scale{ this, "Clocks scale", 10 };
 #else
 		cfg::_int<10, 3000> clocks_scale{ this, "Clocks scale", 100 }; // Changing this from 100 (percentage) may affect game speed in unexpected ways
 #endif
