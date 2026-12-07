@@ -370,7 +370,7 @@ function LoadingGauge() {
   useEffect(() => {
     if (done) return;
     const id = setInterval(() => {
-      if (activityRef.current.contentFrames >= 60) setDone(true);
+      if (activityRef.current.contentFrames >= 8) setDone(true);
     }, 100);
     return () => clearInterval(id);
   }, [done]);
