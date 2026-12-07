@@ -257,6 +257,23 @@ extern void pad_state_notify_state_change(usz index, u32 state)
 #ifdef __EMSCRIPTEN__
 std::atomic<uint32_t> g_wasm_pad_get_ok{0};
 std::atomic<uint32_t> g_wasm_pad_get_nd{0};
+
+static void wasm_ensure_port0_connected(pad_info& config, const std::array<std::shared_ptr<Pad>, CELL_PAD_MAX_PORT_NUM>& pads)
+{
+	if (config.get_max_connect() == 0 || !pads[0] || pads[0]->is_fake_pad || !pads[0]->is_connected())
+		return;
+	pad_data_internal& ri = config.reported_info[0];
+	if (!(ri.port_status & CELL_PAD_STATUS_CONNECTED))
+	{
+		ri.port_status = CELL_PAD_STATUS_CONNECTED | CELL_PAD_STATUS_ASSIGN_CHANGES;
+		ri.device_capability = pads[0]->m_device_capability;
+		ri.device_type = pads[0]->m_device_type;
+		ri.pclass_type = pads[0]->m_class_type;
+		ri.pclass_profile = pads[0]->m_class_profile;
+		ri.vendor_id = 0x054C;
+		ri.product_id = 0x0268;
+	}
+}
 #endif
 
 error_code cellPadInit(ppu_thread& ppu, u32 max_connect)
@@ -287,9 +304,6 @@ error_code cellPadInit(ppu_thread& ppu, u32 max_connect)
 		if (!pads[i]->is_fake_pad && pads[i]->is_connected())
 		{
 			send_sys_io_connect_event(i, CELL_PAD_STATUS_CONNECTED);
-#ifdef __EMSCRIPTEN__
-			cellPad_NotifyStateChange(i, CELL_PAD_STATUS_CONNECTED, false);
-#endif
 		}
 	}
 
@@ -350,6 +364,9 @@ error_code cellPadClearBuf(u32 port_no)
 
 	const auto handler = pad::get_pad_thread();
 	const auto& pads = handler->GetPads();
+#ifdef __EMSCRIPTEN__
+	wasm_ensure_port0_connected(config, pads);
+#endif
 	const auto& pad = pads[port_no];
 
 	if (pad->is_fake_pad || !config.is_reportedly_connected(port_no) || !pad->is_connected())
@@ -719,6 +736,9 @@ error_code cellPadGetData(u32 port_no, vm::ptr<CellPadData> data)
 
 	const auto handler = pad::get_pad_thread();
 	const auto& pads = handler->GetPads();
+#ifdef __EMSCRIPTEN__
+	wasm_ensure_port0_connected(config, pads);
+#endif
 	const auto& pad = pads[port_no];
 
 	if (pad->is_fake_pad || !config.is_reportedly_connected(port_no) || !pad->is_connected())
@@ -813,6 +833,9 @@ error_code cellPadPeriphGetData(u32 port_no, vm::ptr<CellPadPeriphData> data)
 
 	const auto handler = pad::get_pad_thread();
 	const auto& pads = handler->GetPads();
+#ifdef __EMSCRIPTEN__
+	wasm_ensure_port0_connected(config, pads);
+#endif
 	const auto& pad = pads[port_no];
 
 	if (pad->is_fake_pad || !config.is_reportedly_connected(port_no) || !pad->is_connected())
@@ -845,6 +868,9 @@ error_code cellPadGetRawData(u32 port_no, vm::ptr<CellPadData> data)
 
 	const auto handler = pad::get_pad_thread();
 	const auto& pads = handler->GetPads();
+#ifdef __EMSCRIPTEN__
+	wasm_ensure_port0_connected(config, pads);
+#endif
 	const auto& pad = pads[port_no];
 
 	if (pad->is_fake_pad || !config.is_reportedly_connected(port_no) || !pad->is_connected())
@@ -910,6 +936,9 @@ error_code cellPadSetActDirect(u32 port_no, vm::ptr<CellPadActParam> param)
 
 	const auto handler = pad::get_pad_thread();
 	const auto& pads = handler->GetPads();
+#ifdef __EMSCRIPTEN__
+	wasm_ensure_port0_connected(config, pads);
+#endif
 	const auto& pad = pads[port_no];
 
 	if (pad->is_fake_pad || !config.is_reportedly_connected(port_no) || !pad->is_connected())
@@ -993,6 +1022,9 @@ error_code cellPadGetInfo2(vm::ptr<CellPadInfo2> info)
 	u32 now_connect = 0;
 
 	const auto& pads = handler->GetPads();
+#ifdef __EMSCRIPTEN__
+	wasm_ensure_port0_connected(config, pads);
+#endif
 
 	for (u32 i = 0; i < config.get_max_connect(); ++i)
 	{
@@ -1037,6 +1069,9 @@ error_code cellPadGetCapabilityInfo(u32 port_no, vm::ptr<CellPadCapabilityInfo> 
 
 	const auto handler = pad::get_pad_thread();
 	const auto& pads = handler->GetPads();
+#ifdef __EMSCRIPTEN__
+	wasm_ensure_port0_connected(config, pads);
+#endif
 	const auto& pad = pads[port_no];
 
 	if (pad->is_fake_pad || !config.is_reportedly_connected(port_no) || !pad->is_connected())
@@ -1101,6 +1136,9 @@ error_code cellPadInfoPressMode(u32 port_no)
 
 	const auto handler = pad::get_pad_thread();
 	const auto& pads = handler->GetPads();
+#ifdef __EMSCRIPTEN__
+	wasm_ensure_port0_connected(config, pads);
+#endif
 	const auto& pad = pads[port_no];
 
 	if (pad->is_fake_pad || !config.is_reportedly_connected(port_no) || !pad->is_connected())
@@ -1128,6 +1166,9 @@ error_code cellPadInfoSensorMode(u32 port_no)
 
 	const auto handler = pad::get_pad_thread();
 	const auto& pads = handler->GetPads();
+#ifdef __EMSCRIPTEN__
+	wasm_ensure_port0_connected(config, pads);
+#endif
 	const auto& pad = pads[port_no];
 
 	if (pad->is_fake_pad || !config.is_reportedly_connected(port_no) || !pad->is_connected())
@@ -1156,6 +1197,9 @@ error_code cellPadSetPressMode(u32 port_no, u32 mode)
 
 	const auto handler = pad::get_pad_thread();
 	const auto& pads = handler->GetPads();
+#ifdef __EMSCRIPTEN__
+	wasm_ensure_port0_connected(config, pads);
+#endif
 	const auto& pad = pads[port_no];
 
 	// TODO: find out if this is checked here or later or at all
@@ -1190,6 +1234,9 @@ error_code cellPadSetSensorMode(u32 port_no, u32 mode)
 
 	const auto handler = pad::get_pad_thread();
 	const auto& pads = handler->GetPads();
+#ifdef __EMSCRIPTEN__
+	wasm_ensure_port0_connected(config, pads);
+#endif
 	const auto& pad = pads[port_no];
 
 	// TODO: find out if this is checked here or later or at all
