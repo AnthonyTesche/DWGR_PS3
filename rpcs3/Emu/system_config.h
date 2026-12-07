@@ -352,12 +352,8 @@ struct cfg_root : cfg::node
 		node_audio(cfg::node* _this) : cfg::node(_this, "Audio") {}
 
 #ifdef __EMSCRIPTEN__
-		// wasm32 POC: no audio backend. cubeb on emscripten would route
-		// through Web Audio + a worker thread we don't need yet. Null
-		// renderer means the emulator generates no audio output — saves
-		// the cellAudio thread, the RsxAudio backend thread, and a few
-		// MB of mixing buffers.
-		cfg::_enum<audio_renderer> renderer{ this, "Renderer", audio_renderer::null, true };
+		// wasm32: route cellAudio through WebAudioBackend (registered via callbacks.get_audio).
+		cfg::_enum<audio_renderer> renderer{ this, "Renderer", audio_renderer::cubeb, true };
 #else
 		cfg::_enum<audio_renderer> renderer{ this, "Renderer", audio_renderer::cubeb, true };
 #endif
