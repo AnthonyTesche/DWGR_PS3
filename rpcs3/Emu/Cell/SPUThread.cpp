@@ -1623,24 +1623,23 @@ void spu_thread::cpu_task()
 			const auto& table = g_fxo->get<spu_interpreter_rt>();
 			const auto ls_base = _ptr<u8>(0);
 
-#if defined(__EMSCRIPTEN__)
-			// [SPUPROG] minimal progress probe: is the SPURS kernel advancing or
-			// stuck? Log pc every ~1M instrs for SPURS threads (to diagnose the
-			// PPU-side handler.c:144 wait_ready timeout).
-			{ static thread_local bool s_spurun = false; if (!s_spurun) { s_spurun = true; printf("[SPURUN] SPU '%s' reached interpreter pc=0x%05x\n", thread_ctrl::get_name().c_str(), +pc); } }
-			const bool prog_spurs = thread_ctrl::get_name().find("SpursKernel") != std::string::npos;
-			u64 prog_n = 0;
-			if (prog_spurs)
+			// Per-SPU decoded instruction cache for the 256 KiB Local Store (65,536 words).
+			// Self-modifying / DMA writes are automatically detected via cached_op comparison.
+			constexpr u32 kLsWords = 0x40000u / 4u;
+			static thread_local std::vector<u32> s_cached_op;
+			static thread_local std::vector<spu_intrp_func_t> s_cached_fn;
+			if (s_cached_fn.empty()) [[unlikely]]
 			{
-				printf("[SPUENTRY] SpursKernel reached interpreter loop, initial pc=0x%05x state=0x%x\n", +pc, +state.load());
-				// NOTE: an SF1_EXIT_IF_NO_WORK clear here (keep kernel alive) was tried
-				// and REVERTED — it made the idle kernel spin forever, pegging a worker
-				// core and starving main_thread's PPU interpreter (main couldn't even
-				// finish its 88MB arena-init). And keeping the kernel alive did NOT
-				// unblock main anyway: SPURS is not main's direct boot-poll producer.
-				// Let the kernel exit cleanly (no spin) so main gets full CPU.
+				s_cached_op.assign(kLsWords, 0xFFFFFFFFu);
+				s_cached_fn.assign(kLsWords, nullptr);
 			}
-#endif
+			u32* const cached_op = s_cached_op.data();
+			spu_intrp_func_t* const cached_fn = s_cached_fn.data();
+
+			extern std::atomic<bool> g_lle_libsre_loaded;
+			const bool prog_spurs = thread_ctrl::get_name().find("SpursKernel") != std::string::npos;
+			bool use_spurs_hle = prog_spurs && !g_lle_libsre_loaded.load(std::memory_order_relaxed);
+			u32 state_budget = 32u;
 
 			while (true)
 			{
@@ -1648,30 +1647,39 @@ void spu_thread::cpu_task()
 				{
 					if (check_state())
 						break;
+					use_spurs_hle = prog_spurs && !g_lle_libsre_loaded.load(std::memory_order_relaxed);
 				}
 
-#if defined(__EMSCRIPTEN__)
-				// SPURS kernel HLE dispatch: ONLY when running HLE cellSpurs!
-				// When real LLE libsre.sprx is loaded, 0x808 / 0xA00 / 0xA70 contain real
-				// Sony SPU kernel code and must NOT be hijacked by spurs_hle_dispatch.
-				extern std::atomic<bool> g_lle_libsre_loaded;
-				if (prog_spurs && !g_lle_libsre_loaded.load(std::memory_order_relaxed))
+				if (use_spurs_hle) [[unlikely]]
 				{
 					extern bool spurs_hle_dispatch(spu_thread& spu);
 					if (spurs_hle_dispatch(*this))
 						continue;
 				}
-#endif
-				const u32 op = *reinterpret_cast<const be_t<u32>*>(ls_base + pc);
-#if defined(__EMSCRIPTEN__)
-				if (prog_spurs && prog_n < (40u * 4096u) && (prog_n % 4096u) == 0)
+
+				// Run up to 32 straight-line SPU instructions before re-checking atomic state.
+				state_budget = 32u;
+				do
 				{
-					printf("[SPUPROG] SpursKernel n=%llu pc=0x%05x op=0x%08x\n", static_cast<unsigned long long>(prog_n), +pc, op);
+					const u32 slot = (pc >> 2u) & (kLsWords - 1u);
+					const u32 op = *reinterpret_cast<const be_t<u32>*>(ls_base + (slot << 2u));
+					spu_intrp_func_t fn = cached_fn[slot];
+					if (cached_op[slot] != op || !fn) [[unlikely]]
+					{
+						fn = table.decode(op);
+						cached_op[slot] = op;
+						cached_fn[slot] = fn;
+					}
+					if (fn(*this, {op})) [[likely]]
+					{
+						pc = (pc + 4u) & 0x3FFFCu;
+					}
+					else
+					{
+						break;
+					}
 				}
-				prog_n++;
-#endif
-				if (table.decode(op)(*this, {op}))
-					pc += 4;
+				while (--state_budget != 0u);
 			}
 		}
 #else
