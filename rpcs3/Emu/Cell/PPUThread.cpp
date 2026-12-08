@@ -2539,6 +2539,7 @@ void ppu_thread::exec_task()
 	// through code, without taxing the hot path (one printf per ~10s of
 	// interpreter work on wasm32 ≈ 0 % overhead).
 	u32 s_hb = 0;
+	bool s_started_marked = false;
 	static thread_local u32 s_boot_main_sample = 0;
 	static thread_local u32 s_boot_thread_sample = 0;
 	// First-instruction guard: log the first dispatch + sanity-check that
@@ -2563,14 +2564,13 @@ void ppu_thread::exec_task()
 	if ((this->id & 0xffff0000u) == 0x01000000u)
 	{
 		const u32 slot = this->id & 0xfu;
-		if (g_boot_ppu_thread_started[slot].exchange(1, std::memory_order_relaxed) == 0)
-			g_boot_ppu_thread_pc[slot].store(cia, std::memory_order_relaxed);
-		// Refresh worker PCs more often than the coarse 16K-dispatch window.
-		// The entry address can otherwise remain visible for minutes when a
-		// thread blocks before reaching that threshold, falsely suggesting it
-		// never left its entry point. One relaxed atomic snapshot per 1024
-		// interpreter dispatches is limited to the small set of boot workers.
-		if ((++s_boot_thread_sample & 0x3ffu) == 0u)
+		if (!s_started_marked) [[unlikely]]
+		{
+			s_started_marked = true;
+			if (g_boot_ppu_thread_started[slot].exchange(1, std::memory_order_relaxed) == 0)
+				g_boot_ppu_thread_pc[slot].store(cia, std::memory_order_relaxed);
+		}
+		if ((++s_boot_thread_sample & 0x3fffu) == 0u) [[unlikely]]
 		{
 			g_boot_ppu_thread_pc[slot].store(cia, std::memory_order_relaxed);
 			g_boot_ppu_thread_lr[slot].store(static_cast<u32>(lr), std::memory_order_relaxed);
@@ -2581,7 +2581,7 @@ void ppu_thread::exec_task()
 	}
 	if (this->id == 0x1000000u)
 	{
-		if (++s_boot_main_sample == 1u || (s_boot_main_sample & 0x3ffu) == 0u)
+		if (++s_boot_main_sample == 1u || (s_boot_main_sample & 0x3fffu) == 0u) [[unlikely]]
 		{
 			g_boot_main_ppu_samples.fetch_add(1, std::memory_order_relaxed);
 			g_boot_main_ppu_cia.store(cia, std::memory_order_relaxed);
