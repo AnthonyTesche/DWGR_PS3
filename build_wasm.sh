@@ -174,10 +174,10 @@ configure_core() {
         -DUSE_SDL=OFF \
         -DUSE_SYSTEM_ZLIB=OFF \
         -DZLIB_INCLUDE_DIRS="$PROJECT_DIR/3rdparty/zlib/zlib" \
-        -DCMAKE_C_FLAGS="-pthread -msimd128 -mtail-call -I$PROJECT_DIR/3rdparty/zlib/zlib" \
-        -DCMAKE_CXX_FLAGS="-pthread -msimd128 -mtail-call" \
-        -DCMAKE_C_FLAGS_RELEASE="-O3 -msimd128 -mtail-call" \
-        -DCMAKE_CXX_FLAGS_RELEASE="-O3 -msimd128 -mtail-call" \
+        -DCMAKE_C_FLAGS="-pthread -msimd128 -I$PROJECT_DIR/3rdparty/zlib/zlib" \
+        -DCMAKE_CXX_FLAGS="-pthread -msimd128" \
+        -DCMAKE_C_FLAGS_RELEASE="-O3 -msimd128" \
+        -DCMAKE_CXX_FLAGS_RELEASE="-O3 -msimd128" \
         -DBUILD_RPCS3_TESTS=OFF \
         -DBUILD_LLVM=OFF \
         "$PROJECT_DIR" )
