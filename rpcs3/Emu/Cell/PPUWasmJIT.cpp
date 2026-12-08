@@ -21,23 +21,28 @@ namespace ppu_wasm_jit
 {
 namespace
 {
-	constexpr u32 kCacheSlots     = 16384u; // power of 2 direct-mapped hot table
+	constexpr u32 kCacheSlots     = 65536u; // power of 2 direct-mapped hot table
 	constexpr u32 kCacheMask      = kCacheSlots - 1u;
-	constexpr u32 kHotThreshold   = 64u;
+	constexpr u32 kHotThreshold   = 128u;
 	constexpr u32 kMaxBlockInsns  = 64u;
 	constexpr u32 kMaxLoopTrips   = 64u;
-	constexpr u32 kMaxTableSlots  = 2048u;
+	constexpr u32 kMaxTableSlots  = 16384u;
+	constexpr u32 kChainLimit     = 64u;
 
 	std::atomic<u64> g_pjit_compiled{0};
 	std::atomic<u64> g_pjit_execs{0};
 	std::atomic<u64> g_pjit_fails{0};
+	std::atomic<u64> g_pjit_misses{0};
 
 	// Precomputed ppu_thread field offsets (100% ABI-safe via offsetof).
-	const u32 kOffGpr   = static_cast<u32>(offsetof(ppu_thread, gpr));
-	const u32 kOffCr    = static_cast<u32>(offsetof(ppu_thread, cr));
-	const u32 kOffLr    = static_cast<u32>(offsetof(ppu_thread, lr));
-	const u32 kOffCtr   = static_cast<u32>(offsetof(ppu_thread, ctr));
-	const u32 kOffXerSo = static_cast<u32>(offsetof(ppu_thread, xer)) + static_cast<u32>(offsetof(decltype(ppu_thread::xer), so));
+	const u32 kOffGpr     = static_cast<u32>(offsetof(ppu_thread, gpr));
+	const u32 kOffFpr     = static_cast<u32>(offsetof(ppu_thread, fpr));
+	const u32 kOffCr      = static_cast<u32>(offsetof(ppu_thread, cr));
+	const u32 kOffFpscrFl = static_cast<u32>(offsetof(ppu_thread, fpscr)) + 16u;
+	const u32 kOffLr      = static_cast<u32>(offsetof(ppu_thread, lr));
+	const u32 kOffCtr     = static_cast<u32>(offsetof(ppu_thread, ctr));
+	const u32 kOffXerSo   = static_cast<u32>(offsetof(ppu_thread, xer)) + static_cast<u32>(offsetof(decltype(ppu_thread::xer), so));
+	const u32 kOffXerCa   = static_cast<u32>(offsetof(ppu_thread, xer)) + static_cast<u32>(offsetof(decltype(ppu_thread::xer), ca));
 
 	// Minimal WebAssembly binary builder for (i32 ppu, i32 vm_base, i32 g_pages) -> i32.
 	// Locals:
@@ -169,10 +174,37 @@ namespace
 		void i64_extend16_s()   { u8b(0xC3); }
 		void i64_extend32_s()   { u8b(0xC4); }
 		void ret()              { u8b(0x0F); }
+		void select()           { u8b(0x1B); }
+
+		// Floating-point Wasm opcodes
+		void f64_load(u32 off)     { u8b(0x2B); uleb(3); uleb(off); }
+		void f64_store(u32 off)    { u8b(0x39); uleb(3); uleb(off); }
+		void f64_const_zero()      { u8b(0x44); for (int i = 0; i < 8; ++i) u8b(0x00); }
+		void f64_eq()              { u8b(0x61); }
+		void f64_ne()              { u8b(0x62); }
+		void f64_lt()              { u8b(0x63); }
+		void f64_gt()              { u8b(0x64); }
+		void f64_ge()              { u8b(0x66); }
+		void f64_abs()             { u8b(0x99); }
+		void f64_neg()             { u8b(0x9A); }
+		void f64_sqrt()            { u8b(0x9F); }
+		void f64_add()             { u8b(0xA0); }
+		void f64_sub()             { u8b(0xA1); }
+		void f64_mul()             { u8b(0xA2); }
+		void f64_div()             { u8b(0xA3); }
+		void f32_demote_f64()      { u8b(0xB6); }
+		void f64_promote_f32()     { u8b(0xBB); }
+		void i32_reinterpret_f32() { u8b(0xBC); }
+		void i64_reinterpret_f64() { u8b(0xBD); }
+		void f32_reinterpret_i32() { u8b(0xBE); }
+		void f64_reinterpret_i64() { u8b(0xBF); }
 
 		void load_gpr(u32 r)  { local_get(0); i64_load(kOffGpr + r * 8u); }
 		void begin_gpr()      { local_get(0); }
 		void end_gpr(u32 r)   { i64_store(kOffGpr + r * 8u); }
+		void load_fpr(u32 r)  { local_get(0); f64_load(kOffFpr + r * 8u); }
+		void begin_fpr()      { local_get(0); }
+		void end_fpr(u32 r)   { f64_store(kOffFpr + r * 8u); }
 		void load_lr()        { local_get(0); i64_load(kOffLr); }
 		void load_ctr()       { local_get(0); i64_load(kOffCtr); }
 
@@ -305,12 +337,13 @@ namespace
 			// Section 7: Export "run" -> func 0
 			put_sec(7, {0x01, 0x03, 'r','u','n', 0x00, 0x00});
 
-			// Section 10: Code (locals: 3 x i32 [3,4,5], 2 x i64 [6,7])
+			// Section 10: Code (locals: 3 x i32 [3,4,5], 2 x i64 [6,7], 2 x f64 [8,9])
 			std::vector<u8> fn;
-			fn.reserve(body.size() + 8);
-			fn.push_back(0x02);
+			fn.reserve(body.size() + 10);
+			fn.push_back(0x03);
 			fn.push_back(0x03); fn.push_back(0x7F); // locals 3,4,5: i32
 			fn.push_back(0x02); fn.push_back(0x7E); // locals 6,7: i64
+			fn.push_back(0x02); fn.push_back(0x7C); // locals 8,9: f64
 			fn.insert(fn.end(), body.begin(), body.end());
 			fn.push_back(0x0B);
 
@@ -520,9 +553,30 @@ namespace
 			return EmitRes::TermExit;
 		}
 
-		case 19u: // BCLR / BCCTR
+		case 19u: // BCLR / BCCTR / CR logical ops
 		{
 			const u32 xo = (raw >> 1u) & 1023u;
+			if (xo == 33u || xo == 129u || xo == 193u || xo == 225u ||
+			    xo == 257u || xo == 289u || xo == 417u || xo == 449u)
+			{
+				w.local_get(0);
+				w.local_get(0); w.i32_load8_u(kOffCr + ra);
+				w.local_get(0); w.i32_load8_u(kOffCr + rb);
+				switch (xo)
+				{
+				case 257u: w.i32_and(); break;                                       // CRAND
+				case 449u: w.i32_or(); break;                                        // CROR
+				case 193u: w.i32_xor(); break;                                       // CRXOR
+				case 225u: w.i32_and(); w.i32_const(1); w.i32_xor(); break;          // CRNAND
+				case 33u:  w.i32_or();  w.i32_const(1); w.i32_xor(); break;          // CRNOR
+				case 289u: w.i32_xor(); w.i32_const(1); w.i32_xor(); break;          // CREQV
+				case 129u: w.i32_const(1); w.i32_xor(); w.i32_and(); break;          // CRANDC
+				case 417u: w.i32_const(1); w.i32_xor(); w.i32_or(); break;           // CRORC
+				default: break;
+				}
+				w.i32_store8(kOffCr + rd);
+				return EmitRes::Continue;
+			}
 			if (xo != 16u && xo != 528u) return EmitRes::Unsupported;
 			const u32 bo = rd;
 			const u32 bi = ra;
@@ -930,6 +984,255 @@ namespace
 				w.load_gpr(rd); w.local_set(6);
 				w.local_get(1); w.local_get(4); w.i32_add(); w.emit_bswap64_local6(); w.guest_store64();
 				return EmitRes::Continue;
+			case 343u: // LHAX
+				compute_ea_x(); w.emit_mem_guard(pc, 2u, false);
+				w.begin_gpr(); w.local_get(1); w.local_get(4); w.i32_add(); w.guest_load16_u();
+				w.local_set(5); w.emit_bswap16_local5(); w.i64_extend_i32_u(); w.i64_extend16_s(); w.end_gpr(rd);
+				return EmitRes::Continue;
+			case 341u: // LWAX
+				compute_ea_x(); w.emit_mem_guard(pc, 4u, false);
+				w.begin_gpr(); w.local_get(1); w.local_get(4); w.i32_add(); w.guest_load32();
+				w.local_set(5); w.emit_bswap32_local5(); w.i64_extend_i32_s(); w.end_gpr(rd);
+				return EmitRes::Continue;
+			case 535u: // LFSX
+				compute_ea_x(); w.emit_mem_guard(pc, 4u, false);
+				w.begin_fpr(); w.local_get(1); w.local_get(4); w.i32_add(); w.guest_load32();
+				w.local_set(5); w.emit_bswap32_local5(); w.f32_reinterpret_i32(); w.f64_promote_f32(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 599u: // LFDX
+				compute_ea_x(); w.emit_mem_guard(pc, 8u, false);
+				w.begin_fpr(); w.local_get(1); w.local_get(4); w.i32_add(); w.guest_load64();
+				w.local_set(6); w.emit_bswap64_local6(); w.f64_reinterpret_i64(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 663u: // STFSX
+				compute_ea_x(); w.emit_mem_guard(pc, 4u, true);
+				w.load_fpr(rd); w.f32_demote_f64(); w.i32_reinterpret_f32(); w.local_set(5);
+				w.local_get(1); w.local_get(4); w.i32_add(); w.emit_bswap32_local5(); w.guest_store32();
+				return EmitRes::Continue;
+			case 727u: // STFDX
+				compute_ea_x(); w.emit_mem_guard(pc, 8u, true);
+				w.load_fpr(rd); w.i64_reinterpret_f64(); w.local_set(6);
+				w.local_get(1); w.local_get(4); w.i32_add(); w.emit_bswap64_local6(); w.guest_store64();
+				return EmitRes::Continue;
+			case 24u: // SLW
+				w.begin_gpr();
+				w.load_gpr(rd); w.load_gpr(rb); w.i64_const(0x3F); w.i64_and(); w.i64_shl();
+				w.i64_const(0xFFFFFFFFLL); w.i64_and();
+				store_rd_and_cr0(ra, rc);
+				return EmitRes::Continue;
+			case 536u: // SRW
+				w.begin_gpr();
+				w.load_gpr(rd); w.i64_const(0xFFFFFFFFLL); w.i64_and();
+				w.load_gpr(rb); w.i64_const(0x3F); w.i64_and(); w.i64_shr_u();
+				store_rd_and_cr0(ra, rc);
+				return EmitRes::Continue;
+			case 27u: // SLD
+				w.begin_gpr();
+				w.load_gpr(rd); w.load_gpr(rb); w.i64_shl();
+				w.i64_const(0);
+				w.load_gpr(rb); w.i32_wrap_i64(); w.i32_const(64); w.i32_and(); w.i32_eqz();
+				w.select();
+				store_rd_and_cr0(ra, rc);
+				return EmitRes::Continue;
+			case 539u: // SRD
+				w.begin_gpr();
+				w.load_gpr(rd); w.load_gpr(rb); w.i64_shr_u();
+				w.i64_const(0);
+				w.load_gpr(rb); w.i32_wrap_i64(); w.i32_const(64); w.i32_and(); w.i32_eqz();
+				w.select();
+				store_rd_and_cr0(ra, rc);
+				return EmitRes::Continue;
+			case 824u: // SRAWI (sh = rb)
+			{
+				const u32 sh = rb;
+				w.load_gpr(rd); w.i32_wrap_i64(); w.local_set(5);
+				w.begin_gpr();
+				w.local_get(5);
+				if (sh > 0u) { w.i32_const(static_cast<s32>(sh)); w.i32_shr_s(); }
+				w.i64_extend_i32_s();
+				store_rd_and_cr0(ra, rc);
+				w.local_get(0);
+				if (sh == 0u)
+				{
+					w.i32_const(0);
+				}
+				else
+				{
+					w.local_get(5); w.i32_const(0); w.i32_lt_s();
+					w.local_get(5); w.i32_const(static_cast<s32>((1u << sh) - 1u)); w.i32_and(); w.i32_const(0); w.i32_ne();
+					w.i32_and();
+				}
+				w.i32_store8(kOffXerCa);
+				return EmitRes::Continue;
+			}
+			default:
+				return EmitRes::Unsupported;
+			}
+		}
+
+		case 48u: // LFS
+		case 49u: // LFSU
+			if (op == 49u && ra == 0u) return EmitRes::Unsupported;
+			compute_ea_d(); w.emit_mem_guard(pc, 4u, false);
+			w.begin_fpr(); w.local_get(1); w.local_get(4); w.i32_add(); w.guest_load32();
+			w.local_set(5); w.emit_bswap32_local5(); w.f32_reinterpret_i32(); w.f64_promote_f32(); w.end_fpr(rd);
+			if (op == 49u) { w.begin_gpr(); w.local_get(4); w.i64_extend_i32_u(); w.end_gpr(ra); }
+			return EmitRes::Continue;
+
+		case 50u: // LFD
+		case 51u: // LFDU
+			if (op == 51u && ra == 0u) return EmitRes::Unsupported;
+			compute_ea_d(); w.emit_mem_guard(pc, 8u, false);
+			w.begin_fpr(); w.local_get(1); w.local_get(4); w.i32_add(); w.guest_load64();
+			w.local_set(6); w.emit_bswap64_local6(); w.f64_reinterpret_i64(); w.end_fpr(rd);
+			if (op == 51u) { w.begin_gpr(); w.local_get(4); w.i64_extend_i32_u(); w.end_gpr(ra); }
+			return EmitRes::Continue;
+
+		case 52u: // STFS
+		case 53u: // STFSU
+			if (op == 53u && ra == 0u) return EmitRes::Unsupported;
+			compute_ea_d(); w.emit_mem_guard(pc, 4u, true);
+			w.load_fpr(rd); w.f32_demote_f64(); w.i32_reinterpret_f32(); w.local_set(5);
+			w.local_get(1); w.local_get(4); w.i32_add(); w.emit_bswap32_local5(); w.guest_store32();
+			if (op == 53u) { w.begin_gpr(); w.local_get(4); w.i64_extend_i32_u(); w.end_gpr(ra); }
+			return EmitRes::Continue;
+
+		case 54u: // STFD
+		case 55u: // STFDU
+			if (op == 55u && ra == 0u) return EmitRes::Unsupported;
+			compute_ea_d(); w.emit_mem_guard(pc, 8u, true);
+			w.load_fpr(rd); w.i64_reinterpret_f64(); w.local_set(6);
+			w.local_get(1); w.local_get(4); w.i32_add(); w.emit_bswap64_local6(); w.guest_store64();
+			if (op == 55u) { w.begin_gpr(); w.local_get(4); w.i64_extend_i32_u(); w.end_gpr(ra); }
+			return EmitRes::Continue;
+
+		case 59u: // Single-precision FP arithmetic (rc == 0)
+		{
+			if (rc) return EmitRes::Unsupported;
+			const u32 xo5 = (raw >> 1u) & 31u;
+			const u32 frc = (raw >> 6u) & 31u;
+			switch (xo5)
+			{
+			case 18u: // FDIVS
+				w.begin_fpr(); w.load_fpr(ra); w.load_fpr(rb); w.f64_div(); w.f32_demote_f64(); w.f64_promote_f32(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 20u: // FSUBS
+				w.begin_fpr(); w.load_fpr(ra); w.load_fpr(rb); w.f64_sub(); w.f32_demote_f64(); w.f64_promote_f32(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 21u: // FADDS
+				w.begin_fpr(); w.load_fpr(ra); w.load_fpr(rb); w.f64_add(); w.f32_demote_f64(); w.f64_promote_f32(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 22u: // FSQRTS
+				w.begin_fpr(); w.load_fpr(rb); w.f64_sqrt(); w.f32_demote_f64(); w.f64_promote_f32(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 25u: // FMULS
+				w.begin_fpr(); w.load_fpr(ra); w.load_fpr(frc); w.f64_mul(); w.f32_demote_f64(); w.f64_promote_f32(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 28u: // FMSUBS
+				w.begin_fpr(); w.load_fpr(ra); w.load_fpr(frc); w.f64_mul(); w.load_fpr(rb); w.f64_sub(); w.f32_demote_f64(); w.f64_promote_f32(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 29u: // FMADDS
+				w.begin_fpr(); w.load_fpr(ra); w.load_fpr(frc); w.f64_mul(); w.load_fpr(rb); w.f64_add(); w.f32_demote_f64(); w.f64_promote_f32(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 30u: // FNMSUBS
+				w.begin_fpr(); w.load_fpr(ra); w.load_fpr(frc); w.f64_mul(); w.load_fpr(rb); w.f64_sub(); w.f32_demote_f64(); w.f64_promote_f32(); w.f64_neg(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 31u: // FNMADDS
+				w.begin_fpr(); w.load_fpr(ra); w.load_fpr(frc); w.f64_mul(); w.load_fpr(rb); w.f64_add(); w.f32_demote_f64(); w.f64_promote_f32(); w.f64_neg(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			default:
+				return EmitRes::Unsupported;
+			}
+		}
+
+		case 63u: // Double-precision FP arithmetic & compares
+		{
+			const u32 xo10 = (raw >> 1u) & 1023u;
+			if (xo10 == 0u || xo10 == 32u) // FCMPU / FCMPO
+			{
+				const u32 bf = rd >> 2u;
+				const u32 cr_base = kOffCr + bf * 4u;
+				w.load_fpr(ra); w.local_set(8);
+				w.load_fpr(rb); w.local_set(9);
+				// LT
+				w.local_get(8); w.local_get(9); w.f64_lt(); w.local_set(5);
+				w.local_get(0); w.local_get(5); w.i32_store8(cr_base + 0u);
+				w.local_get(0); w.local_get(5); w.i32_store8(kOffFpscrFl + 0u);
+				// GT
+				w.local_get(8); w.local_get(9); w.f64_gt(); w.local_set(5);
+				w.local_get(0); w.local_get(5); w.i32_store8(cr_base + 1u);
+				w.local_get(0); w.local_get(5); w.i32_store8(kOffFpscrFl + 1u);
+				// EQ
+				w.local_get(8); w.local_get(9); w.f64_eq(); w.local_set(5);
+				w.local_get(0); w.local_get(5); w.i32_store8(cr_base + 2u);
+				w.local_get(0); w.local_get(5); w.i32_store8(kOffFpscrFl + 2u);
+				// UN (NaN)
+				w.local_get(8); w.local_get(8); w.f64_ne();
+				w.local_get(9); w.local_get(9); w.f64_ne();
+				w.i32_or(); w.local_set(5);
+				w.local_get(0); w.local_get(5); w.i32_store8(cr_base + 3u);
+				w.local_get(0); w.local_get(5); w.i32_store8(kOffFpscrFl + 3u);
+				return EmitRes::Continue;
+			}
+			if (rc) return EmitRes::Unsupported;
+			switch (xo10)
+			{
+			case 12u: // FRSP
+				w.begin_fpr(); w.load_fpr(rb); w.f32_demote_f64(); w.f64_promote_f32(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 40u: // FNEG
+				w.begin_fpr(); w.load_fpr(rb); w.f64_neg(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 72u: // FMR
+				w.begin_fpr(); w.load_fpr(rb); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 136u: // FNABS
+				w.begin_fpr(); w.load_fpr(rb); w.f64_abs(); w.f64_neg(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 264u: // FABS
+				w.begin_fpr(); w.load_fpr(rb); w.f64_abs(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			default:
+				break;
+			}
+			const u32 xo5 = xo10 & 31u;
+			const u32 frc = (raw >> 6u) & 31u;
+			switch (xo5)
+			{
+			case 18u: // FDIV
+				w.begin_fpr(); w.load_fpr(ra); w.load_fpr(rb); w.f64_div(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 20u: // FSUB
+				w.begin_fpr(); w.load_fpr(ra); w.load_fpr(rb); w.f64_sub(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 21u: // FADD
+				w.begin_fpr(); w.load_fpr(ra); w.load_fpr(rb); w.f64_add(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 22u: // FSQRT
+				w.begin_fpr(); w.load_fpr(rb); w.f64_sqrt(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 23u: // FSEL
+				w.begin_fpr();
+				w.load_fpr(frc); w.load_fpr(rb);
+				w.load_fpr(ra); w.f64_const_zero(); w.f64_ge();
+				w.select();
+				w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 25u: // FMUL
+				w.begin_fpr(); w.load_fpr(ra); w.load_fpr(frc); w.f64_mul(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 28u: // FMSUB
+				w.begin_fpr(); w.load_fpr(ra); w.load_fpr(frc); w.f64_mul(); w.load_fpr(rb); w.f64_sub(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 29u: // FMADD
+				w.begin_fpr(); w.load_fpr(ra); w.load_fpr(frc); w.f64_mul(); w.load_fpr(rb); w.f64_add(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 30u: // FNMSUB
+				w.begin_fpr(); w.load_fpr(ra); w.load_fpr(frc); w.f64_mul(); w.load_fpr(rb); w.f64_sub(); w.f64_neg(); w.end_fpr(rd);
+				return EmitRes::Continue;
+			case 31u: // FNMADD
+				w.begin_fpr(); w.load_fpr(ra); w.load_fpr(frc); w.f64_mul(); w.load_fpr(rb); w.f64_add(); w.f64_neg(); w.end_fpr(rd);
+				return EmitRes::Continue;
 			default:
 				return EmitRes::Unsupported;
 			}
@@ -986,6 +1289,7 @@ struct worker_cache
 	std::vector<RingSlot> ring;
 	u32 ring_pos = 0;
 	u32 local_execs = 0;
+	u32 local_misses = 0;
 
 	worker_cache()
 	{
@@ -1003,7 +1307,7 @@ worker_cache* get_thread_cache()
 bool try_exec_block(worker_cache* cache, ppu_thread& ppu, u8* vm_base)
 {
 	if (!cache) return false;
-	const u32 start_pc = ppu.cia;
+	u32 start_pc = ppu.cia;
 	// Only JIT normal executable PPU code (skip HLE trampolines / low null region)
 	if (start_pc < 0x10000u || start_pc >= 0x40000000u) return false;
 
@@ -1014,19 +1318,52 @@ bool try_exec_block(worker_cache* cache, ppu_thread& ppu, u8* vm_base)
 	{
 		if (e.fn) [[likely]]
 		{
-			if ((++cache->local_execs & 0xFFFFu) == 0u) [[unlikely]]
+			const void* const pages = vm::g_pages.data();
+			block_fn_t cur_fn = e.fn;
+			u32 ran = 0;
+			for (;;)
 			{
-				g_pjit_execs.fetch_add(65536u, std::memory_order_relaxed);
+				if ((++cache->local_execs & 0xFFFFu) == 0u) [[unlikely]]
+				{
+					g_pjit_execs.fetch_add(65536u, std::memory_order_relaxed);
+				}
+				const u32 ret_pc = cur_fn(&ppu, vm_base, pages);
+				const u32 next_pc = ret_pc & ~3u;
+				ppu.cia = next_pc;
+				if ((ret_pc & 1u) != 0u) [[unlikely]]
+				{
+					// Bailout on mem-guard: let interpreter execute this 1 instruction
+					return false;
+				}
+				if (++ran >= kChainLimit) [[unlikely]]
+				{
+					return true;
+				}
+				if (next_pc < 0x10000u || next_pc >= 0x40000000u) [[unlikely]]
+				{
+					return true;
+				}
+				const BlockEntry& ne = cache->slots[((next_pc >> 2u) ^ (next_pc >> 16u)) & kCacheMask];
+				if (ne.cia != next_pc || !ne.fn)
+				{
+					return true;
+				}
+				cur_fn = ne.fn;
 			}
-			const u32 ret_pc = e.fn(&ppu, vm_base, vm::g_pages.data());
-			ppu.cia = ret_pc & ~3u;
-			return (ret_pc & 1u) == 0u;
+		}
+		if ((++cache->local_misses & 0xFFFFu) == 0u) [[unlikely]]
+		{
+			g_pjit_misses.fetch_add(65536u, std::memory_order_relaxed);
 		}
 		if (e.failed) return false;
 		if (++e.hits < kHotThreshold) return false;
 	}
 	else
 	{
+		if ((++cache->local_misses & 0xFFFFu) == 0u) [[unlikely]]
+		{
+			g_pjit_misses.fetch_add(65536u, std::memory_order_relaxed);
+		}
 		// Collision or cold slot: only evict if slot isn't already a compiled hot block
 		if (e.fn) return false;
 		e.cia = start_pc;
@@ -1066,7 +1403,7 @@ bool try_exec_block(worker_cache* cache, ppu_thread& ppu, u8* vm_base)
 		if (r == EmitRes::TermExit) break;
 	}
 
-	if (scan_len < 3u)
+	if (scan_len < 2u)
 	{
 		e.failed = true;
 		return false;
@@ -1090,7 +1427,7 @@ bool try_exec_block(worker_cache* cache, ppu_thread& ppu, u8* vm_base)
 		}
 	}
 
-	if (emitted < 3u)
+	if (emitted < 2u)
 	{
 		e.failed = true;
 		return false;
@@ -1160,6 +1497,7 @@ bool try_exec_block(worker_cache* cache, ppu_thread& ppu, u8* vm_base)
 u64 get_compiled_count() { return g_pjit_compiled.load(std::memory_order_relaxed); }
 u64 get_exec_count()     { return g_pjit_execs.load(std::memory_order_relaxed); }
 u64 get_fail_count()     { return g_pjit_fails.load(std::memory_order_relaxed); }
+u64 get_miss_count()     { return g_pjit_misses.load(std::memory_order_relaxed); }
 
 } // namespace ppu_wasm_jit
 

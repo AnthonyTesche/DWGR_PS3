@@ -33,6 +33,7 @@ namespace ppu_wasm_jit
 	u64 get_compiled_count();
 	u64 get_exec_count();
 	u64 get_fail_count();
+	u64 get_miss_count();
 }
 
 #endif // __EMSCRIPTEN__
