@@ -491,20 +491,6 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 		g_boot_evq9_timeout.store(timeout, std::memory_order_relaxed);
 		g_boot_evq9_stage.store(1, std::memory_order_relaxed);
 	}
-	{
-		static atomic_t<u64> s_total{0};
-		const u64 cnt = ++s_total;
-		// Print every 100th call so we can see if game is spinning on it.
-		if (cnt < 4 || (cnt % 100) == 0)
-		{
-			printf("[sys_event_queue_receive] #%llu equeue_id=0x%x timeout=0x%llx\n",
-				static_cast<unsigned long long>(cnt), equeue_id,
-				static_cast<unsigned long long>(timeout));
-		}
-		// Do not force-timeout infinite waits (timeout == 0): SPURS event
-		// helper threads call ensure(sys_event_queue_receive(..., 0) == 0)
-		// and abort if a spurious CELL_ETIMEDOUT is returned.
-	}
 #endif
 	sys_event.trace("sys_event_queue_receive(equeue_id=0x%x, *0x%x, timeout=0x%llx)", equeue_id, dummy_event, timeout);
 
@@ -855,18 +841,6 @@ error_code sys_event_port_send(u32 eport_id, u64 data1, u64 data2, u64 data3)
 		if (lv2_obj::check(port.queue))
 		{
 			const u64 source = port.name ? port.name : (u64{process_getpid() + 0u} << 32) | u64{eport_id};
-#ifdef __EMSCRIPTEN__
-			if (data1 == 0ull && data2 == 0x6ull && s_epsend_tid == 0u)
-			{
-				// vblank flood (RSX thread, non-PPU) — suppress, heartbeat every 4096 (queue id varies per boot)
-				static thread_local u64 s_vbl = 0;
-				if ((++s_vbl & 0xFFFu) == 0u) printf("[EPSEND] vblank-flood ->q=0x%x x4096 (cum=%llu) gst=%llu enow_ms=%.1f\n", static_cast<unsigned>(port.queue->id), static_cast<unsigned long long>(s_vbl), static_cast<unsigned long long>(get_system_time()), emscripten_get_now());
-			}
-			else
-			{
-				printf("[EPSEND] port=0x%x ->q=0x%x data1=0x%llx data2=0x%llx tid=0x%x\n", static_cast<unsigned>(eport_id), static_cast<unsigned>(port.queue->id), static_cast<unsigned long long>(data1), static_cast<unsigned long long>(data2), s_epsend_tid);
-			}
-#endif
 			return port.queue->send(source, data1, data2, data3, &notified_thread, ppu && port.queue->type == SYS_PPU_QUEUE ? &port : nullptr);
 		}
 

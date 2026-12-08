@@ -211,9 +211,6 @@ error_code sys_semaphore_wait(ppu_thread& ppu, u32 sem_id, u64 timeout)
 
 		if (sema.val-- <= 0)
 		{
-#ifdef __EMSCRIPTEN__
-			if ((ppu.id & 0xFF000000u) == 0x01000000u) printf("[SEMBLOCK] tid=0x%x sem=0x%x BLOCKS val=%d lr=0x%x cia=0x%x\n", static_cast<unsigned>(ppu.id), static_cast<unsigned>(sem_id), static_cast<int>(sema.val.load()), static_cast<unsigned>(ppu.lr), static_cast<unsigned>(ppu.cia));
-#endif
 			sema.sleep(ppu, timeout);
 			lv2_obj::emplace(sema.sq, &ppu);
 			return false;
@@ -465,9 +462,6 @@ error_code sys_semaphore_post(ppu_thread& ppu, u32 sem_id, s32 count)
 
 		if (to_awake > 0)
 		{
-#ifdef __EMSCRIPTEN__
-			printf("[SEMWAKE] sem=0x%x cnt=%d awake=%d tid=0x%x lr=0x%x\n", static_cast<unsigned>(sem_id), static_cast<int>(count), static_cast<int>(to_awake), static_cast<unsigned>(ppu.id), static_cast<unsigned>(ppu.lr));
-#endif
 			lv2_obj::awake_all();
 		}
 	}

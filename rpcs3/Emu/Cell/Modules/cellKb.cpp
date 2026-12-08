@@ -328,35 +328,27 @@ u16 cellKbCnvRawCode(u32 arrange, u32 mkey, u32 led, u16 rawcode)
 
 error_code cellKbGetInfo(vm::ptr<CellKbInfo> info)
 {
-	printf("[cellKbGetInfo] start info=0x%x\n", info.addr());
 	cellKb.trace("cellKbGetInfo(info=*0x%x)", info);
 
 	auto& handler = g_fxo->get<KeyboardHandlerBase>();
 
-	printf("[cellKbGetInfo] accessing handler.init\n");
 	const auto init = handler.init.access();
 
 	if (!init)
 	{
-		printf("[cellKbGetInfo] init is not initialized, returning CELL_KB_ERROR_UNINITIALIZED\n");
 		return CELL_KB_ERROR_UNINITIALIZED;
 	}
 
 	if (!info)
 	{
-		printf("[cellKbGetInfo] info is null, returning CELL_KB_ERROR_INVALID_PARAMETER\n");
 		return CELL_KB_ERROR_INVALID_PARAMETER;
 	}
 
-	printf("[cellKbGetInfo] mem-setting info buffer size=%u\n", info.size());
 	std::memset(info.get_ptr(), 0, info.size());
 
-	printf("[cellKbGetInfo] locking handler.m_mutex\n");
 	kb_locker lock(handler.m_mutex);
-	printf("[cellKbGetInfo] locked handler.m_mutex, getting consumer\n");
 	keyboard_consumer& consumer = handler.GetConsumer(keyboard_consumer::identifier::cellKb);
 
-	printf("[cellKbGetInfo] consumer retrieved, copying state\n");
 	const KbInfo& current_info = consumer.GetInfo();
 	info->max_connect = current_info.max_connect;
 	info->now_connect = current_info.now_connect;
@@ -367,7 +359,6 @@ error_code cellKbGetInfo(vm::ptr<CellKbInfo> info)
 		info->status[i] = current_info.status[i];
 	}
 
-	printf("[cellKbGetInfo] returning CELL_OK\n");
 	return CELL_OK;
 }
 
