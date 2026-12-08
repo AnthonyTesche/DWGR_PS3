@@ -493,15 +493,124 @@ function App() {
   // `rom` field, so ?game=terraria fetches FIXED_ROM_BASE + '/terraria.iso'.
   const loadFixedRom = urlParams.get('loadFixedRom') === 'true';
   const fixedGameKey = urlParams.get('game');
+  const diagEnabled = urlParams.get('diag') === 'true';
+  const clocksParam = Number(urlParams.get('clocks') || '0');
+  const vblankParam = Number(urlParams.get('vblank') || '0');
 
   const [bootHidden, setBootHidden] = useState(false);
   const [fixedRomTriggered, setFixedRomTriggered] = useState(false);
+  const [diagRunning, setDiagRunning] = useState(false);
+
+  const runLiveDiagnostics = async () => {
+    const mod: any = Rpcs3Module;
+    const canvas = document.getElementById('outputCanvas');
+    if (!mod || !canvas || diagRunning) return;
+    setDiagRunning(true);
+    canvas.setAttribute('data-diag-done', 'false');
+    canvas.setAttribute('data-diag', 'running');
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    try {
+      mod.setJitEnabled?.(true, true);
+      mod.setPerfTelemetryEnabled?.(true);
+      await sleep(500);
+      const f0 = mod.getFlipCount?.() ?? 0;
+      const parseNums = (s: string) => s.split(',').map((v) => Number(v) || 0);
+      const p0 = parseNums(mod.getPerfStats?.() ?? '');
+      const j0 = parseNums(mod.getJitCounters?.() ?? '');
+      const tStart = performance.now();
+      const threads: Record<string, { total: number; run: number; states: Record<string, number>; pcs: Record<string, number>; scalls: Record<string, number> }> = {};
+      const ppuPcs: Record<string, number> = {};
+      const spuPcs: Record<string, number> = {};
+      const waitScalls: Record<string, number> = {};
+      const rsxStates: Record<string, number> = {};
+      for (let i = 0; i < 200; ++i) {
+        const snap: string = mod.sampleHotThreads?.() ?? '';
+        const [ppuPart = '', spuPart = '', rsxPart = ''] = snap.split('|');
+        if (rsxPart) rsxStates[rsxPart] = (rsxStates[rsxPart] || 0) + 1;
+        for (const [kind, part, pcMap] of [['P', ppuPart, ppuPcs], ['S', spuPart, spuPcs]] as const) {
+          for (const rec of part.split(';')) {
+            if (!rec) continue;
+            const [, id, runStr, st, pc, sc, r3, fn] = rec.split(':');
+            const key = `${kind}:${id}`;
+            const cur = threads[key] || (threads[key] = { total: 0, run: 0, states: {}, pcs: {}, scalls: {} });
+            cur.total++;
+            const tag = fn ? `${fn}@${pc}` : (sc && sc !== '0' ? `sc${sc}(${r3})@${pc}` : pc);
+            if (runStr === '1') {
+              cur.run++;
+              cur.pcs[tag] = (cur.pcs[tag] || 0) + 1;
+              pcMap[tag] = (pcMap[tag] || 0) + 1;
+            } else {
+              const stTag = `${st}:${tag}`;
+              cur.states[stTag] = (cur.states[stTag] || 0) + 1;
+              if (fn || (sc && sc !== '0')) waitScalls[tag] = (waitScalls[tag] || 0) + 1;
+            }
+          }
+        }
+        await sleep(25);
+      }
+      const p1 = parseNums(mod.getPerfStats?.() ?? '');
+      const j1 = parseNums(mod.getJitCounters?.() ?? '');
+      const profSec = (performance.now() - tStart) / 1000;
+      const dp = p1.map((v, i) => Math.max(0, v - (p0[i] || 0)));
+      const dj = j1.map((v, i) => Math.max(0, v - (j0[i] || 0)));
+      const topN = (m: Record<string, number>, n: number) =>
+        Object.entries(m).sort((a, b) => b[1] - a[1]).slice(0, n);
+      const threadSummary = Object.entries(threads)
+        .filter(([, v]) => v.run > 0 || Object.keys(v.states).length > 0)
+        .map(([k, v]) => ({
+          id: k,
+          activePct: Number(((v.run * 100) / Math.max(1, v.total)).toFixed(1)),
+          topWait: topN(v.states, 2),
+          topRun: topN(v.pcs, 3),
+        }));
+      const result = {
+        flipsDelta: (mod.getFlipCount?.() ?? 0) - f0,
+        vblanksDelta: dj[5],
+        vblanksPerSec: Number((dj[5] / profSec).toFixed(2)),
+        rsxFifoStates: rsxStates,
+        profileSec: Number(profSec.toFixed(2)),
+        jitDeltaPerSec: {
+          pjitExecsSec: Math.round(dj[0] / profSec),
+          pjitMissesSec: Math.round(dj[1] / profSec),
+          pjitCompiled: dj[2],
+          pjitHitPct: dj[0] + dj[1] > 0 ? Math.round((dj[0] * 100) / (dj[0] + dj[1])) : 0,
+          sjitExecsSec: Math.round(dj[3] / profSec),
+          sjitCompiled: dj[4],
+        },
+        perfDelta: {
+          rsxEndCalls: dp[5],
+          rsxEndMsPerCall: dp[5] ? Number((dp[4] / dp[5] / 1e6).toFixed(3)) : 0,
+          rsxEndTotalMs: Number((dp[4] / 1e6).toFixed(1)),
+          rsxPrepCalls: dp[7],
+          rsxPrepTotalMs: Number((dp[6] / 1e6).toFixed(1)),
+          webgpuCalls: dp[9],
+          webgpuMsPerCall: dp[9] ? Number((dp[8] / dp[9] / 1e6).toFixed(3)) : 0,
+          webgpuTotalMs: Number((dp[8] / 1e6).toFixed(1)),
+        },
+        topRunPpu: topN(ppuPcs, 10),
+        topRunSpu: topN(spuPcs, 10),
+        topWaitScalls: topN(waitScalls, 10),
+        threads: threadSummary,
+      };
+      canvas.setAttribute('data-diag', JSON.stringify(result));
+      canvas.setAttribute('data-diag-done', 'true');
+    } catch (e: any) {
+      canvas.setAttribute('data-diag', 'error:' + String(e));
+      canvas.setAttribute('data-diag-done', 'true');
+    } finally {
+      setDiagRunning(false);
+    }
+  };
 
   useEffect(() => {
     if (state.value !== 'unknown') {
       (Rpcs3Module as any)?.setPerfTelemetryEnabled?.(perfEnabled);
+      if (clocksParam > 0 || vblankParam > 0) {
+        (Rpcs3Module as any)?.setClockConfig?.(clocksParam > 0 ? clocksParam : 0, vblankParam > 0 ? vblankParam : 0);
+      }
+      (window as any).__rpcs3Module = Rpcs3Module;
     }
-  }, [state.value, perfEnabled]);
+  }, [state.value, perfEnabled, clocksParam, vblankParam]);
 
   // Auto-initialize the WASM module on mount unless explicitly disabled.
   // The Play! flow used dispatch(init()) from index.tsx; here we do the
@@ -665,6 +774,16 @@ function App() {
   return (
     <div className="App">
       <BuildTag />
+      {diagEnabled && (
+        <button
+          id="run-diag-btn"
+          onClick={runLiveDiagnostics}
+          disabled={diagRunning}
+          style={{ position: 'fixed', top: 8, right: 8, zIndex: 9999, padding: '6px 10px', fontSize: 12 }}
+        >
+          {diagRunning ? 'Running Diag...' : 'Run Diag'}
+        </button>
+      )}
       {showFPS && (state.value === 'loaded' || perfEnabled) && <Stats lastInput={lastInput} gamepad={gamepad} />}
       {bootHidden && <LoadingGauge />}
       {showPanel && (

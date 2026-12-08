@@ -30,6 +30,7 @@ namespace ppu_wasm_jit
 	// to the C++ PPU interpreter.
 	bool try_exec_block(worker_cache* cache, ppu_thread& ppu, u8* vm_base);
 
+	void set_enabled(bool enabled);
 	u64 get_compiled_count();
 	u64 get_exec_count();
 	u64 get_fail_count();

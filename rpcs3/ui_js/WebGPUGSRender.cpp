@@ -1617,3 +1617,21 @@ void WebGPUGSRender::flip(const rsx::display_flip_info_t& info)
 	GetWebGPUCmdStream().Publish(next_flip);
 	g_webgpu_flip_count.store(next_flip, std::memory_order_release);
 }
+
+uint64_t getWebGpuVblankCount()
+{
+	if (auto* rsx = rsx::get_current_renderer())
+	{
+		return rsx->vblank_count.load();
+	}
+	return 0;
+}
+
+uint32_t getWebGpuRsxFifoState()
+{
+	if (auto* rsx = rsx::get_current_renderer())
+	{
+		return static_cast<uint32_t>(rsx->performance_counters.state);
+	}
+	return 0;
+}

@@ -36,6 +36,7 @@ namespace vm
 }
 #endif
 #include "../Emu/IdManager.h"
+#include "../Emu/system_config.h"
 #include "../Emu/Cell/PPUFunction.h"
 #include "../Emu/Cell/PPUThread.h"
 #include "../Emu/Cell/SPUThread.h"
@@ -443,8 +444,90 @@ extern "C" void recreateWebGPUDevice(emscripten::val device, emscripten::val ada
 
 // ───────── small embind surface used by the React UI ─────────
 extern std::atomic<uint64_t> g_browser_disc_size;
+extern uint64_t getWebGpuVblankCount();
+extern uint32_t getWebGpuRsxFifoState();
 namespace
 {
+	std::atomic<int> g_wasm_clocks_override{0};
+	std::atomic<int> g_wasm_vblank_override{0};
+
+	void setClockConfig(int clocksScale, int vblankRate)
+	{
+		if (clocksScale >= 1 && clocksScale <= 300)
+		{
+			g_wasm_clocks_override.store(clocksScale, std::memory_order_relaxed);
+			g_cfg.core.clocks_scale.set(clocksScale);
+		}
+		if (vblankRate >= 1 && vblankRate <= 120)
+		{
+			g_wasm_vblank_override.store(vblankRate, std::memory_order_relaxed);
+			g_cfg.video.vblank_rate.set(vblankRate);
+		}
+	}
+
+	void setJitEnabled(bool ppu, bool spu)
+	{
+		ppu_wasm_jit::set_enabled(ppu);
+		spu_wasm_jit::set_enabled(spu);
+	}
+
+	std::string getJitCounters()
+	{
+		char buf[200];
+		std::snprintf(buf, sizeof(buf), "%llu,%llu,%llu,%llu,%llu,%llu",
+			static_cast<unsigned long long>(ppu_wasm_jit::get_exec_count()),
+			static_cast<unsigned long long>(ppu_wasm_jit::get_miss_count()),
+			static_cast<unsigned long long>(ppu_wasm_jit::get_compiled_count()),
+			static_cast<unsigned long long>(spu_wasm_jit::get_exec_count()),
+			static_cast<unsigned long long>(spu_wasm_jit::get_compiled_count()),
+			static_cast<unsigned long long>(getWebGpuVblankCount()));
+		return buf;
+	}
+
+	std::string sampleHotThreads()
+	{
+		std::string out;
+		out.reserve(1536);
+		char buf[192];
+		const uint32_t hle_base = g_fxo->is_init<ppu_function_manager>() ? g_fxo->get<ppu_function_manager>().addr : 0u;
+		for (uint32_t i = 0; i < 64u; ++i)
+		{
+			if (auto* p = idm::check_unlocked<named_thread<ppu_thread>>(0x01000000u | i))
+			{
+				const auto st = p->state.load();
+				if (st & cpu_flag::exit) continue;
+				const int run = (!(st & cpu_flag::wait) && !(st & cpu_flag::suspend) && !(st & cpu_flag::pause)) ? 1 : 0;
+				const uint32_t pc = p->get_pc();
+				const uint32_t op = (pc >= 0x10000u && vm::check_addr(pc, vm::page_readable))
+					? reinterpret_cast<const be_t<u32>*>(vm::base(pc))->value() : 0u;
+				const uint32_t sc = (op == 0x44000002u) ? static_cast<uint32_t>(p->gpr[11]) : 0u;
+				const char* fn = "";
+				if (hle_base && pc >= hle_base)
+				{
+					const uint32_t idx = (pc - hle_base) / 8u;
+					if (idx < g_ppu_function_names.size()) fn = g_ppu_function_names[idx].c_str();
+				}
+				std::snprintf(buf, sizeof(buf), "P:%x:%d:%x:%x:%u:%x:%s;", i, run, static_cast<uint32_t>(+st), pc, sc, static_cast<uint32_t>(p->gpr[3]), fn);
+				out += buf;
+			}
+		}
+		out += "|";
+		for (uint32_t i = 0; i < 32u; ++i)
+		{
+			if (auto* s = idm::check_unlocked<named_thread<spu_thread>>(0x02000000u | i))
+			{
+				const auto st = s->state.load();
+				if (st & cpu_flag::exit) continue;
+				const int run = (!(st & cpu_flag::wait) && !(st & cpu_flag::suspend) && !(st & cpu_flag::pause)) ? 1 : 0;
+				std::snprintf(buf, sizeof(buf), "S:%x:%d:%x:%x:0:0:;", i, run, static_cast<uint32_t>(+st), s->pc);
+				out += buf;
+			}
+		}
+		std::snprintf(buf, sizeof(buf), "|R:%u", getWebGpuRsxFifoState());
+		out += buf;
+		return out;
+	}
+
 	void setPerfTelemetryEnabled(bool value)
 	{
 		wasm_perf::enabled.store(value, std::memory_order_relaxed);
@@ -699,14 +782,24 @@ namespace
 			const auto* p2 = lv2_obj::get_running_ppu(2);
 			auto* wab = WebAudioBackend::active();
 			const uint32_t audFrames = wab ? wab->delivered_frames()->load(std::memory_order_relaxed) : 0u;
+			if (const int c = g_wasm_clocks_override.load(std::memory_order_relaxed); c >= 1 && g_cfg.core.clocks_scale.get() != c)
+			{
+				g_cfg.core.clocks_scale.set(c);
+			}
+			if (const int v = g_wasm_vblank_override.load(std::memory_order_relaxed); v >= 1 && g_cfg.video.vblank_rate.get() != v)
+			{
+				g_cfg.video.vblank_rate.set(v);
+			}
 			const unsigned long long pjitExecs = static_cast<unsigned long long>(ppu_wasm_jit::get_exec_count());
 			const unsigned long long pjitMisses = static_cast<unsigned long long>(ppu_wasm_jit::get_miss_count());
 			const unsigned long long pjitTotal = pjitExecs + pjitMisses;
 			const unsigned pjitHitPct = pjitTotal > 0 ? static_cast<unsigned>((pjitExecs * 100ull) / pjitTotal) : 0u;
-			std::snprintf(lv2diag, sizeof(lv2diag), " lv2[q=%x>%x>%x flips=%llu cf=%u pad(%u/%u %x/%x) aud=%u sjit=%llu/%llu/%llu pjit=%llu/%llu/%llu/%u%% rsx(d=%llu c=%llu cmd=%u prim=%u v=%u %ux%u clr=%08x) fs(#%u err=%x %s) evq9(s=%u c=%u l=%u id=%x t=%llu) tty(#%u %s)]",
+			std::snprintf(lv2diag, sizeof(lv2diag), " lv2[q=%x>%x>%x flips=%llu cf=%u clk=%d/%d pad(%u/%u %x/%x) aud=%u sjit=%llu/%llu/%llu pjit=%llu/%llu/%llu/%u%% rsx(d=%llu c=%llu cmd=%u prim=%u v=%u %ux%u clr=%08x) fs(#%u err=%x %s) evq9(s=%u c=%u l=%u id=%x t=%llu) tty(#%u %s)]",
 				p0 ? p0->id : 0u, p1 ? p1->id : 0u, p2 ? p2->id : 0u,
 				static_cast<unsigned long long>(g_webgpu_flip_count.load(std::memory_order_relaxed)),
 				g_webgpu_content_frames.load(std::memory_order_relaxed),
+				static_cast<int>(g_cfg.core.clocks_scale.get()),
+				static_cast<int>(g_cfg.video.vblank_rate.get()),
 				g_wasm_pad_get_ok.load(std::memory_order_relaxed),
 				g_wasm_pad_get_nd.load(std::memory_order_relaxed),
 				g_wasm_pad_digital1.load(std::memory_order_relaxed),
@@ -892,6 +985,10 @@ namespace
 
 EMSCRIPTEN_BINDINGS(rpcs3_js_module)
 {
+	emscripten::function("setClockConfig", &setClockConfig);
+	emscripten::function("setJitEnabled", &setJitEnabled);
+	emscripten::function("getJitCounters", &getJitCounters);
+	emscripten::function("sampleHotThreads", &sampleHotThreads);
 	emscripten::function("setPerfTelemetryEnabled", &setPerfTelemetryEnabled);
 	emscripten::function("getPerfStats", &getPerfStats);
 	emscripten::function("bootElf",                 &bootElf);

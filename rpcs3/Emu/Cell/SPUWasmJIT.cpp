@@ -18,6 +18,7 @@ namespace spu_wasm_jit
 {
 namespace
 {
+	std::atomic<bool> g_sjit_enabled{true};
 	std::atomic<u64> g_jit_compiled{0};
 	std::atomic<u64> g_jit_execs{0};
 	std::atomic<u64> g_jit_fails{0};
@@ -1157,7 +1158,7 @@ void notify_ls_write()
 
 bool try_exec_block(worker_cache* cache, spu_thread& spu, const u8* ls_base)
 {
-	if (!cache) return false;
+	if (!cache || !g_sjit_enabled.load(std::memory_order_relaxed)) return false;
 	const u32 start_pc = spu.pc & 0x3FFFCu;
 	const u32 slot = start_pc >> 2u;
 	const u64 cur_gen = g_ls_write_gen.load(std::memory_order_relaxed);
@@ -1364,6 +1365,7 @@ bool try_exec_block(worker_cache* cache, spu_thread& spu, const u8* ls_base)
 	return true;
 }
 
+void set_enabled(bool enabled) { g_sjit_enabled.store(enabled, std::memory_order_relaxed); }
 u64 get_compiled_count() { return g_jit_compiled.load(std::memory_order_relaxed); }
 u64 get_exec_count()     { return g_jit_execs.load(std::memory_order_relaxed); }
 u64 get_fail_count()     { return g_jit_fails.load(std::memory_order_relaxed); }

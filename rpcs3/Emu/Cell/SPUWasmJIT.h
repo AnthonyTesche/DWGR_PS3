@@ -33,6 +33,7 @@ namespace spu_wasm_jit
 	// Notify JIT caches that SPU Local Store memory may have been modified (e.g., DMA GET).
 	void notify_ls_write();
 
+	void set_enabled(bool enabled);
 	u64 get_compiled_count();
 	u64 get_exec_count();
 	u64 get_fail_count();

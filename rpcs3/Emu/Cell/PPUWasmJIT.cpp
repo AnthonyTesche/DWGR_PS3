@@ -26,9 +26,10 @@ namespace
 	constexpr u32 kHotThreshold   = 128u;
 	constexpr u32 kMaxBlockInsns  = 64u;
 	constexpr u32 kMaxLoopTrips   = 64u;
-	constexpr u32 kMaxTableSlots  = 16384u;
+	constexpr u32 kMaxTableSlots  = 32768u;
 	constexpr u32 kChainLimit     = 64u;
 
+	std::atomic<bool> g_pjit_enabled{true};
 	std::atomic<u64> g_pjit_compiled{0};
 	std::atomic<u64> g_pjit_execs{0};
 	std::atomic<u64> g_pjit_fails{0};
@@ -1306,7 +1307,7 @@ worker_cache* get_thread_cache()
 
 bool try_exec_block(worker_cache* cache, ppu_thread& ppu, u8* vm_base)
 {
-	if (!cache) return false;
+	if (!cache || !g_pjit_enabled.load(std::memory_order_relaxed)) return false;
 	u32 start_pc = ppu.cia;
 	// Only JIT normal executable PPU code (skip HLE trampolines / low null region)
 	if (start_pc < 0x10000u || start_pc >= 0x40000000u) return false;
@@ -1403,7 +1404,7 @@ bool try_exec_block(worker_cache* cache, ppu_thread& ppu, u8* vm_base)
 		if (r == EmitRes::TermExit) break;
 	}
 
-	if (scan_len < 2u)
+	if (scan_len < 3u)
 	{
 		e.failed = true;
 		return false;
@@ -1427,7 +1428,7 @@ bool try_exec_block(worker_cache* cache, ppu_thread& ppu, u8* vm_base)
 		}
 	}
 
-	if (emitted < 2u)
+	if (emitted < 3u)
 	{
 		e.failed = true;
 		return false;
@@ -1494,6 +1495,7 @@ bool try_exec_block(worker_cache* cache, ppu_thread& ppu, u8* vm_base)
 	return (ret_pc & 1u) == 0u;
 }
 
+void set_enabled(bool enabled) { g_pjit_enabled.store(enabled, std::memory_order_relaxed); }
 u64 get_compiled_count() { return g_pjit_compiled.load(std::memory_order_relaxed); }
 u64 get_exec_count()     { return g_pjit_execs.load(std::memory_order_relaxed); }
 u64 get_fail_count()     { return g_pjit_fails.load(std::memory_order_relaxed); }
