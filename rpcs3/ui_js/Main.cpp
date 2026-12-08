@@ -169,6 +169,7 @@ extern std::atomic<std::uint32_t> g_boot_spurs_workload_diag[16];
 #include "JsDiscBridge.h"
 #include "InputProviderEmscripten.h"
 #include "WebAudioBackend.h"
+#include "Emu/Cell/SPUWasmJIT.h"
 #ifdef HAS_WEBGPU
 #include "GSH_WebGPUJs.h"
 #include <webgpu/webgpu.h>
@@ -697,7 +698,7 @@ namespace
 			const auto* p2 = lv2_obj::get_running_ppu(2);
 			auto* wab = WebAudioBackend::active();
 			const uint32_t audFrames = wab ? wab->delivered_frames()->load(std::memory_order_relaxed) : 0u;
-			std::snprintf(lv2diag, sizeof(lv2diag), " lv2[q=%x>%x>%x flips=%llu cf=%u pad(%u/%u %x/%x) aud=%u rsx(d=%llu c=%llu cmd=%u prim=%u v=%u %ux%u clr=%08x) fs(#%u err=%x %s) evq9(s=%u c=%u l=%u id=%x t=%llu) tty(#%u %s)]",
+			std::snprintf(lv2diag, sizeof(lv2diag), " lv2[q=%x>%x>%x flips=%llu cf=%u pad(%u/%u %x/%x) aud=%u sjit=%llu/%llu/%llu rsx(d=%llu c=%llu cmd=%u prim=%u v=%u %ux%u clr=%08x) fs(#%u err=%x %s) evq9(s=%u c=%u l=%u id=%x t=%llu) tty(#%u %s)]",
 				p0 ? p0->id : 0u, p1 ? p1->id : 0u, p2 ? p2->id : 0u,
 				static_cast<unsigned long long>(g_webgpu_flip_count.load(std::memory_order_relaxed)),
 				g_webgpu_content_frames.load(std::memory_order_relaxed),
@@ -706,6 +707,9 @@ namespace
 				g_wasm_pad_digital1.load(std::memory_order_relaxed),
 				g_wasm_pad_digital2.load(std::memory_order_relaxed),
 				audFrames,
+				static_cast<unsigned long long>(spu_wasm_jit::get_compiled_count()),
+				static_cast<unsigned long long>(spu_wasm_jit::get_exec_count()),
+				static_cast<unsigned long long>(spu_wasm_jit::get_fail_count()),
 				static_cast<unsigned long long>(g_webgpu_draw_count.load(std::memory_order_relaxed)),
 				static_cast<unsigned long long>(g_webgpu_clear_count.load(std::memory_order_relaxed)),
 				g_webgpu_last_cmd.load(std::memory_order_relaxed),

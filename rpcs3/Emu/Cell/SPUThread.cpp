@@ -22,6 +22,9 @@
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/Cell/SPURecompiler.h"
 #include "Emu/Cell/SPUInterpreter.h"
+#ifdef __EMSCRIPTEN__
+#include "Emu/Cell/SPUWasmJIT.h"
+#endif
 #include "Emu/Cell/timers.hpp"
 
 #include "Emu/RSX/Core/RSXReservationLock.hpp"
@@ -1639,7 +1642,7 @@ void spu_thread::cpu_task()
 			extern std::atomic<bool> g_lle_libsre_loaded;
 			const bool prog_spurs = thread_ctrl::get_name().find("SpursKernel") != std::string::npos;
 			bool use_spurs_hle = prog_spurs && !g_lle_libsre_loaded.load(std::memory_order_relaxed);
-			u32 state_budget = 32u;
+			auto* const jit_cache = spu_wasm_jit::get_thread_cache();
 
 			while (true)
 			{
@@ -1647,6 +1650,7 @@ void spu_thread::cpu_task()
 				{
 					if (check_state())
 						break;
+					spu_wasm_jit::notify_ls_write();
 					use_spurs_hle = prog_spurs && !g_lle_libsre_loaded.load(std::memory_order_relaxed);
 				}
 
@@ -1657,29 +1661,25 @@ void spu_thread::cpu_task()
 						continue;
 				}
 
-				// Run up to 32 straight-line SPU instructions before re-checking atomic state.
-				state_budget = 32u;
-				do
+				// Fast path: execute a dynamically compiled WebAssembly SIMD SPU block/loop if hot.
+				if (spu_wasm_jit::try_exec_block(jit_cache, *this, ls_base))
 				{
-					const u32 slot = (pc >> 2u) & (kLsWords - 1u);
-					const u32 op = *reinterpret_cast<const be_t<u32>*>(ls_base + (slot << 2u));
-					spu_intrp_func_t fn = cached_fn[slot];
-					if (cached_op[slot] != op || !fn) [[unlikely]]
-					{
-						fn = table.decode(op);
-						cached_op[slot] = op;
-						cached_fn[slot] = fn;
-					}
-					if (fn(*this, {op})) [[likely]]
-					{
-						pc = (pc + 4u) & 0x3FFFCu;
-					}
-					else
-					{
-						break;
-					}
+					continue;
 				}
-				while (--state_budget != 0u);
+
+				const u32 slot = (pc >> 2u) & (kLsWords - 1u);
+				const u32 op = *reinterpret_cast<const be_t<u32>*>(ls_base + (slot << 2u));
+				spu_intrp_func_t fn = cached_fn[slot];
+				if (cached_op[slot] != op || !fn) [[unlikely]]
+				{
+					fn = table.decode(op);
+					cached_op[slot] = op;
+					cached_fn[slot] = fn;
+				}
+				if (fn(*this, {op})) [[likely]]
+				{
+					pc = (pc + 4u) & 0x3FFFCu;
+				}
 			}
 		}
 #else
@@ -2129,6 +2129,9 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 	perf_meter<"DMA"_u32> perf_;
 
 	const bool is_get = (args.cmd & ~(MFC_BARRIER_MASK | MFC_FENCE_MASK | MFC_START_MASK)) == MFC_GET_CMD;
+#ifdef __EMSCRIPTEN__
+	if (is_get) spu_wasm_jit::notify_ls_write();
+#endif
 #ifdef __EMSCRIPTEN__
 	const u32 heap0_before = is_get ? 0 : getWasmHeapWordZero();
 #endif
@@ -2960,6 +2963,9 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 	u32 arg_size = args.size;
 
 	u8 optimization_compatible = transfer.cmd & (MFC_GET_CMD | MFC_PUT_CMD);
+#ifdef __EMSCRIPTEN__
+	if (optimization_compatible == MFC_GET_CMD) spu_wasm_jit::notify_ls_write();
+#endif
 
 	if (spu_log.trace || g_cfg.core.spu_accurate_dma || g_cfg.core.mfc_debug)
 	{
