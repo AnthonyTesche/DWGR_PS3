@@ -195,6 +195,7 @@ target_sources(rpcs3_emu PRIVATE
     Cell/PPUModule.cpp
     Cell/PPUThread.cpp
     Cell/PPUTranslator.cpp
+    Cell/PPUWasmJIT.cpp
     Cell/RawSPUThread.cpp
     Cell/SPUAnalyser.cpp
     Cell/SPUASMJITRecompiler.cpp

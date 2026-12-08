@@ -18,6 +18,9 @@
 #include "PPUThread.h"
 #include "PPUInterpreter.h"
 #include "PPUAnalyser.h"
+#ifdef __EMSCRIPTEN__
+#include "PPUWasmJIT.h"
+#endif
 #include "PPUModule.h"
 #include "PPUDisAsm.h"
 #include "SPURecompiler.h"
@@ -2528,6 +2531,7 @@ void ppu_thread::exec_task()
 	const auto cache = vm::g_exec_addr;
 	const auto mem_ = vm::g_base_addr;
 #if defined(__EMSCRIPTEN__)
+	auto* const pjit_cache = ppu_wasm_jit::get_thread_cache();
 	// Snapshot the EBOOT TOC + code range once (populated in ppu_load_exec
 	// before any PPU thread starts) so the null-TOC cascade fix in the hot
 	// loop is a couple of register compares, not per-instruction atomic loads.
@@ -2560,6 +2564,11 @@ void ppu_thread::exec_task()
 		gv_zeroupper();
 
 #if defined(__EMSCRIPTEN__)
+		// Fast path: execute a dynamically compiled WebAssembly PPU block/loop if hot.
+		if (!state && ppu_wasm_jit::try_exec_block(pjit_cache, *this, mem_)) [[likely]]
+		{
+			continue;
+		}
 		++s_hb;
 	if ((this->id & 0xffff0000u) == 0x01000000u)
 	{
